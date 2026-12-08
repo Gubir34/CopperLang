@@ -2159,9 +2159,11 @@ void defineNative(Table* table, const char* name, NativeFn fn, int minArgs, int 
 void defineProperty(ObjClass* k, const char* name, NativeFn getter, NativeFn setter) {
     ObjInstance* p = newInstance(vm.propertyClass);
     push(OBJ_VAL(p));
-    push(OBJ_VAL(newNative(getter, name, 1, 1)));
-    tableSetStr(&p->fields, vm.fgetString, peek(0));
-    pop();
+    if (getter) {
+        push(OBJ_VAL(newNative(getter, name, 1, 1)));
+        tableSetStr(&p->fields, vm.fgetString, peek(0));
+        pop();
+    }
     if (setter) {
         push(OBJ_VAL(newNative(setter, name, 2, 2)));
         tableSetStr(&p->fields, vm.fsetString, peek(0));

@@ -1,0 +1,40 @@
+# Builds libui-ng as a static library without meson (CopperLang vendored copy).
+# Upstream: https://github.com/libui-ng/libui-ng (MIT, see LICENSE.md)
+
+file(GLOB LIBUI_COMMON common/*.c)
+list(FILTER LIBUI_COMMON EXCLUDE REGEX "OLD_")
+
+if(WIN32)
+    enable_language(CXX)
+    file(GLOB LIBUI_PLATFORM windows/*.cpp)
+elseif(APPLE)
+    enable_language(OBJC)
+    file(GLOB LIBUI_PLATFORM darwin/*.m)
+else()
+    file(GLOB LIBUI_PLATFORM unix/*.c)
+endif()
+list(FILTER LIBUI_PLATFORM EXCLUDE REGEX "OLD_")
+
+add_library(libui STATIC ${LIBUI_COMMON} ${LIBUI_PLATFORM})
+set_target_properties(libui PROPERTIES OUTPUT_NAME ui)
+target_include_directories(libui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(libui PUBLIC _UI_STATIC PRIVATE libui_EXPORTS)
+
+if(MSVC)
+    target_compile_options(libui PRIVATE /wd4100 /bigobj /utf-8 /W0)
+else()
+    target_compile_options(libui PRIVATE -w)
+endif()
+
+if(WIN32)
+    set_target_properties(libui PROPERTIES CXX_STANDARD 11)
+    target_link_libraries(libui PUBLIC user32 kernel32 gdi32 comctl32 uxtheme msimg32
+        comdlg32 d2d1 dwrite ole32 oleaut32 oleacc uuid windowscodecs)
+elseif(APPLE)
+    target_compile_options(libui PRIVATE -mmacosx-version-min=10.8)
+    target_link_libraries(libui PUBLIC objc "-framework Foundation" "-framework AppKit")
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0>=3.10)
+    target_link_libraries(libui PUBLIC PkgConfig::GTK3 m ${CMAKE_DL_LIBS})
+endif()

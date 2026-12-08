@@ -1,0 +1,4 @@
+// Windows resources for copper.exe: embeds the application manifest
+// (Common Controls v6 is required by the gui module).
+#pragma code_page(65001)
+1 24 "copper.manifest"

@@ -1,0 +1,7 @@
+# runs without a display: only checks the module surface (no widgets are created)
+import gui
+for name in ["Window", "Button", "Label", "Entry", "TextArea", "Checkbox", "VBox", "HBox", "Group",
+             "Tabs", "Slider", "Spinbox", "ProgressBar", "Combobox", "Radio", "Separator", "Form",
+             "Grid", "Canvas", "Menu"]:
+    print(name, type(getattr(gui, name)))
+print(type(gui.Button.text), type(gui.Window.size), callable(gui.run), callable(gui.timer))

@@ -479,9 +479,15 @@ NATIVE(s_render) {
 
 static Value keyName(const char* s) { return OBJ_VAL(cstr(s)); }
 
+static bool inputClosed = false;
+
 static Value readKey(int timeoutMs) {
     fflush(stdout);
     int c = platform_readByte(timeoutMs);
+    if (c == -2) {
+        inputClosed = true;
+        return NIL_VAL;
+    }
     if (c < 0) return NIL_VAL;
     if (c == 27) {
         int c2 = platform_readByte(30);
@@ -577,7 +583,9 @@ NATIVE(s_key) {
     if (!getScreen(args[0], &s)) return false;
     int ms;
     if (!timeoutArg(argc, args, 1, &ms)) return false;
+    inputClosed = false;
     Value k = readKey(ms);
+    if (inputClosed) return vm_raise(vm.ioError, "no more keyboard input (stdin is closed)");
     if (IS_STRING(k) && strcmp(AS_CSTRING(k), "ctrl+c") == 0) return vm_raise(vm.errorClass, "KeyboardInterrupt");
     RETURN(k);
 }
@@ -686,8 +694,10 @@ NATIVE(t_getkey) {
     if (!timeoutArg(argc, args, 0, &ms)) return false;
     bool wasActive = termActive;
     if (!wasActive) platform_rawMode(true);
+    inputClosed = false;
     Value k = readKey(ms);
     if (!wasActive) platform_rawMode(false);
+    if (inputClosed) return vm_raise(vm.ioError, "no more keyboard input (stdin is closed)");
     RETURN(k);
 }
 

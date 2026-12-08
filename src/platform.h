@@ -35,6 +35,7 @@ void platform_enableAnsi(void);          /* Windows: enable VT processing + UTF-
 bool platform_termSize(int* cols, int* rows);
 void platform_rawMode(bool enable);
 /* Reads a key in raw mode. Returns -1 on timeout. timeoutMs < 0 = block. */
+/* one byte from stdin: -1 on timeout (or interrupted wait), -2 at end of input / error */
 int platform_readByte(int timeoutMs);
 
 int platform_system(const char* cmd);

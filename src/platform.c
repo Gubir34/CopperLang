@@ -6,6 +6,7 @@
 #endif
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -284,7 +285,9 @@ int platform_readByte(int timeoutMs) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD wait = timeoutMs < 0 ? INFINITE : (DWORD)timeoutMs;
     for (;;) {
-        if (WaitForSingleObject(in, wait) != WAIT_OBJECT_0) return -1;
+        DWORD w = WaitForSingleObject(in, wait);
+        if (w == WAIT_TIMEOUT) return -1;
+        if (w != WAIT_OBJECT_0) return -2;
         char c;
         DWORD n = 0;
         INPUT_RECORD rec;
@@ -297,7 +300,7 @@ int platform_readByte(int timeoutMs) {
             ReadConsoleInputA(in, &rec, 1, &peeked);
             continue;
         }
-        if (!ReadFile(in, &c, 1, &n, NULL) || n == 0) return -1;
+        if (!ReadFile(in, &c, 1, &n, NULL) || n == 0) return -2;
         return (unsigned char)c;
     }
 #else
@@ -305,10 +308,13 @@ int platform_readByte(int timeoutMs) {
     p.fd = STDIN_FILENO;
     p.events = POLLIN;
     int r = poll(&p, 1, timeoutMs);
-    if (r <= 0) return -1;
+    if (r == 0) return -1;
+    if (r < 0) return errno == EINTR ? -1 : -2;   /* EINTR: e.g. SIGWINCH on resize */
     unsigned char c;
-    if (read(STDIN_FILENO, &c, 1) != 1) return -1;
-    return c;
+    ssize_t n = read(STDIN_FILENO, &c, 1);
+    if (n == 1) return c;
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return -1;
+    return -2;
 #endif
 }
 

@@ -1,0 +1,135 @@
+# CopperLang GUI demo: run with `copper examples/gui_demo.cppr`
+import gui
+import math
+
+# ---------------------------------------------------------------- menu
+# (menus must be created before the first window)
+file_menu = gui.Menu("File")
+help_menu = gui.Menu("Help")
+
+win = nil   # assigned below; menu callbacks run later, inside gui.run()
+
+# ---------------------------------------------------------------- tab 1: form
+name = gui.Entry(text="Copper")
+age = gui.Spinbox(0, 120, value=25)
+language = gui.Combobox(["CopperLang", "Python", "C", "Rust"])
+level = gui.Slider(0, 100, value=60)
+newsletter = gui.Checkbox("Send me news", checked=true)
+result = gui.Label("")
+progress = gui.ProgressBar(value=level.value)
+def level_changed(slider):
+    progress.value = slider.value
+level.on_change = level_changed
+
+def submit():
+    news = "yes" if newsletter.checked else "no"
+    result.text = f"{name.text}, {age.value}, loves {language.text}, level {level.value}, news: {news}"
+
+form = gui.Form()
+form.add("Name", name)
+form.add("Age", age)
+form.add("Favorite", language)
+form.add("Level", level)
+form.add("", progress)
+form.add("", newsletter)
+form_tab = gui.VBox(form, gui.Button("Submit", on_click=submit), result)
+
+# ---------------------------------------------------------------- tab 2: notes
+notes = gui.TextArea("Write something here...\n")
+status = gui.Label("")
+
+def open_note():
+    path = gui.open_file()
+    if path:
+        notes.text = read_file(path)
+        status.text = "Opened " + path
+
+def save_note():
+    path = gui.save_file()
+    if path:
+        write_file(path, notes.text)
+        status.text = "Saved " + path
+
+notes_tab = gui.VBox()
+notes_tab.add(gui.HBox(gui.Button("Open...", on_click=open_note), gui.Button("Save...", on_click=save_note)))
+notes_tab.add(notes, stretch=true)
+notes_tab.add(status)
+
+# ---------------------------------------------------------------- tab 3: paint
+strokes = []
+brush = ["copper"]
+
+def paint_draw(p):
+    p.clear("white")
+    for s in strokes:
+        if len(s["points"]) > 1:
+            p.polygon(s["points"], color=s["color"], width=4, closed=false)
+        else:
+            x, y = s["points"][0]
+            p.circle(x, y, 2, fill=s["color"])
+    p.text(8, 8, "drag to draw, right click to clear", color="gray")
+
+def paint_mouse(e):
+    if e.type == "down" and e.button == 1:
+        strokes.append({"color": brush[0], "points": [[e.x, e.y]]})
+    elif e.type == "move" and e.held and strokes:
+        strokes[-1]["points"].append([e.x, e.y])
+    elif e.type == "down" and e.button == 3:
+        strokes.clear()
+    paint.redraw()
+
+paint = gui.Canvas(on_draw=paint_draw, on_mouse=paint_mouse)
+colors = gui.Radio(["copper", "black", "red", "blue", "green"], selected=0)
+def set_brush(radio):
+    brush[0] = radio.text
+colors.on_select = set_brush
+paint_tab = gui.HBox()
+paint_tab.add(colors)
+paint_tab.add(paint, stretch=true)
+
+# ---------------------------------------------------------------- tab 4: animation
+ball = {"x": 50.0, "y": 50.0, "dx": 3.0, "dy": 2.2, "t": 0}
+
+def anim_draw(p):
+    p.clear("#1b1f27")
+    for i in range(12):
+        a = ball["t"] / 20 + i * math.pi / 6
+        p.circle(p.width / 2 + math.cos(a) * 80, p.height / 2 + math.sin(a) * 80, 6, fill=[255, 140 + i * 9, 60])
+    p.circle(ball["x"], ball["y"], 18, fill="copper", stroke="white", width=2)
+    p.text(10, 10, f"frame {ball['t']}", color="white")
+
+anim = gui.Canvas(on_draw=anim_draw)
+
+def step():
+    ball["t"] += 1
+    ball["x"] += ball["dx"]
+    ball["y"] += ball["dy"]
+    if ball["x"] < 18 or ball["x"] > 520:
+        ball["dx"] = -ball["dx"]
+    if ball["y"] < 18 or ball["y"] > 300:
+        ball["dy"] = -ball["dy"]
+    anim.redraw()
+    return true   # keep the timer running
+
+# ---------------------------------------------------------------- window
+tabs = gui.Tabs()
+tabs.add("Form", form_tab)
+tabs.add("Notes", notes_tab)
+tabs.add("Paint", paint_tab)
+tabs.add("Animation", anim)
+
+file_menu.item("Open...", on_click=open_note)
+file_menu.item("Save...", on_click=save_note)
+file_menu.separator()
+file_menu.quit_item()
+help_menu.about_item(on_click=fn() => gui.message("CopperLang GUI demo\nlibui-ng native widgets", title="About"))
+
+win = gui.Window("CopperLang GUI Demo", 640, 480, child=tabs)
+
+def confirm_close(w):
+    print("bye!")
+    return true   # return false to keep the window open
+
+win.on_close = confirm_close
+gui.timer(16, step)
+gui.run()
