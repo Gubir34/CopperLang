@@ -224,6 +224,15 @@ static bool analyzeDepth(ObjFunction* f, int* depth) {
     return true;
 }
 
+/* the analysis, shared with the LLVM IR generator */
+int native_instrLength(ObjFunction* f, int off) { return instrLength(f, off); }
+bool native_isJump(uint8_t op) { return isJump(op); }
+int native_jumpTarget(const uint8_t* code, int off) { return jumpTarget(code, off); }
+bool native_analyze(ObjFunction* f, uint8_t* start, uint8_t* target) { return analyze(f, start, target); }
+bool native_analyzeDepth(ObjFunction* f, int* depth) { return analyzeDepth(f, depth); }
+uint32_t native_fingerprint(ObjFunction** fns, int count) { return fingerprint(fns, count); }
+const char* native_opName(int op) { return op >= 0 && op < OP_COUNT_ && opNames[op] ? opNames[op] : "?"; }
+
 /* ------------------------------------------------------------------ */
 /* C generation                                                        */
 /* ------------------------------------------------------------------ */
@@ -262,6 +271,10 @@ static const char* preamble =
     "    Value (*getUpvalue)(void* frame, int index);\n"
     "    void (*setUpvalue)(void* frame, int index, Value v);\n"
     "    int* frameCount;\n"
+    "    bool (*falseyP)(const Value* v);\n"
+    "    int (*iterNextP)(const Value* iter, Value* out);\n"
+    "    void (*getUpvalueP)(void* frame, int index, Value* out);\n"
+    "    void (*setUpvalueP)(void* frame, int index, const Value* v);\n"
     "} NativeAPI;\n"
     "static const NativeAPI* api;\n"
     "\n"
@@ -982,6 +995,8 @@ static bool compilerWorks(const char* cc) {
     return shell(cmd) == 0;
 }
 
+bool native_compilerWorks(const char* cc) { return compilerWorks(cc); }
+
 char* native_findCompiler(const char* requested) {
     const char* candidates[4];
     int n = 0;
@@ -1015,7 +1030,8 @@ static char* joinPath(const char* dir, const char* name) {
     return p;
 }
 
-bool native_compile(const char* csrc, size_t length, const char* cc, bool showErrors, char** lib, size_t* libSize) {
+bool native_compile(const char* csrc, size_t length, const char* cc, bool ir, bool showErrors, char** lib,
+                    size_t* libSize) {
     static int counter = 0;
     char* tmp = dynlib_tempDir();
     char name[64];
@@ -1027,7 +1043,7 @@ bool native_compile(const char* csrc, size_t length, const char* cc, bool showEr
         free(dir);
         return false;
     }
-    char* cfile = joinPath(dir, "program.c");
+    char* cfile = joinPath(dir, ir ? "program.ll" : "program.c");   /* clang takes .ll files as LLVM IR */
     char* obj = joinPath(dir, "program.obj");
 #ifdef _WIN32
     char* out = joinPath(dir, "program.dll");
@@ -1066,7 +1082,7 @@ bool native_compile(const char* csrc, size_t length, const char* cc, bool showEr
     }
 
     /* MSVC also leaves an import library and an export file behind */
-    const char* files[] = {"program.c", "program.obj", "program.so", "program.dll", "program.lib",
+    const char* files[] = {"program.c", "program.ll", "program.obj", "program.so", "program.dll", "program.lib",
                            "program.exp", "compile.log", NULL};
     for (int i = 0; files[i]; i++) {
         char* p = joinPath(dir, files[i]);

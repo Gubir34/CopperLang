@@ -18,7 +18,7 @@ typedef struct {
 } CallFrame;
 
 /* ---- interface for natively compiled code (see native.c, which emits the same layout) ---- */
-#define COPPER_NATIVE_ABI 4
+#define COPPER_NATIVE_ABI 5
 typedef struct {
     void* frame;        /* CallFrame* */
     Value* slots;
@@ -55,6 +55,11 @@ typedef struct {
     Value (*getUpvalue)(void* frame, int index);
     void (*setUpvalue)(void* frame, int index, Value v);
     int* frameCount;   /* for the inline return of functions without closures or try */
+    /* Values by pointer, for code that does not pass structs the C way (LLVM IR) */
+    bool (*falseyP)(const Value* v);
+    int (*iterNextP)(const Value* iter, Value* out);
+    void (*getUpvalueP)(void* frame, int index, Value* out);
+    void (*setUpvalueP)(void* frame, int index, const Value* v);
 } NativeAPI;
 const NativeAPI* vm_nativeApi(void);
 

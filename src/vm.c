@@ -3001,10 +3001,25 @@ static void nativeSetUpvalue(void* framep, int i, Value v) {
     *((CallFrame*)framep)->closure->upvalues[i]->location = v;
 }
 
+/* the same with every Value passed by pointer: code that cannot follow the C ABI's rules for
+   passing structs (the LLVM IR of copper build --llvm) calls these */
+static bool nativeFalseyP(const Value* v) { return isFalsey(*v); }
+
+static int nativeIterNextP(const Value* iter, Value* out) { return iterNext(AS_ITERATOR(*iter), out); }
+
+static void nativeGetUpvalueP(void* framep, int i, Value* out) {
+    *out = *((CallFrame*)framep)->closure->upvalues[i]->location;
+}
+
+static void nativeSetUpvalueP(void* framep, int i, const Value* v) {
+    *((CallFrame*)framep)->closure->upvalues[i]->location = *v;
+}
+
 static const NativeAPI nativeApi = {
     COPPER_NATIVE_ABI, (int)sizeof(Value), nativeExec, nativeHandle, nativeFalsey, nativeIterNext,
     nativeCall, nativeInvoke, nativeReturn, nativeGetGlobal, nativeSetGlobal, nativeGetAttr, nativeSetAttr,
     nativeGetIndex, nativeSetIndex, nativeGetUpvalue, nativeSetUpvalue, &vm.frameCount,
+    nativeFalseyP, nativeIterNextP, nativeGetUpvalueP, nativeSetUpvalueP,
 };
 
 const NativeAPI* vm_nativeApi(void) { return &nativeApi; }

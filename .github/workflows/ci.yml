@@ -18,16 +18,19 @@ jobs:
             os: ubuntu-latest
             gui_smoke: "1"
             gui_runner: xvfb-run -a
+            llvm_smoke: "1"
           - name: Linux (no GUI)
             os: ubuntu-latest
             cmake_args: -DCOPPER_GUI=OFF
           - name: macOS (Clang)
             os: macos-latest
             gui_smoke: "1"
+            llvm_smoke: "1"
           - name: Windows (MSVC)
             os: windows-latest
             gui_smoke: "1"
             msvc_env: "1"
+            llvm_smoke: "1"
           - name: Windows (MinGW)
             os: windows-latest
             cmake_args: -G "MinGW Makefiles"
@@ -62,6 +65,7 @@ jobs:
         env:
           GUI_SMOKE: ${{ matrix.gui_smoke }}
           GUI_RUNNER: ${{ matrix.gui_runner }}
+          LLVM_SMOKE: ${{ matrix.llvm_smoke }}
         run: ./ci/smoke.sh
 
       - name: Upload binaries

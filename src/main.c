@@ -18,7 +18,7 @@ static void usage(void) {
         "  copper                         start the interactive REPL\n"
         "  copper <file.cppr> [args...]   run a program\n"
         "  copper run <file.cppr> [args]  run a program\n"
-        "  copper build <file.cppr> [-o out] [--native | --vm]\n"
+        "  copper build <file.cppr> [-o out] [--native | --llvm | --vm]\n"
         "                                 build a standalone executable (native code\n"
         "                                 when a C compiler is installed; see build --help)\n"
         "  copper check <file.cppr>       compile only, report syntax errors\n"

@@ -28,9 +28,10 @@ cd build && ctest                 # run the test suite
 
 * Windows (MSVC or MinGW) and macOS (Xcode command line tools) need nothing extra: the
   gui module uses Win32 / Cocoa directly.
-* `ctest` runs every test three times: with the interpreter and as programs made by
-  `copper build --vm` and `--native`. `-DCOPPER_NATIVE_TESTS=OFF` skips the native runs
-  (they are off by default for MSVC builds configured outside a developer prompt).
+* `ctest` runs every test with the interpreter and as programs made by `copper build --vm`,
+  `--native` and, when clang is installed, `--llvm`. `-DCOPPER_NATIVE_TESTS=OFF` and
+  `-DCOPPER_LLVM_TESTS=OFF` skip those runs (on Windows they are off by default outside a
+  Visual Studio developer prompt).
 * `-DCOPPER_GUI=OFF` builds without the gui module. If GTK3 is missing on Linux the
   module is skipped automatically, and `import gui` raises an `ImportError` explaining why.
 * On Linux the gui module is a plugin (`libcopper_gui.so`, next to `copper` or in
@@ -56,6 +57,7 @@ CopperLang installed.
 ```sh
 copper build app.cppr            # automatic: native code if a C compiler is installed, else --vm
 copper build app.cppr --native   # translate to C and compile it (an error without a C compiler)
+copper build app.cppr --llvm     # translate to LLVM IR and compile it with clang
 copper build app.cppr --vm       # bytecode only, run by the VM
 copper build app.cppr -o myapp   # output name (default: app, or app.exe on Windows)
 ```
@@ -64,7 +66,10 @@ copper build app.cppr -o myapp   # output name (default: app, or app.exe on Wind
 * `--cc <compiler>` picks the C compiler. By default copper tries `$CC`, then `cc` (`cl` on
   Windows), `gcc` and `clang`. On Windows `cl` is found in a Visual Studio developer
   prompt; MinGW's `gcc` or `clang` work from any prompt when they are on `PATH`.
-* `--emit-c <file.c>` also writes out the generated C code.
+* `--emit-c <file.c>` and `--emit-llvm <file.ll>` also write out the generated C or LLVM IR.
+* `--llvm` needs clang 15 or newer (`--cc` picks another clang). It makes the same kind of
+  program as `--native`, at the same speed, without a C compiler: the IR goes straight to
+  LLVM. On Windows run it in a Visual Studio developer prompt, where clang finds its linker.
 
 With native code every function is translated to C: arithmetic and comparisons on ints and
 floats, local variables, jumps, loops and calls between compiled functions become plain C,
@@ -254,9 +259,9 @@ examples/       demo programs
 
 ## Status
 
-* Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles and
-  native code through the system C compiler).
-* Next: an LLVM backend.
+* Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles, and
+  native code through the system C compiler or LLVM).
+* Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License
 

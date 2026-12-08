@@ -521,42 +521,62 @@ static bool writeBundledExe(const char* exePath, const char* out, StrBuf* payloa
     return true;
 }
 
-typedef enum { MODE_AUTO, MODE_NATIVE, MODE_VM } BuildMode;
+typedef enum { MODE_AUTO, MODE_NATIVE, MODE_VM, MODE_LLVM } BuildMode;
 
 /* the C translation of the program compiled into a shared library, or NULL (with a message
    unless the mode is automatic and simply no compiler is installed) */
-static char* buildNativeLibrary(BuildMode mode, const char* cc, const char* emitC, size_t* size, bool* failed) {
+/* native code for the program's functions: C (--native, automatic mode) or LLVM IR (--llvm)
+   compiled into a shared library; NULL when there is none (*failed: the build must stop) */
+static char* buildNativeLibrary(BuildMode mode, const char* cc, const char* emitC, const char* emitLLVM,
+                                size_t* size, bool* failed) {
     NativeFnList fns = {NULL, 0, 0};
     for (int i = 0; i < moduleCountB; i++) native_collect(modulesB[i].fn, &fns);
-    StrBuf csrc;
+    bool strict = mode == MODE_NATIVE || mode == MODE_LLVM;   /* errors stop the build */
+    StrBuf csrc, ir;
     sb_init(&csrc);
+    sb_init(&ir);
     char* lib = NULL;
+    char* compiler = NULL;
     *failed = false;
-    if (!native_generate(fns.items, fns.count, &csrc)) {
-        fprintf(stderr, "copper build: %s: the bytecode could not be translated to C\n",
-                mode == MODE_NATIVE ? "error" : "note");
-        *failed = mode == MODE_NATIVE;
-        goto done;
-    }
-    if (emitC) {
-        if (!platform_writeFile(emitC, csrc.data, csrc.length, false)) {
+    if ((mode != MODE_LLVM && mode != MODE_VM) || emitC) {
+        if (!native_generate(fns.items, fns.count, &csrc)) {
+            fprintf(stderr, "copper build: %s: the bytecode could not be translated to C\n", strict ? "error" : "note");
+            *failed = strict;
+            goto done;
+        }
+        if (emitC && !platform_writeFile(emitC, csrc.data, csrc.length, false)) {
             fprintf(stderr, "copper build: cannot write '%s'\n", emitC);
             *failed = true;
             goto done;
         }
     }
+    if (mode == MODE_LLVM || emitLLVM) {
+        if (!llvm_generate(fns.items, fns.count, &ir)) {
+            fprintf(stderr, "copper build: error: the bytecode could not be translated to LLVM IR\n");
+            *failed = true;
+            goto done;
+        }
+        if (emitLLVM && !platform_writeFile(emitLLVM, ir.data, ir.length, false)) {
+            fprintf(stderr, "copper build: cannot write '%s'\n", emitLLVM);
+            *failed = true;
+            goto done;
+        }
+    }
     if (mode == MODE_VM) goto done;
-    char* compiler = native_findCompiler(cc);
+    bool useIR = mode == MODE_LLVM;
+    compiler = useIR ? llvm_findCompiler(cc) : native_findCompiler(cc);
     if (!compiler) {
-        if (mode == MODE_NATIVE || cc) {
-            if (cc) fprintf(stderr, "copper build: the C compiler '%s' does not work\n", cc);
+        if (strict || cc) {
+            if (cc) fprintf(stderr, "copper build: the compiler '%s' does not work\n", cc);
+            else if (useIR) fprintf(stderr, "copper build: clang not found (install LLVM/clang 15 or newer, or pass --cc)\n");
             else fprintf(stderr, "copper build: no C compiler found (install gcc or clang, or pass --cc)\n");
             *failed = true;
         }
         goto done;   /* automatic mode: quietly build a --vm executable */
     }
-    if (!native_compile(csrc.data, csrc.length, compiler, mode == MODE_NATIVE, &lib, size)) {
-        if (mode == MODE_NATIVE) *failed = true;
+    StrBuf* src = useIR ? &ir : &csrc;
+    if (!native_compile(src->data, (size_t)src->length, compiler, useIR, strict, &lib, size)) {
+        if (strict) *failed = true;
         else fprintf(stderr, "copper build: note: the C compiler (%s) failed, building with --vm instead "
                              "(use --native to see its errors)\n", compiler);
         lib = NULL;
@@ -565,21 +585,23 @@ static char* buildNativeLibrary(BuildMode mode, const char* cc, const char* emit
         char err[512];
         if (!native_load(lib, *size, fns.items, fns.count, false, err, sizeof err)) {
             fprintf(stderr, "copper build: %s: the compiled native code does not load: %s\n",
-                    mode == MODE_NATIVE ? "error" : "note", err);
-            *failed = mode == MODE_NATIVE;
+                    strict ? "error" : "note", err);
+            *failed = strict;
             free(lib);
             lib = NULL;
         }
     }
-    free(compiler);
 done:
+    free(compiler);
     sb_free(&csrc);
+    sb_free(&ir);
     free(fns.items);
     return lib;
 }
 
 static const char* buildUsage =
-    "usage: copper build <file.cppr> [-o output] [--native | --vm | --normal] [--cc compiler] [--emit-c file.c]\n";
+    "usage: copper build <file.cppr> [-o output] [--native | --llvm | --vm | --normal] [--cc compiler]\n"
+    "                    [--emit-c file.c] [--emit-llvm file.ll]\n";
 
 int build_command(int argc, char** argv, const char* exePath) {
     const char* src = NULL;
@@ -587,9 +609,12 @@ int build_command(int argc, char** argv, const char* exePath) {
     BuildMode mode = MODE_AUTO;
     const char* cc = NULL;
     const char* emitC = NULL;
+    const char* emitLLVM = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
         else if (strcmp(argv[i], "--native") == 0) mode = MODE_NATIVE;
+        else if (strcmp(argv[i], "--llvm") == 0) mode = MODE_LLVM;
+        else if (strcmp(argv[i], "--emit-llvm") == 0 && i + 1 < argc) emitLLVM = argv[++i];
         else if (strcmp(argv[i], "--vm") == 0) mode = MODE_VM;
         else if (strcmp(argv[i], "--normal") == 0) mode = MODE_AUTO;
         else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) cc = argv[++i];
@@ -598,10 +623,12 @@ int build_command(int argc, char** argv, const char* exePath) {
             printf("%s", buildUsage);
             printf("  (default)   native code if a C compiler (gcc, clang, MSVC) is installed, else --vm\n"
                    "  --native    translate to C and compile it; fails without a C compiler\n"
+                   "  --llvm      translate to LLVM IR and compile it with clang (15 or newer)\n"
                    "  --vm        bytecode only (runs on the built-in virtual machine)\n"
                    "  --normal    same as the default\n"
-                   "  --cc        the C compiler to use (default: $CC, then cc/cl, gcc, clang)\n"
-                   "  --emit-c    also write the generated C source to a file\n");
+                   "  --cc        the compiler to use (default: $CC, then cc/cl, gcc, clang; with --llvm: clang)\n"
+                   "  --emit-c    also write the generated C source to a file\n"
+                   "  --emit-llvm also write the generated LLVM IR to a file\n");
             return 0;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "copper build: unknown option '%s'\n%s", argv[i], buildUsage);
@@ -638,9 +665,9 @@ int build_command(int argc, char** argv, const char* exePath) {
     bool ok = true;
     size_t nativeSize = 0;
     char* nativeLib = NULL;
-    if (mode != MODE_VM || emitC) {
+    if (mode != MODE_VM || emitC || emitLLVM) {
         bool failed;
-        nativeLib = buildNativeLibrary(mode, cc, emitC, &nativeSize, &failed);
+        nativeLib = buildNativeLibrary(mode, cc, emitC, emitLLVM, &nativeSize, &failed);
         if (failed) ok = false;
     }
 
@@ -686,7 +713,8 @@ int build_command(int argc, char** argv, const char* exePath) {
     const char* target = out ? out : outName;
     if (ok) ok = writeBundledExe(exePath, target, &payload);
     if (ok)
-        printf("built %s (%s, %d module%s)\n", target, nativeSize ? "native" : "vm", moduleCountB,
+        printf("built %s (%s, %d module%s)\n", target, !nativeSize ? "vm" : mode == MODE_LLVM ? "llvm" : "native",
+               moduleCountB,
                moduleCountB == 1 ? "" : "s");
 
     for (int i = 0; i < moduleCountB; i++) {

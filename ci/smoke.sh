@@ -19,6 +19,13 @@ mkdir -p dist
 grep -q "(native" dist/build.log || { echo "expected a native build"; exit 1; }
 (cd dist && ./basics_native > basics_native.txt) && cmp dist/basics.txt dist/basics_native.txt
 
+# copper build --llvm, where clang is installed (and, on Windows, the MSVC environment is set up)
+if [ "${LLVM_SMOKE:-0}" = "1" ] && command -v clang >/dev/null 2>&1; then
+  "$COPPER" build --llvm tests/basics.cppr -o dist/basics_llvm | tee dist/build_llvm.log
+  grep -q "(llvm" dist/build_llvm.log || { echo "expected an llvm build"; exit 1; }
+  (cd dist && ./basics_llvm > basics_llvm.txt) && cmp dist/basics.txt dist/basics_llvm.txt
+fi
+
 if [ "${GUI_SMOKE:-0}" = "1" ]; then
   ${GUI_RUNNER:-} "$COPPER" ci/gui_smoke.cppr
   "$COPPER" build ci/gui_smoke.cppr -o dist/gui_smoke
