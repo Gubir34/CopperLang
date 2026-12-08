@@ -10,7 +10,11 @@
 #define SLOT_EMPTY (-1)
 #define SLOT_TOMBSTONE (-2)
 
+/* versions are never reused, even by a table that is cleared */
+static uint32_t versionCounter = 0;
+
 void initTable(Table* table) {
+    table->version = ++versionCounter;
     table->count = 0;
     table->entryCount = 0;
     table->entryCapacity = 0;
@@ -120,6 +124,7 @@ bool tableSet(Table* table, Value key, Value value) {
     table->index[slot] = table->entryCount;
     table->entryCount++;
     table->count++;
+    table->version = ++versionCounter;
     return true;
 }
 
@@ -134,6 +139,7 @@ bool tableDelete(Table* table, Value key) {
     e->value = NIL_VAL;
     table->index[slot] = SLOT_TOMBSTONE;
     table->count--;
+    table->version = ++versionCounter;
     return true;
 }
 
@@ -178,8 +184,27 @@ void markTable(Table* table) {
     }
 }
 
+/* same result as findSlot for OBJ_VAL(key), without the generic hashing and comparison:
+   strings are interned, so the same text is almost always the same object */
+int tableFindStr(Table* table, ObjString* key) {
+    if (table->count == 0) return -1;
+    uint32_t mask = (uint32_t)table->indexCapacity - 1;
+    uint32_t hash = key->hash;
+    for (uint32_t i = hash & mask;; i = (i + 1) & mask) {
+        int32_t idx = table->index[i];
+        if (idx == SLOT_EMPTY) return -1;
+        if (idx < 0) continue;
+        Entry* e = &table->entries[idx];
+        if (e->hash != hash || !IS_OBJ(e->key)) continue;
+        if (AS_OBJ(e->key) == (Obj*)key || valuesEqual(e->key, OBJ_VAL(key))) return idx;
+    }
+}
+
 bool tableGetStr(Table* table, ObjString* key, Value* value) {
-    return tableGet(table, OBJ_VAL(key), value);
+    int idx = tableFindStr(table, key);
+    if (idx < 0) return false;
+    *value = table->entries[idx].value;
+    return true;
 }
 
 bool tableSetStr(Table* table, ObjString* key, Value value) {

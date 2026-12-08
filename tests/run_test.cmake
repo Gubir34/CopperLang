@@ -1,7 +1,24 @@
 # Runs one .cppr test and compares stdout(+stderr) with the matching .out file.
+# With -DMODE=native or -DMODE=vm the test is first built into a standalone program
+# (`copper build --native` / `--vm`, written to OUTDIR) and that program is run instead.
 get_filename_component(dir ${TEST} DIRECTORY)
 get_filename_component(name ${TEST} NAME_WE)
-execute_process(COMMAND ${COPPER} ${TEST}
+
+if(MODE)
+  set(exe ${OUTDIR}/${name}${EXE_SUFFIX})
+  file(MAKE_DIRECTORY ${OUTDIR})
+  execute_process(COMMAND ${COPPER} build --${MODE} ${name}.cppr -o ${exe}
+                  WORKING_DIRECTORY ${dir}
+                  OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE code)
+  if(NOT code EQUAL 0)
+    message(FATAL_ERROR "copper build --${MODE} failed for ${name} (${code}):\n${out}${err}")
+  endif()
+  set(command ${exe})
+else()
+  set(command ${COPPER} ${TEST})
+endif()
+
+execute_process(COMMAND ${command}
                 WORKING_DIRECTORY ${dir}
                 OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE code)
 set(actual "${out}${err}")
@@ -10,6 +27,10 @@ string(REPLACE "\r\n" "\n" actual "${actual}")   # Windows text-mode stdout
 file(READ ${dir}/${name}.out expected)
 string(REPLACE "\r\n" "\n" expected "${expected}")
 if(NOT actual STREQUAL expected)
-  file(WRITE ${dir}/${name}.actual "${actual}")
-  message(FATAL_ERROR "output mismatch for ${name} (see ${name}.actual)")
+  set(suffix "")
+  if(MODE)
+    set(suffix ".${MODE}")
+  endif()
+  file(WRITE ${dir}/${name}${suffix}.actual "${actual}")
+  message(FATAL_ERROR "output mismatch for ${name} (see ${name}${suffix}.actual)")
 endif()

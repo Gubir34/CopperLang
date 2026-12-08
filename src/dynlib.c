@@ -1,0 +1,151 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dynlib.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+void* dynlib_open(const char* path, char* err, size_t errSize) {
+    HMODULE h = LoadLibraryA(path);
+    if (!h) snprintf(err, errSize, "LoadLibrary failed (error %lu)", (unsigned long)GetLastError());
+    return (void*)h;
+}
+
+void* dynlib_symbol(void* lib, const char* name) {
+    return (void*)GetProcAddress((HMODULE)lib, name);
+}
+
+char* dynlib_tempDir(void) {
+    char buf[MAX_PATH + 1];
+    DWORD n = GetTempPathA(sizeof buf, buf);
+    if (n == 0 || n > MAX_PATH) strcpy(buf, ".\\");
+    size_t len = strlen(buf);
+    if (len > 1 && (buf[len - 1] == '\\' || buf[len - 1] == '/')) buf[len - 1] = '\0';
+    char* r = (char*)malloc(strlen(buf) + 1);
+    strcpy(r, buf);
+    return r;
+}
+
+/* loaded DLLs cannot be deleted: remember them and clean up at exit */
+static char* pendingDelete[16];
+static HMODULE pendingModule[16];
+static int pendingCount = 0;
+
+static void cleanupTemp(void) {
+    for (int i = 0; i < pendingCount; i++) {
+        FreeLibrary(pendingModule[i]);
+        DeleteFileA(pendingDelete[i]);
+        free(pendingDelete[i]);
+    }
+    pendingCount = 0;
+}
+
+void* dynlib_openBytes(const char* data, size_t length, const char* tag, char* err, size_t errSize) {
+    char* dir = dynlib_tempDir();
+    char path[MAX_PATH * 2];
+    snprintf(path, sizeof path, "%s\\copper_%s_%lu_%d.dll", dir, tag, (unsigned long)GetCurrentProcessId(), pendingCount);
+    free(dir);
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        snprintf(err, errSize, "cannot write '%s'", path);
+        return NULL;
+    }
+    size_t w = fwrite(data, 1, length, f);
+    fclose(f);
+    if (w != length) {
+        snprintf(err, errSize, "cannot write '%s'", path);
+        DeleteFileA(path);
+        return NULL;
+    }
+    HMODULE h = LoadLibraryA(path);
+    if (!h) {
+        snprintf(err, errSize, "LoadLibrary failed (error %lu)", (unsigned long)GetLastError());
+        DeleteFileA(path);
+        return NULL;
+    }
+    if (pendingCount < 16) {
+        if (pendingCount == 0) atexit(cleanupTemp);
+        pendingModule[pendingCount] = h;
+        pendingDelete[pendingCount] = (char*)malloc(strlen(path) + 1);
+        strcpy(pendingDelete[pendingCount++], path);
+    }
+    return (void*)h;
+}
+
+#else
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+void* dynlib_open(const char* path, char* err, size_t errSize) {
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) snprintf(err, errSize, "%s", dlerror());
+    return h;
+}
+
+void* dynlib_symbol(void* lib, const char* name) { return dlsym(lib, name); }
+
+char* dynlib_tempDir(void) {
+    const char* t = getenv("TMPDIR");
+    if (!t || !*t) t = "/tmp";
+    char* r = (char*)malloc(strlen(t) + 1);
+    strcpy(r, t);
+    size_t n = strlen(r);
+    if (n > 1 && r[n - 1] == '/') r[n - 1] = '\0';
+    return r;
+}
+
+static bool writeAll(int fd, const char* data, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t w = write(fd, data + done, length - done);
+        if (w <= 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
+
+void* dynlib_openBytes(const char* data, size_t length, const char* tag, char* err, size_t errSize) {
+    char path[4096];
+    int fd = -1;
+    bool temp = false;
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+    fd = memfd_create(tag, MFD_CLOEXEC);
+    if (fd >= 0) snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+#endif
+    if (fd < 0) {
+        char* dir = dynlib_tempDir();
+        snprintf(path, sizeof path, "%s/copper_%s_XXXXXX", dir, tag);
+        free(dir);
+        fd = mkstemp(path);
+        temp = true;
+    }
+    if (fd < 0) {
+        snprintf(err, errSize, "cannot create a temporary file");
+        return NULL;
+    }
+    void* h = NULL;
+    if (writeAll(fd, data, length)) {
+        h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!h) snprintf(err, errSize, "%s", dlerror());
+    } else {
+        snprintf(err, errSize, "write failed");
+    }
+    if (temp) {
+        unlink(path);   /* the mapping stays valid */
+        close(fd);
+    } else if (!h) {
+        close(fd);
+    }
+    /* a loaded memfd stays open: if its number were reused, a later /proc/self/fd/N would be
+       taken by dlopen for the library already loaded under that name */
+    return h;
+}
+#endif

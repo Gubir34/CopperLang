@@ -27,6 +27,7 @@ jobs:
           - name: Windows (MSVC)
             os: windows-latest
             gui_smoke: "1"
+            msvc_env: "1"
           - name: Windows (MinGW)
             os: windows-latest
             cmake_args: -G "MinGW Makefiles"
@@ -40,6 +41,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev xvfb
+
+      # puts cl on PATH, so that copper build --native uses MSVC as well
+      - name: Set up the MSVC environment
+        if: matrix.msvc_env == '1'
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure
         shell: bash

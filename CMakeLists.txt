@@ -23,7 +23,7 @@ else()
     # out-parameters set only on success paths confuse GCC's flow analysis
     target_compile_options(copper_core PRIVATE -Wno-maybe-uninitialized -Wno-stringop-overflow)
   endif()
-  target_link_libraries(copper_core PUBLIC m)
+  target_link_libraries(copper_core PUBLIC m ${CMAKE_DL_LIBS})
 endif()
 
 # ---------------------------------------------------------------- GUI (libui-ng)
@@ -75,7 +75,6 @@ if(COPPER_HAS_GUI)
     target_link_libraries(copper_gui PRIVATE libui)
     target_sources(copper_core PRIVATE src/modules/gui_loader.c)
     target_compile_definitions(copper_core PRIVATE COPPER_GUI_PLUGIN)
-    target_link_libraries(copper_core PUBLIC ${CMAKE_DL_LIBS})
   endif()
 endif()
 message(STATUS "CopperLang gui module: ${COPPER_HAS_GUI} (plugin: ${COPPER_GUI_PLUGIN})")
@@ -100,6 +99,13 @@ if(MINGW)
   # don't require shipping the MinGW runtime DLLs next to copper.exe
   target_link_options(copper PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
+# same 8 MB main-thread stack as Linux and macOS (Windows defaults to 1-2 MB), so deep
+# recursion behaves alike everywhere; built programs are copies of copper and inherit it
+if(MSVC)
+  target_link_options(copper PRIVATE /STACK:8388608)
+elseif(MINGW)
+  target_link_options(copper PRIVATE -Wl,--stack,8388608)
+endif()
 if(WIN32)
   # Common Controls v6 manifest, required by libui-ng's static build
   target_sources(copper PRIVATE src/copper.rc)
@@ -116,13 +122,34 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
+# every test also runs as a program made by `copper build --vm` and `copper build --native`;
+# the native variants need a C compiler when the tests run (cc/gcc/clang on PATH, or cl
+# in a Visual Studio developer prompt)
+set(COPPER_NATIVE_TESTS_DEFAULT ON)
+if(MSVC AND NOT DEFINED ENV{VCINSTALLDIR})
+  set(COPPER_NATIVE_TESTS_DEFAULT OFF)
+endif()
+option(COPPER_NATIVE_TESTS "Also test programs built with copper build --native" ${COPPER_NATIVE_TESTS_DEFAULT})
+set(TEST_MODES "" vm)
+if(COPPER_NATIVE_TESTS)
+  list(APPEND TEST_MODES native)
+endif()
+
 file(GLOB TEST_FILES ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cppr)
 foreach(test_file ${TEST_FILES})
   get_filename_component(test_name ${test_file} NAME_WE)
   if(test_name MATCHES "^gui_" AND NOT COPPER_HAS_GUI)
     continue()
   endif()
-  add_test(NAME ${test_name}
-           COMMAND ${CMAKE_COMMAND} -DCOPPER=$<TARGET_FILE:copper> -DTEST=${test_file}
-                   -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test.cmake)
+  foreach(mode IN LISTS TEST_MODES)
+    if(mode)
+      set(name ${test_name}.${mode})
+    else()
+      set(name ${test_name})
+    endif()
+    add_test(NAME ${name}
+             COMMAND ${CMAKE_COMMAND} -DCOPPER=$<TARGET_FILE:copper> -DTEST=${test_file} -DMODE=${mode}
+                     -DOUTDIR=${CMAKE_BINARY_DIR}/test_programs/${mode} -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test.cmake)
+  endforeach()
 endforeach()

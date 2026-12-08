@@ -28,6 +28,9 @@ cd build && ctest                 # run the test suite
 
 * Windows (MSVC or MinGW) and macOS (Xcode command line tools) need nothing extra: the
   gui module uses Win32 / Cocoa directly.
+* `ctest` runs every test three times: with the interpreter and as programs made by
+  `copper build --vm` and `--native`. `-DCOPPER_NATIVE_TESTS=OFF` skips the native runs
+  (they are off by default for MSVC builds configured outside a developer prompt).
 * `-DCOPPER_GUI=OFF` builds without the gui module. If GTK3 is missing on Linux the
   module is skipped automatically, and `import gui` raises an `ImportError` explaining why.
 * On Linux the gui module is a plugin (`libcopper_gui.so`, next to `copper` or in
@@ -41,12 +44,46 @@ cd build && ctest                 # run the test suite
 copper                         # interactive REPL
 copper script.cppr [args...]   # run a script
 copper check script.cppr       # syntax check only
-copper build script.cppr -o app   # standalone executable (bytecode embedded)
+copper build script.cppr       # standalone executable (see below)
 ```
 
-`copper build` compiles the script and every module it imports to bytecode and appends
-it to a copy of the `copper` executable, so the result runs on machines without
+### copper build
+
+`copper build` compiles the script and every module it imports and appends them to a copy
+of the `copper` executable: the result is a single file that runs on machines without
 CopperLang installed.
+
+```sh
+copper build app.cppr            # automatic: native code if a C compiler is installed, else --vm
+copper build app.cppr --native   # translate to C and compile it (an error without a C compiler)
+copper build app.cppr --vm       # bytecode only, run by the VM
+copper build app.cppr -o myapp   # output name (default: app, or app.exe on Windows)
+```
+
+* `--normal` is another name for the automatic mode.
+* `--cc <compiler>` picks the C compiler. By default copper tries `$CC`, then `cc` (`cl` on
+  Windows), `gcc` and `clang`. On Windows `cl` is found in a Visual Studio developer
+  prompt; MinGW's `gcc` or `clang` work from any prompt when they are on `PATH`.
+* `--emit-c <file.c>` also writes out the generated C code.
+
+With native code every function is translated to C: arithmetic and comparisons on ints and
+floats, local variables, jumps, loops and calls between compiled functions become plain C,
+and everything else (objects, strings, exceptions, imports) calls into the runtime. The C
+compiler turns it into a shared library that is stored inside the executable and loaded when
+it starts, so the program is still a single file and behaves exactly as under the interpreter:
+same errors, same tracebacks, same garbage collector. The generated code needs no CopperLang
+headers or libraries, only a C compiler.
+
+Timings on a Linux x86-64 machine (each benchmark is a function, best of three runs):
+
+| benchmark                                 | `--vm` | `--native` |
+| ----------------------------------------- | -----: | ---------: |
+| `fib(30)`, recursive calls                | 0.13 s |     0.04 s |
+| `for` over `range(5000000)`, int math     | 0.29 s |     0.03 s |
+| `while`, 3,000,000 iterations, float math | 0.16 s |    0.008 s |
+
+Module-level variables are globals, looked up by name, so code at the top level of a file
+gains less than code inside functions: as in Python, hot loops belong in functions.
 
 ## The language
 
@@ -188,7 +225,8 @@ animation).
 ## Project layout
 
 ```
-src/            lexer, compiler, VM, GC, builtins, bundler, platform layer
+src/            lexer, compiler, VM, GC, builtins, bundler, native code generator,
+                platform layer
 src/modules/    stdlib (math, time, random, os, json), tui, gui
 third_party/    libui-ng (MIT)
 tests/          *.cppr scripts with expected *.out output (run by ctest)
@@ -197,9 +235,9 @@ examples/       demo programs
 
 ## Status
 
-* Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles).
-* Next: `copper build --native` (translate bytecode to C and compile it with the system C
-  compiler), then an LLVM backend.
+* Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles and
+  native code through the system C compiler).
+* Next: an LLVM backend.
 
 ## License
 

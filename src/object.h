@@ -60,6 +60,7 @@ typedef struct {
     ObjString** paramNames;  /* arity (+1 if hasRest) entries */
     ObjModule* module;
     struct ObjClass* ownerClass;  /* set for methods, used by super */
+    void* nativeCode;    /* compiled C version (copper build --native), or NULL */
 } ObjFunction;
 
 typedef struct ObjUpvalue {
@@ -123,6 +124,7 @@ struct ObjModule {
 typedef struct {
     Obj obj;
     int64_t start, stop, step;
+    int64_t length;   /* number of items, computed once */
 } ObjRange;
 
 typedef struct {

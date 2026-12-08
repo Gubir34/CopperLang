@@ -16,6 +16,47 @@ typedef struct {
     Value* slots;
 } CallFrame;
 
+/* ---- interface for natively compiled code (see native.c, which emits the same layout) ---- */
+#define COPPER_NATIVE_ABI 4
+typedef struct {
+    void* frame;        /* CallFrame* */
+    Value* slots;
+    Value* k;           /* constants */
+    uint8_t* code;      /* bytecode (operands, line info, handler targets) */
+    Value** sp;         /* &vm.stackTop */
+    uint8_t** ip;       /* &frame->ip (kept current for tracebacks) */
+} NativeCtx;
+typedef bool (*NativeCodeFn)(const NativeCtx* ctx);
+/* per-site cache of a global lookup, owned by the generated code */
+typedef struct {
+    void* table;        /* where the name was found: the module's globals or the builtins */
+    void* globals;      /* for a builtin: the module globals that did not have it ... */
+    uint32_t version;   /* ... and their version then */
+    int32_t index;      /* entry index */
+} GlobalCache;
+typedef struct {
+    int abi;
+    int valueSize;
+    bool (*exec)(void* frame, uint8_t* ip);   /* any instruction, through the interpreter */
+    int (*handle)(void* frame);
+    bool (*falsey)(Value v);
+    int (*iterNext)(Value iter, Value* out);
+    /* direct versions of frequent instructions; names are ObjString* constants */
+    bool (*call)(void* frame, int argc);
+    bool (*invoke)(void* frame, void* name, int argc);
+    bool (*ret)(void* frame);
+    bool (*getGlobal)(void* frame, void* name, GlobalCache* cache);
+    bool (*setGlobal)(void* frame, void* name);
+    bool (*getAttr)(void* name);
+    bool (*setAttr)(void* name);
+    bool (*getIndex)(void);
+    bool (*setIndex)(void);
+    Value (*getUpvalue)(void* frame, int index);
+    void (*setUpvalue)(void* frame, int index, Value v);
+    int* frameCount;   /* for the inline return of functions without closures or try */
+} NativeAPI;
+const NativeAPI* vm_nativeApi(void);
+
 typedef struct {
     int frameCount;
     uint8_t* ip;

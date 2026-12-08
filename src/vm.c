@@ -165,15 +165,15 @@ static void closeUpvalues(Value* last) {
 /* ------------------------------------------------------------------ */
 
 static bool callValue(Value callee, int argc, ObjList* kwnames);
-static bool run(int baseFrame);
+static bool run(int baseFrame, bool step);
 
 static const char* fnName(ObjFunction* f) { return f->name ? f->name->chars : "function"; }
 
-static bool bindArguments(ObjClosure* closure, int argc, ObjList* kwnames) {
+/* defaults, keyword arguments, *rest: kept out of line, its frame is big */
+static NOINLINE bool bindArgumentsSlow(ObjClosure* closure, int argc, ObjList* kwnames) {
     ObjFunction* f = closure->function;
     int nkw = kwnames ? kwnames->items.count : 0;
     int npos = argc - nkw;
-    if (nkw == 0 && npos == f->arity && !f->hasRest) return true;
 
     Value* args = vm.stackTop - argc;
     if (npos > f->arity && !f->hasRest) {
@@ -229,18 +229,43 @@ static bool bindArguments(ObjClosure* closure, int argc, ObjList* kwnames) {
     return true;
 }
 
+static inline bool bindArguments(ObjClosure* closure, int argc, ObjList* kwnames) {
+    ObjFunction* f = closure->function;
+    if ((kwnames == NULL || kwnames->items.count == 0) && argc == f->arity && !f->hasRest) return true;
+    return bindArgumentsSlow(closure, argc, kwnames);
+}
+
+/* natively compiled functions run on the C stack: it must not overflow before FRAMES_MAX */
+static uintptr_t cStackBase;
+static size_t cStackLimit;
+
+static inline bool cStackExhausted(void) { return cStackBase - CURRENT_STACK_POS() > cStackLimit; }
+
+static void initStackGuard(void) {
+    cStackBase = CURRENT_STACK_POS();
+    size_t avail = platform_stackAvailable();
+    size_t margin = avail / 8 > ((size_t)256 << 10) ? avail / 8 : ((size_t)256 << 10);
+    cStackLimit = avail > 2 * margin ? avail - margin : avail / 2;
+}
+
 /* slot (stackTop - argc - 1) already holds the receiver or the closure */
 static bool callClosure(ObjClosure* closure, int argc, ObjList* kwnames) {
     if (!bindArguments(closure, argc, kwnames)) return false;
     ObjFunction* f = closure->function;
     int nparams = f->arity + (f->hasRest ? 1 : 0);
-    if (vm.frameCount == FRAMES_MAX || vm.stackTop + 300 >= vm.stack + STACK_MAX) {
+    if (vm.frameCount == FRAMES_MAX || vm.stackTop + 300 >= vm.stack + STACK_MAX ||
+        (f->nativeCode && cStackExhausted())) {
         return vm_raise(vm.recursionError, "maximum recursion depth exceeded");
     }
     CallFrame* frame = &vm.frames[vm.frameCount++];
     frame->closure = closure;
     frame->ip = f->chunk.code;
     frame->slots = vm.stackTop - nparams - 1;
+    if (f->nativeCode) {
+        /* compiled function: runs to completion here (its RETURN pops the frame) */
+        NativeCtx ctx = {frame, frame->slots, f->chunk.constants.values, f->chunk.code, &vm.stackTop, &frame->ip};
+        return ((NativeCodeFn)f->nativeCode)(&ctx);
+    }
     return true;
 }
 
@@ -337,10 +362,11 @@ bool vm_call(Value callee, int argc, Value* args, Value* result) {
     int savedHandlers = vm.handlerCount;
     ObjDict* savedKw = vm.kwargs;
     if (vm.stackTop + argc + 300 >= vm.stack + STACK_MAX) return vm_raise(vm.recursionError, "stack overflow");
+    if (cStackExhausted()) return vm_raise(vm.recursionError, "maximum recursion depth exceeded");
     push(callee);
     for (int i = 0; i < argc; i++) push(args[i]);
     bool ok = callValue(callee, argc, NULL);
-    if (ok && vm.frameCount > baseFrame) ok = run(baseFrame);
+    if (ok && vm.frameCount > baseFrame) ok = run(baseFrame, false);
     if (!ok) {
         closeUpvalues(savedTop);
         vm.frameCount = baseFrame;
@@ -1403,8 +1429,8 @@ static int iterNext(ObjIterator* it, Value* out) {
         }
         case OBJ_RANGE: {
             ObjRange* r = AS_RANGE(src);
-            if (it->index >= rangeLength(r)) return 0;
-            *out = INT_VAL(r->start + it->index * r->step);
+            if (it->index >= r->length) return 0;
+            *out = INT_VAL((int64_t)((uint64_t)r->start + (uint64_t)it->index * (uint64_t)r->step));
             it->index++;
             return 1;
         }
@@ -1589,7 +1615,41 @@ static ObjClass* findOwnerClass(void) {
     return NULL;
 }
 
-static bool run(int baseFrame) {
+/* receiver.name(args...): [receiver args] -> [result] (or a new frame for a closure) */
+static bool invokeOp(ObjString* name, int argc) {
+    Value receiver = peek(argc);
+    Value* slot = vm.stackTop - argc - 1;
+    if (IS_INSTANCE(receiver)) {
+        ObjInstance* in = AS_INSTANCE(receiver);
+        Value v;
+        if (tableGetStr(&in->fields, name, &v)) {
+            *slot = v;
+            return callValue(v, argc, NULL);
+        }
+        bool found;
+        Value m = classFindMethod(in->klass, name, &found);
+        if (!found)
+            return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", in->klass->name->chars, name->chars);
+        if (IS_CLOSURE(m)) return callClosure(AS_CLOSURE(m), argc, NULL);
+        if (IS_NATIVE(m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
+        *slot = m;
+        return callValue(m, argc, NULL);
+    }
+    Table* methods = NULL;
+    if (IS_STRING(receiver)) methods = &vm.stringMethods;
+    else if (IS_LIST(receiver)) methods = &vm.listMethods;
+    else if (IS_DICT(receiver)) methods = &vm.dictMethods;
+    Value m;
+    if (methods && tableGetStr(methods, name, &m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
+    Value v;
+    if (!vm_getAttr(receiver, name, &v)) return false;
+    *slot = v;
+    return callValue(v, argc, NULL);
+}
+
+/* step: execute the single instruction at frame->ip and return (used by native code);
+   exceptions are then left to the caller instead of searching for handlers */
+static bool run(int baseFrame, bool step) {
     CallFrame* frame = &vm.frames[vm.frameCount - 1];
 
 #define READ_BYTE() (*frame->ip++)
@@ -1802,42 +1862,7 @@ static bool run(int baseFrame) {
             case OP_INVOKE: {
                 ObjString* name = READ_STRING();
                 int argc = READ_BYTE();
-                Value receiver = peek(argc);
-                Value* slot = vm.stackTop - argc - 1;
-                bool ok;
-                if (IS_INSTANCE(receiver)) {
-                    ObjInstance* in = AS_INSTANCE(receiver);
-                    Value v;
-                    if (tableGetStr(&in->fields, name, &v)) {
-                        *slot = v;
-                        ok = callValue(v, argc, NULL);
-                    } else {
-                        bool found;
-                        Value m = classFindMethod(in->klass, name, &found);
-                        if (!found) {
-                            vm_raise(vm.attrError, "'%s' object has no attribute '%s'", in->klass->name->chars, name->chars);
-                            THROW();
-                        }
-                        if (IS_CLOSURE(m)) ok = callClosure(AS_CLOSURE(m), argc, NULL);
-                        else if (IS_NATIVE(m)) ok = callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
-                        else { *slot = m; ok = callValue(m, argc, NULL); }
-                    }
-                } else {
-                    Table* methods = NULL;
-                    if (IS_STRING(receiver)) methods = &vm.stringMethods;
-                    else if (IS_LIST(receiver)) methods = &vm.listMethods;
-                    else if (IS_DICT(receiver)) methods = &vm.dictMethods;
-                    Value m;
-                    if (methods && tableGetStr(methods, name, &m)) {
-                        ok = callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
-                    } else {
-                        Value v;
-                        if (!vm_getAttr(receiver, name, &v)) THROW();
-                        *slot = v;
-                        ok = callValue(v, argc, NULL);
-                    }
-                }
-                if (!ok) THROW();
+                if (!invokeOp(name, argc)) THROW();
                 frame = &vm.frames[vm.frameCount - 1];
                 break;
             }
@@ -1868,7 +1893,7 @@ static bool run(int baseFrame) {
                 vm.frameCount--;
                 vm.stackTop = frame->slots;
                 push(result);
-                if (vm.frameCount == baseFrame) return true;
+                if (vm.frameCount == baseFrame || step) return true;
                 frame = &vm.frames[vm.frameCount - 1];
                 break;
             }
@@ -2006,11 +2031,8 @@ static bool run(int baseFrame) {
                     else vm_raise(vm.valueError, "not enough values to unpack (expected %d, got %d)", n, l->items.count);
                     THROW();
                 }
-                vm.stackTop[-1] = OBJ_VAL(l);  /* keep rooted */
-                Value items[MAX_ARGS + 1];
-                for (int i = 0; i < n; i++) items[i] = l->items.values[i];
-                pop();
-                for (int i = n - 1; i >= 0; i--) push(items[i]);
+                pop();   /* l stays reachable until its items are on the stack: no allocation below */
+                for (int i = n - 1; i >= 0; i--) push(l->items.values[i]);
                 break;
             }
 
@@ -2149,9 +2171,11 @@ static bool run(int baseFrame) {
                 vm_raise(vm.errorClass, "internal error: bad opcode %d", instruction);
                 THROW();
         }
+        if (step) return true;
         continue;
 
     exception:
+        if (step) return false;
         if (vm.handlerCount > 0 && vm.handlers[vm.handlerCount - 1].frameCount > baseFrame) {
             Handler h = vm.handlers[--vm.handlerCount];
             closeUpvalues(h.stackTop);
@@ -2171,6 +2195,191 @@ static bool run(int baseFrame) {
 #undef READ_STRING
 #undef THROW
 }
+
+/* ------------------------------------------------------------------ */
+/* Runtime interface for natively compiled code (copper build --native) */
+/* ------------------------------------------------------------------ */
+
+/* after a call pushed interpreted frames: runs them to completion */
+static bool finishCall(int base, int savedHandlers) {
+    bool ok = run(base, false);
+    if (!ok) {
+        if (vm.frameCount > base) vm.frameCount = base;
+        if (vm.handlerCount > savedHandlers) vm.handlerCount = savedHandlers;
+    }
+    return ok;
+}
+
+/* executes the instruction at ip in the native function's frame (and whatever it calls) */
+static bool nativeExec(void* framep, uint8_t* ip) {
+    CallFrame* frame = (CallFrame*)framep;
+    frame->ip = ip;
+    int base = vm.frameCount;
+    int savedHandlers = vm.handlerCount;
+    if (!run(base, true)) {
+        if (vm.frameCount > base) vm.frameCount = base;
+        if (vm.handlerCount > savedHandlers) vm.handlerCount = savedHandlers;
+        return false;
+    }
+    return vm.frameCount > base ? finishCall(base, savedHandlers) : true;
+}
+
+/* after an exception: if this frame has a handler, unwinds to it and returns the bytecode
+   offset to continue at; -1 when the exception leaves the function */
+static int nativeHandle(void* framep) {
+    CallFrame* frame = (CallFrame*)framep;
+    int myCount = (int)(frame - vm.frames) + 1;
+    if (vm.frameCount > myCount) vm.frameCount = myCount;
+    while (vm.handlerCount > 0 && vm.handlers[vm.handlerCount - 1].frameCount > myCount) vm.handlerCount--;
+    if (vm.handlerCount > 0 && vm.handlers[vm.handlerCount - 1].frameCount == myCount) {
+        Handler h = vm.handlers[--vm.handlerCount];
+        closeUpvalues(h.stackTop);
+        vm.stackTop = h.stackTop;
+        push(vm.exception);
+        return (int)(h.ip - frame->closure->function->chunk.code);
+    }
+    return -1;
+}
+
+static bool nativeFalsey(Value v) { return isFalsey(v); }
+
+static int nativeIterNext(Value iter, Value* out) { return iterNext(AS_ITERATOR(iter), out); }
+
+/* direct versions of frequent instructions: they skip the interpreter loop. The generated code
+   keeps vm.stackTop and frame->ip current before calling them. */
+static NOINLINE bool nativeCallSlow(int argc) {
+    int base = vm.frameCount;
+    int savedHandlers = vm.handlerCount;
+    if (!callValue(peek(argc), argc, NULL)) return false;
+    return vm.frameCount > base ? finishCall(base, savedHandlers) : true;
+}
+
+static bool nativeCall(void* framep, int argc) {
+    (void)framep;
+    Value callee = vm.stackTop[-1 - argc];
+    if (IS_CLOSURE(callee)) {
+        /* compiled function called with exactly its parameters: straight in */
+        ObjClosure* cl = AS_CLOSURE(callee);
+        ObjFunction* f = cl->function;
+        if (f->nativeCode && argc == f->arity && !f->hasRest && !f->isMethod && vm.frameCount < FRAMES_MAX &&
+            vm.stackTop + 300 < vm.stack + STACK_MAX && !cStackExhausted()) {
+            CallFrame* frame = &vm.frames[vm.frameCount++];
+            frame->closure = cl;
+            frame->ip = f->chunk.code;
+            frame->slots = vm.stackTop - argc - 1;
+            NativeCtx ctx = {frame, frame->slots, f->chunk.constants.values, f->chunk.code, &vm.stackTop, &frame->ip};
+            return ((NativeCodeFn)f->nativeCode)(&ctx);
+        }
+    }
+    return nativeCallSlow(argc);
+}
+
+static bool nativeInvoke(void* framep, void* name, int argc) {
+    (void)framep;
+    int base = vm.frameCount;
+    int savedHandlers = vm.handlerCount;
+    if (!invokeOp((ObjString*)name, argc)) return false;
+    return vm.frameCount > base ? finishCall(base, savedHandlers) : true;
+}
+
+static bool nativeReturn(void* framep) {
+    CallFrame* frame = (CallFrame*)framep;
+    Value result = pop();
+    closeUpvalues(frame->slots);
+    popHandlersOfFrame(vm.frameCount);
+    vm.frameCount--;
+    vm.stackTop = frame->slots;
+    push(result);
+    return true;
+}
+
+static NOINLINE bool nativeGetGlobalSlow(Table* globals, ObjString* name, GlobalCache* cache) {
+    int i = tableFindStr(globals, name);
+    if (i >= 0) {
+        cache->table = globals;
+        cache->index = i;
+        push(globals->entries[i].value);
+        return true;
+    }
+    i = tableFindStr(&vm.builtins, name);
+    if (i >= 0) {
+        cache->table = &vm.builtins;
+        cache->globals = globals;
+        cache->version = globals->version;
+        cache->index = i;
+        push(vm.builtins.entries[i].value);
+        return true;
+    }
+    return vm_raise(vm.nameError, "name '%s' is not defined", name->chars);
+}
+
+/* a cached entry is used only if it is still the live entry of this very name, and a builtin
+   only while the module has not gained or lost a global since */
+static bool nativeGetGlobal(void* framep, void* namep, GlobalCache* cache) {
+    Table* globals = &((CallFrame*)framep)->closure->function->module->globals;
+    Table* t = (Table*)cache->table;
+    if (t == globals || (t == &vm.builtins && cache->globals == globals && cache->version == globals->version)) {
+        int32_t i = cache->index;
+        if (i < t->entryCount) {
+            Entry* e = &t->entries[i];
+            if (e->live && IS_OBJ(e->key) && AS_OBJ(e->key) == (Obj*)namep) {
+                push(e->value);
+                return true;
+            }
+        }
+    }
+    return nativeGetGlobalSlow(globals, (ObjString*)namep, cache);
+}
+
+static bool nativeSetGlobal(void* framep, void* name) {
+    CallFrame* frame = (CallFrame*)framep;
+    tableSetStr(&frame->closure->function->module->globals, (ObjString*)name, peek(0));
+    pop();
+    return true;
+}
+
+static bool nativeGetAttr(void* name) {
+    Value v;
+    if (!vm_getAttr(peek(0), (ObjString*)name, &v)) return false;
+    vm.stackTop[-1] = v;
+    return true;
+}
+
+static bool nativeSetAttr(void* name) {
+    if (!setAttr(peek(1), (ObjString*)name, peek(0))) return false;
+    vm.stackTop -= 2;
+    return true;
+}
+
+static bool nativeGetIndex(void) {
+    Value v;
+    if (!getIndex(peek(1), peek(0), &v)) return false;
+    vm.stackTop -= 2;
+    push(v);
+    return true;
+}
+
+static bool nativeSetIndex(void) {
+    if (!setIndex(peek(2), peek(1), peek(0))) return false;
+    vm.stackTop -= 3;
+    return true;
+}
+
+static Value nativeGetUpvalue(void* framep, int i) {
+    return *((CallFrame*)framep)->closure->upvalues[i]->location;
+}
+
+static void nativeSetUpvalue(void* framep, int i, Value v) {
+    *((CallFrame*)framep)->closure->upvalues[i]->location = v;
+}
+
+static const NativeAPI nativeApi = {
+    COPPER_NATIVE_ABI, (int)sizeof(Value), nativeExec, nativeHandle, nativeFalsey, nativeIterNext,
+    nativeCall, nativeInvoke, nativeReturn, nativeGetGlobal, nativeSetGlobal, nativeGetAttr, nativeSetAttr,
+    nativeGetIndex, nativeSetIndex, nativeGetUpvalue, nativeSetUpvalue, &vm.frameCount,
+};
+
+const NativeAPI* vm_nativeApi(void) { return &nativeApi; }
 
 /* ------------------------------------------------------------------ */
 /* Setup                                                               */
@@ -2228,6 +2437,7 @@ ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super) {
 }
 
 void initVM(int argc, char** argv) {
+    initStackGuard();
     vm.stack = (Value*)malloc(sizeof(Value) * STACK_MAX);
     resetStack();
     vm.objects = NULL;

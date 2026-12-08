@@ -281,13 +281,19 @@ static int runPayload(const char* data, size_t length, const char* exePath) {
         return 70;
     }
     int count = getI32(&r);
+    if (r.bad || count < 1 || count > 4096) {
+        fprintf(stderr, "copper: corrupt bundle\n");
+        return 70;
+    }
     ObjFunction* mainFn = NULL;
     ObjString* mainPath = NULL;
+    ObjFunction** roots = (ObjFunction**)calloc((size_t)count, sizeof(ObjFunction*));
     for (int i = 0; i < count && !r.bad; i++) {
         ObjString* name = getStr(&r);
         vm_push(name ? OBJ_VAL(name) : NIL_VAL);
         ObjFunction* fn = readFunction(&r, NULL);
         if (!fn || !name) { vm_pop(); r.bad = true; break; }
+        roots[i] = fn;
         if (i == 0) {
             mainFn = fn;
             mainPath = name;
@@ -314,8 +320,22 @@ static int runPayload(const char* data, size_t length, const char* exePath) {
     }
     if (r.bad || !mainFn) {
         fprintf(stderr, "copper: corrupt bundle\n");
+        free(roots);
         return 70;
     }
+    /* natively compiled code (copper build --native): bind it to the functions it was made from;
+       if it cannot be loaded the bytecode still runs */
+    const char* lib;
+    size_t libSize;
+    if (bundle_findBlob("native", &lib, &libSize)) {
+        NativeFnList fns = {NULL, 0, 0};
+        for (int i = 0; i < count; i++) native_collect(roots[i], &fns);
+        char err[512];
+        if (!native_load(lib, libSize, fns.items, fns.count, true, err, sizeof err))
+            fprintf(stderr, "copper: warning: native code not loaded (%s), running the bytecode\n", err);
+        free(fns.items);
+    }
+    free(roots);
     free(vm.mainDir);
     vm.mainDir = exePath ? platform_dirname(exePath) : NULL;
     ObjModule* m = newMainModule(mainPath->chars);
@@ -332,11 +352,6 @@ int bundle_run(BundleData* b) {
     int code = runPayload(b->data, b->length, exe);
     free(exe);
     return code;
-}
-
-/* entry point used by natively compiled programs */
-int copper_run_embedded(const unsigned char* data, size_t length) {
-    return runPayload((const char*)data, length, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -489,23 +504,100 @@ static bool writeBundledExe(const char* exePath, const char* out, StrBuf* payloa
     return true;
 }
 
+typedef enum { MODE_AUTO, MODE_NATIVE, MODE_VM } BuildMode;
+
+/* the C translation of the program compiled into a shared library, or NULL (with a message
+   unless the mode is automatic and simply no compiler is installed) */
+static char* buildNativeLibrary(BuildMode mode, const char* cc, const char* emitC, size_t* size, bool* failed) {
+    NativeFnList fns = {NULL, 0, 0};
+    for (int i = 0; i < moduleCountB; i++) native_collect(modulesB[i].fn, &fns);
+    StrBuf csrc;
+    sb_init(&csrc);
+    char* lib = NULL;
+    *failed = false;
+    if (!native_generate(fns.items, fns.count, &csrc)) {
+        fprintf(stderr, "copper build: %s: the bytecode could not be translated to C\n",
+                mode == MODE_NATIVE ? "error" : "note");
+        *failed = mode == MODE_NATIVE;
+        goto done;
+    }
+    if (emitC) {
+        if (!platform_writeFile(emitC, csrc.data, csrc.length, false)) {
+            fprintf(stderr, "copper build: cannot write '%s'\n", emitC);
+            *failed = true;
+            goto done;
+        }
+    }
+    if (mode == MODE_VM) goto done;
+    char* compiler = native_findCompiler(cc);
+    if (!compiler) {
+        if (mode == MODE_NATIVE || cc) {
+            if (cc) fprintf(stderr, "copper build: the C compiler '%s' does not work\n", cc);
+            else fprintf(stderr, "copper build: no C compiler found (install gcc or clang, or pass --cc)\n");
+            *failed = true;
+        }
+        goto done;   /* automatic mode: quietly build a --vm executable */
+    }
+    if (!native_compile(csrc.data, csrc.length, compiler, mode == MODE_NATIVE, &lib, size)) {
+        if (mode == MODE_NATIVE) *failed = true;
+        else fprintf(stderr, "copper build: note: the C compiler (%s) failed, building with --vm instead "
+                             "(use --native to see its errors)\n", compiler);
+        lib = NULL;
+    } else {
+        /* make sure the library loads and matches before shipping it */
+        char err[512];
+        if (!native_load(lib, *size, fns.items, fns.count, false, err, sizeof err)) {
+            fprintf(stderr, "copper build: %s: the compiled native code does not load: %s\n",
+                    mode == MODE_NATIVE ? "error" : "note", err);
+            *failed = mode == MODE_NATIVE;
+            free(lib);
+            lib = NULL;
+        }
+    }
+    free(compiler);
+done:
+    sb_free(&csrc);
+    free(fns.items);
+    return lib;
+}
+
+static const char* buildUsage =
+    "usage: copper build <file.cppr> [-o output] [--native | --vm | --normal] [--cc compiler] [--emit-c file.c]\n";
+
 int build_command(int argc, char** argv, const char* exePath) {
     const char* src = NULL;
     const char* out = NULL;
-    bool native = false;
+    BuildMode mode = MODE_AUTO;
     const char* cc = NULL;
+    const char* emitC = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
-        else if (strcmp(argv[i], "--native") == 0) native = true;
+        else if (strcmp(argv[i], "--native") == 0) mode = MODE_NATIVE;
+        else if (strcmp(argv[i], "--vm") == 0) mode = MODE_VM;
+        else if (strcmp(argv[i], "--normal") == 0) mode = MODE_AUTO;
         else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) cc = argv[++i];
-        else if (argv[i][0] == '-') {
-            fprintf(stderr, "copper build: unknown option '%s'\n", argv[i]);
+        else if (strcmp(argv[i], "--emit-c") == 0 && i + 1 < argc) emitC = argv[++i];
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("%s", buildUsage);
+            printf("  (default)   native code if a C compiler (gcc, clang, MSVC) is installed, else --vm\n"
+                   "  --native    translate to C and compile it; fails without a C compiler\n"
+                   "  --vm        bytecode only (runs on the built-in virtual machine)\n"
+                   "  --normal    same as the default\n"
+                   "  --cc        the C compiler to use (default: $CC, then cc/cl, gcc, clang)\n"
+                   "  --emit-c    also write the generated C source to a file\n");
+            return 0;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "copper build: unknown option '%s'\n%s", argv[i], buildUsage);
             return 64;
         } else src = argv[i];
     }
     if (!src) {
-        fprintf(stderr, "usage: copper build <file.cppr> [-o output] [--native] [--cc compiler]\n");
+        fprintf(stderr, "%s", buildUsage);
         return 64;
+    }
+    if (!exePath) {
+        fprintf(stderr, "copper build: cannot locate the copper executable\n");
+        return 1;
     }
     char* mainDir = platform_dirname(src);
     moduleCountB = 0;
@@ -525,27 +617,41 @@ int build_command(int argc, char** argv, const char* exePath) {
         putStr(&payload, nm);
         serializeFunction(&payload, modulesB[i].fn);
     }
+
+    bool ok = true;
+    size_t nativeSize = 0;
+    char* nativeLib = NULL;
+    if (mode != MODE_VM || emitC) {
+        bool failed;
+        nativeLib = buildNativeLibrary(mode, cc, emitC, &nativeSize, &failed);
+        if (failed) ok = false;
+    }
+
     /* blobs: on Linux the gui module is a plugin (so copper itself does not need GTK);
        programs that import gui carry it inside so they stay a single file */
-    int nblobs = 0;
     char* plugin = NULL;
     size_t pluginSize = 0;
-    if (buildUsesGui) {
+    if (ok && buildUsesGui) {
         char* pluginPath = gui_pluginPath();
         if (pluginPath) {
             plugin = platform_readFile(pluginPath, &pluginSize);
             free(pluginPath);
         }
-        if (plugin) nblobs = 1;
-        else if (gui_isPlugin())
+        if (!plugin && gui_isPlugin())
             fprintf(stderr, "copper build: warning: gui plugin not found, the program will need it at runtime\n");
     }
-    putI32(&payload, nblobs);
+    putI32(&payload, (plugin ? 1 : 0) + (nativeLib ? 1 : 0));
     if (plugin) {
         putStr(&payload, cstr("gui"));
         putI32(&payload, (int32_t)pluginSize);
         sb_append(&payload, plugin, pluginSize);
         free(plugin);
+    }
+    if (nativeLib) {
+        putStr(&payload, cstr("native"));
+        putI32(&payload, (int32_t)nativeSize);
+        sb_append(&payload, nativeLib, nativeSize);
+        free(nativeLib);
     }
 
     char* outName = out ? NULL : defaultOutputName(src);
@@ -561,18 +667,10 @@ int build_command(int argc, char** argv, const char* exePath) {
     }
 #endif
     const char* target = out ? out : outName;
-    bool ok;
-    if (native) {
-        ok = native_build(src, target, &payload, cc);
-    } else {
-        if (!exePath) {
-            fprintf(stderr, "copper build: cannot locate the copper executable\n");
-            ok = false;
-        } else {
-            ok = writeBundledExe(exePath, target, &payload);
-        }
-    }
-    if (ok) printf("built %s%s (%d module%s)\n", target, native ? " [native]" : "", moduleCountB, moduleCountB == 1 ? "" : "s");
+    if (ok) ok = writeBundledExe(exePath, target, &payload);
+    if (ok)
+        printf("built %s (%s, %d module%s)\n", target, nativeSize ? "native" : "vm", moduleCountB,
+               moduleCountB == 1 ? "" : "s");
 
     for (int i = 0; i < moduleCountB; i++) {
         free(modulesB[i].name);

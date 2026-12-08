@@ -322,3 +322,24 @@ int platform_system(const char* cmd) {
     fflush(stdout);
     return system(cmd);
 }
+
+#ifdef _WIN32
+size_t platform_stackAvailable(void) {
+    MEMORY_BASIC_INFORMATION mbi;
+    char here = 0;
+    if (VirtualQuery(&here, &mbi, sizeof mbi) == 0) return (size_t)1 << 20;
+    return (size_t)(&here - (char*)mbi.AllocationBase);   /* the stack's reservation starts there */
+}
+#else
+#include <sys/resource.h>
+size_t platform_stackAvailable(void) {
+    struct rlimit rl;
+    size_t size = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+        if (rl.rlim_cur == RLIM_INFINITY) size = (size_t)64 << 20;
+        else size = (size_t)rl.rlim_cur;
+    }
+    if (size > ((size_t)256 << 20)) size = (size_t)256 << 20;
+    return size;
+}
+#endif

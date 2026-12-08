@@ -1,0 +1,259 @@
+# Exercises what `copper build --native` turns into inline C and the paths that leave it:
+# mixed types, int overflow, exceptions in the middle of expressions, user operators,
+# closures, deep recursion. The output must be the same with and without --native.
+
+def arith():
+    big = 4611686018427387904
+    print(big + big, big * 4, -big - big - big)
+    m = -9223372036854775807 - 1
+    print(-m, m // -1, m % -1)
+    print(7 // 2, -7 // 2, 7 // -2, -7 // -2, 7 % 3, -7 % 3, 7 % -3, -7 % -3)
+    print(7.5 // 2, -7.5 % 2, 1 / 4, 3 / 1.5, 2 * 0.25, 1 - 0.5)
+    x = 10
+    y = 3
+    print(x + y * 2 - (x - y) * (x + y) // 4 % 5)
+    f = 2.5
+    print(f + x, x - f, f * x, x / f, -f, -x)
+    s = "ab"
+    print(s + "cd" + str(x), s * 3, [1, 2] + [3], [0] * 4)
+    t = 1
+    t = (((((t + 1) * 2 + 3) * 4 + 5) * 6 + 7) * 8 + 9)
+    print(t)
+
+def compare():
+    nan = float("nan")
+    print(1 < 2, 2 <= 2, 3 > 4, 4 >= 5, 1 == 1.0, 2 != 2.0)
+    print(nan < 1, nan > 1, nan == nan, nan != nan, nan <= nan)
+    print("a" < "b", "b" <= "a", [1, 2] == [1, 2], "1" == 1, nil == nil, True == True, True != False)
+    print(1 < 1.5, 2.5 > 2, 2 >= 2.0)
+    a = [1]
+    b = a
+    print(a is b, a is [1], nil is nil, 1 is 1, is_nil(nil), is_nil(0))
+    x = 5
+    print(1 < x < 10, 1 < x > 10, 0 <= x - 5 <= 0)
+
+def is_nil(v):
+    return v is nil
+
+def boom():
+    raise ValueError("should not be called")
+
+def logic():
+    print(0 or "default", "" or [] or "last", 5 and 7, 0 and boom(), nil or 0)
+    print(not 0, not 1, not "", not [0], not nil)
+    n = 0
+    for i in range(10):
+        if i % 2 == 0 and i > 2 or i == 1:
+            n += i
+    print("n", n)
+
+def failing(v):
+    if v > 2:
+        raise ValueError(f"too big: {v}")
+    return v * 10
+
+class Broken:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        raise ValueError("broken iterator")
+
+def exceptions():
+    total = 0
+    for i in range(5):
+        try:
+            total = total + 1 + failing(i) + 100
+        except ValueError as e:
+            print("caught", e, "total", total)
+    print("total", total)
+    try:
+        r = [1, 2, 3 + (5 // 0), 4]
+    except ZeroDivisionError as e:
+        print("zero:", e)
+    try:
+        q = 1 + "x"
+    except TypeError as e:
+        print("type:", e)
+    try:
+        try:
+            {}["missing"]
+        except KeyError as e:
+            print("inner", e)
+            raise
+    except KeyError as e:
+        print("outer", e)
+    finally:
+        print("finally")
+    seen = 0
+    try:
+        for v in Broken():
+            seen += 1
+    except ValueError as e:
+        print("iterator:", e, seen)
+    for attempt in range(3):
+        try:
+            if attempt < 2:
+                raise ValueError(f"attempt {attempt}")
+            print("succeeded on", attempt)
+        except ValueError as e:
+            print("retry after", e)
+        else:
+            print("no error")
+
+class V:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def __add__(self, o):
+        return V(self.x + o.x, self.y + o.y)
+    def __sub__(self, o):
+        return V(self.x - o.x, self.y - o.y)
+    def __mul__(self, k):
+        return V(self.x * k, self.y * k)
+    def __eq__(self, o):
+        return self.x == o.x and self.y == o.y
+    def __lt__(self, o):
+        return self.x * self.x + self.y * self.y < o.x * o.x + o.y * o.y
+    def __neg__(self):
+        return V(-self.x, -self.y)
+    def __repr__(self):
+        return f"V({self.x}, {self.y})"
+
+def operators():
+    a = V(1, 2)
+    b = V(3, 4)
+    print(a + b, b - a, a * 3, -a, a == V(1, 2), a == b, a < b, b < a)
+    if a < b:
+        print("a is shorter")
+    print(sorted([V(3, 0), V(1, 1), V(0, 2)]))
+
+def closures():
+    def make_adder(k):
+        return lambda v: v + k
+    add5 = make_adder(5)
+    print(add5(10), make_adder(-1)(1))
+    def counter():
+        count = 0
+        def inc(step=1):
+            nonlocal count
+            count += step
+            return count
+        return inc
+    c = counter()
+    c()
+    c(5)
+    print("count", c())
+    scale = 3
+    print(list(map(fn(v) => v * scale, [1, 2, 3])))
+
+def depth(n):
+    if n == 0:
+        return 0
+    return 1 + depth(n - 1)
+
+def kw(a, b=2, *rest):
+    return f"{a} {b} {rest}"
+
+def calls():
+    print(kw(1), kw(1, 3), kw(1, 2, 3, 4), kw(b=5, a=0))
+    args = [7, 8, 9]
+    print(kw(*args), max(3, 9, 2), min([4, 1]), len("abc"))
+    print(depth(1000))
+
+def assignments():
+    a, b, c = 1, 2, 3
+    a, b = b, a
+    print(a, b, c)
+    xs = [1, 2, 3]
+    xs[1] += 10
+    xs[-1] *= 2
+    print(xs)
+    p = V(1, 1)
+    p.x += 5
+    print(p)
+    one = 1
+    many = [one, one + 1, one + 2, one + 3, one + 4, one + 5, one + 6, one + 7, one + 8, one + 9,
+            one + 10, one + 11, one + 12, one + 13, one + 14, one + 15, one + 16, one + 17, one + 18]
+    print(len(many), sum(many), many[-1])
+    print({"k" + str(i): i * i for i in range(4)})
+
+def loops():
+    out = []
+    for ch in "héllo":
+        out.append(ch.upper())
+    print("".join(out))
+    s = 0
+    for i in range(10, 0, -3):
+        s += i
+    print(s)
+    i = 0
+    while True:
+        i += 1
+        if i > 100:
+            break
+        if i % 7:
+            continue
+        s += i
+    print(s)
+    for i in range(3):
+        pass
+    else:
+        print("for-else", i)
+    grid = [[r * 3 + c for c in range(3)] for r in range(3)]
+    print(grid, [row[1] for row in grid])
+
+def dead(v):
+    if v:
+        return "yes"
+    else:
+        return "no"
+    print("unreachable")
+
+class Temp:
+    def __init__(self):
+        self._c = 0
+    @property
+    def c(self):
+        return self._c
+    @c.setter
+    def c(self, v):
+        self._c = v * 2
+
+def misc():
+    xs = [1, 2, 3]
+    del xs[0]
+    print(xs, dead(1), dead(0))
+    try:
+        assert len(xs) == 5, "length mismatch"
+    except AssertionError as e:
+        print("assert:", e)
+    t = Temp()
+    t.c = 21
+    print(t.c)
+
+arith()
+compare()
+logic()
+exceptions()
+operators()
+closures()
+calls()
+assignments()
+loops()
+misc()
+
+counter_g = 0
+def bump():
+    global counter_g
+    counter_g += 1
+for i in range(3):
+    bump()
+print("global", counter_g)
+
+def level2(v):
+    return v + nil
+
+def level1(v):
+    return level2(v) * 2
+
+level1(1)

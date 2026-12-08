@@ -20,6 +20,7 @@ typedef struct {
     Entry* entries;
     int32_t* index;     /* -1 empty, -2 tombstone, else entry idx */
     int indexCapacity;  /* power of two */
+    uint32_t version;   /* changes whenever a key is added or removed */
 } Table;
 
 void initTable(Table* table);
@@ -37,6 +38,8 @@ void markTable(Table* table);
 
 /* convenience for string keys */
 bool tableGetStr(Table* table, ObjString* key, Value* value);
+/* index in table->entries of a string key, or -1 */
+int tableFindStr(Table* table, ObjString* key);
 bool tableSetStr(Table* table, ObjString* key, Value value);
 
 #endif

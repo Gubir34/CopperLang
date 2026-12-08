@@ -11,8 +11,13 @@ echo "using $COPPER"
 
 # copper build: the result must run from another directory
 mkdir -p dist
-"$COPPER" build tests/basics.cppr -o dist/basics
+"$COPPER" build --vm tests/basics.cppr -o dist/basics
 (cd dist && ./basics > basics.txt) && head -3 dist/basics.txt
+
+# every CI machine has a C compiler, so the automatic mode must produce native code
+"$COPPER" build tests/basics.cppr -o dist/basics_native | tee dist/build.log
+grep -q "(native" dist/build.log || { echo "expected a native build"; exit 1; }
+(cd dist && ./basics_native > basics_native.txt) && cmp dist/basics.txt dist/basics_native.txt
 
 if [ "${GUI_SMOKE:-0}" = "1" ]; then
   ${GUI_RUNNER:-} "$COPPER" ci/gui_smoke.cppr

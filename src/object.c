@@ -81,6 +81,7 @@ ObjFunction* newFunction(ObjModule* module) {
     f->numDefaults = 0;
     f->hasRest = false;
     f->isMethod = false;
+    f->nativeCode = NULL;
     f->upvalueCount = 0;
     f->name = NULL;
     f->paramNames = NULL;
@@ -166,11 +167,28 @@ ObjModule* newModule(ObjString* name, ObjString* path) {
     return m;
 }
 
+/* exact even at the edges of int64 (the difference is taken unsigned) */
+static int64_t computeRangeLength(int64_t start, int64_t stop, int64_t step) {
+    uint64_t diff, s;
+    if (step > 0 && start < stop) {
+        diff = (uint64_t)stop - (uint64_t)start;
+        s = (uint64_t)step;
+    } else if (step < 0 && start > stop) {
+        diff = (uint64_t)start - (uint64_t)stop;
+        s = (uint64_t)0 - (uint64_t)step;
+    } else {
+        return 0;
+    }
+    uint64_t n = (diff - 1) / s + 1;
+    return n > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)n;
+}
+
 ObjRange* newRange(int64_t start, int64_t stop, int64_t step) {
     ObjRange* r = ALLOCATE_OBJ(ObjRange, OBJ_RANGE);
     r->start = start;
     r->stop = stop;
     r->step = step;
+    r->length = computeRangeLength(start, stop, step);
     return r;
 }
 
@@ -183,11 +201,7 @@ ObjIterator* newIterator(Value source) {
     return it;
 }
 
-int64_t rangeLength(ObjRange* r) {
-    if (r->step > 0 && r->start < r->stop) return (r->stop - r->start + r->step - 1) / r->step;
-    if (r->step < 0 && r->start > r->stop) return (r->start - r->stop - r->step - 1) / (-r->step);
-    return 0;
-}
+int64_t rangeLength(ObjRange* r) { return r->length; }
 
 bool classIsSubclass(ObjClass* klass, ObjClass* base) {
     for (ObjClass* k = klass; k != NULL; k = k->superclass)
