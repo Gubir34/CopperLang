@@ -198,3 +198,8 @@ examples/       demo programs
 * Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles).
 * Next: `copper build --native` (translate bytecode to C and compile it with the system C
   compiler), then an LLVM backend.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The vendored libui-ng in `third_party/libui-ng` is also MIT
+licensed (see its `LICENSE.md`).
