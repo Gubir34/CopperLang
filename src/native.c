@@ -474,9 +474,33 @@ static void emitArith(VStack* v, int off, const char* ov, char op) {
     v->e[0].isConst = false;
 }
 
+/* whether entry pos is a constant, and which */
+static bool vConst(VStack* v, int pos, Value* c) {
+    if (!v->e[pos].isConst) return false;
+    *c = v->f->chunk.constants.values[v->e[pos].k];
+    return true;
+}
+
+/* an operation whose inline path can never run (a constant zero divisor, a constant string
+   operand) is emitted as the VM call alone: smaller, and MSVC rejects a constant division by
+   zero even in a dead branch (C2124) */
+static void emitSlowOnly(VStack* v, int off, int pops) {
+    sb_puts(v->o, "    ");
+    vSlow(v, off, pops);
+    sb_puts(v->o, "\n");
+    v->n = 1;
+    v->e[0].isConst = false;
+}
+
 static void emitDiv(VStack* v, int off) {
     vNeed(v, 2);
     vFlushBelow(v, 2);
+    Value c;
+    if ((vConst(v, 0, &c) && !IS_INT(c) && !IS_FLOAT(c)) ||
+        (vConst(v, 1, &c) && (IS_INT(c) ? AS_INT(c) == 0 : !IS_FLOAT(c) || AS_FLOAT(c) == 0.0))) {
+        emitSlowOnly(v, off, 2);
+        return;
+    }
     Opnd a, b;
     opnd(v, 0, &a);
     opnd(v, 1, &b);
@@ -491,6 +515,12 @@ static void emitDiv(VStack* v, int off) {
 static void emitFloorOp(VStack* v, int off, bool mod) {
     vNeed(v, 2);
     vFlushBelow(v, 2);
+    Value c;
+    if ((vConst(v, 0, &c) && !IS_INT(c)) ||
+        (vConst(v, 1, &c) && (!IS_INT(c) || AS_INT(c) == 0 || AS_INT(c) == -1))) {
+        emitSlowOnly(v, off, 2);   /* also "..." % args, the string formatting */
+        return;
+    }
     Opnd a, b;
     opnd(v, 0, &a);
     opnd(v, 1, &b);
@@ -506,6 +536,11 @@ static void emitFloorOp(VStack* v, int off, bool mod) {
 static void emitNeg(VStack* v, int off) {
     vNeed(v, 1);
     vFlushBelow(v, 1);
+    Value c;
+    if (vConst(v, 0, &c) && !IS_FLOAT(c) && (!IS_INT(c) || AS_INT(c) == INT64_MIN)) {
+        emitSlowOnly(v, off, 1);
+        return;
+    }
     Opnd a;
     opnd(v, 0, &a);
     sb_printf(v->o, "    if (%s && %s != INT64_MIN) t0 = mkint(-%s);\n", a.isInt, a.i, a.i);
