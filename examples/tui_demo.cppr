@@ -1,0 +1,56 @@
+# CopperLang TUI demo: run with `copper examples/tui_demo.cppr`
+import tui
+import time
+import random
+
+def dashboard(scr):
+    values = [random.randint(10, 90) for i in range(12)]
+    progress = 0.0
+    while true:
+        w = scr.width()
+        h = scr.height()
+        scr.clear()
+        scr.box(0, 0, w, h, title="CopperLang Dashboard", style="round", fg="cyan")
+        scr.write(2, 2, "Time: " + time.strftime("%H:%M:%S"), fg="yellow", bold=true)
+        scr.write(2, 3, f"Terminal: {w}x{h}", fg="gray")
+
+        scr.write(2, 5, "Download", bold=true)
+        scr.progress(12, 5, min(40, w - 20), progress)
+        scr.write(14 + min(40, w - 20), 5, f"{progress * 100:.0f}%")
+
+        scr.write(2, 7, "Chart", bold=true)
+        for i, v in enumerate(values):
+            bar = v * 8 // 100
+            for j in range(bar):
+                scr.write(4 + i * 3, 16 - j, "██", fg="green" if j < 5 else "yellow")
+        scr.write(2, h - 2, "q: quit  space: shuffle", fg="gray")
+        scr.render()
+
+        key = scr.key(timeout=0.1)
+        if key == "q" or key == "esc":
+            return
+        elif key == "space":
+            values = [random.randint(10, 90) for i in range(12)]
+        progress = progress + 0.01
+        if progress > 1:
+            progress = 0.0
+
+while true:
+    choice = tui.menu("CopperLang TUI", ["Dashboard", "Ask my name", "Pick languages", "Table", "Quit"])
+    if choice == 0:
+        tui.run(dashboard)
+    elif choice == 1:
+        name = tui.input("What is your name?", default="Copper")
+        if name != nil and tui.confirm(f"Is your name {name}?"):
+            tui.message(f"Hello, {name}!", title="Greetings")
+    elif choice == 2:
+        picked = tui.select_many("Languages you like", ["C", "Python", "CopperLang", "Rust"], checked=[2])
+        if picked != nil:
+            tui.message("You picked: " + str(picked), title="Result")
+    elif choice == 3:
+        tui.table([["CopperLang", "C", "2026"], ["Python", "C", "1991"]], header=["Language", "Written in", "Year"])
+        print(tui.color("Press any key...", "gray"))
+        tui.getkey()
+    else:
+        break
+print(tui.color("Bye!", "green", bold=true))

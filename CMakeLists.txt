@@ -9,7 +9,7 @@ endif()
 
 file(GLOB CORE_SOURCES src/*.c)
 list(REMOVE_ITEM CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c)
-set(MODULE_SOURCES src/modules/stdlib.c src/modules/stubs.c)
+set(MODULE_SOURCES src/modules/stdlib.c src/modules/tui.c src/modules/stubs.c)
 
 add_library(copper_core STATIC ${CORE_SOURCES} ${MODULE_SOURCES})
 target_include_directories(copper_core PUBLIC src)

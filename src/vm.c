@@ -624,7 +624,10 @@ static ObjString* formatSpec(Value v, ObjString* specStr) {
             }
             out[o] = '\0';
             if (dot) strncat(out, dot, sizeof out - strlen(out) - 1);
-            snprintf(buf, sizeof buf, "%s", out);
+            size_t n = strlen(out);
+            if (n >= sizeof buf) n = sizeof buf - 1;
+            memcpy(buf, out, n);
+            buf[n] = '\0';
         }
         if (neg && !(d == 0 && !IS_FLOAT(v))) sb_putc(&body, '-');
         else if (sign == '+') sb_putc(&body, '+');
@@ -1451,6 +1454,18 @@ static bool runModuleFunction(ObjFunction* fn, ObjModule* module) {
     Value result;
     vm_pushRoot(OBJ_VAL(c));
     bool ok = vm_call(OBJ_VAL(c), 0, NULL, &result);
+    vm_popRoot();
+    return ok;
+}
+
+bool vm_runSourceInModule(const char* source, const char* path, ObjModule* module) {
+    vm_pushRoot(OBJ_VAL(module));
+    ObjFunction* fn = compile(source, path, module, false);
+    if (fn == NULL) {
+        vm_popRoot();
+        return vm_raise(vm.importError, "internal module '%s' failed to compile", path);
+    }
+    bool ok = runModuleFunction(fn, module);
     vm_popRoot();
     return ok;
 }

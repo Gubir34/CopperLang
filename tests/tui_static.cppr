@@ -1,0 +1,10 @@
+import tui
+print(repr(tui.color("hi", "red", bold=true)))
+print(repr(tui.color("x", "#ff8800", "blue")))
+print(repr(tui.color("y", 202, underline=true)))
+tui.table([["Ali", 3], ["Ayşe", 10]], header=["name", "n"], color=nil)
+try:
+    tui.color("x", "nope")
+except ValueError as e:
+    print("error:", e)
+print(type(tui.Screen), callable(tui.menu))

@@ -127,6 +127,8 @@ ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super);
 typedef ObjModule* (*NativeModuleInit)(void);
 void registerNativeModule(const char* name, NativeModuleInit init);
 ObjModule* vm_import(ObjString* name);
+/* Compile and run CopperLang source inside an existing module (used by native modules' preludes). */
+bool vm_runSourceInModule(const char* source, const char* path, ObjModule* module);
 
 void initBuiltins(void);
 
