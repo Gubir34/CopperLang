@@ -1,0 +1,31 @@
+f = lambda x: x * 2
+g = lambda x, y=10: x + y
+h = lambda: "no args"
+print(f(4), g(1), g(1, 2), h())
+print(sorted(["bb", "a", "ccc"], key=lambda s: len(s)))
+d = {"inc": lambda x: x + 1, "neg": lambda x: -x}
+print(d["inc"](5), d["neg"](5))
+def outer():
+    k = 3
+    m = lambda x=1: x * k
+    return m(), m(2)
+print(outer())
+print((lambda a, *r: [a, r])(1, 2, 3))
+print(list(filter(lambda x: x % 2 == 0 if x > 2 else false, range(10))))
+def f(a, b, c=0, *rest):
+    return [a, b, c, rest]
+xs = [1, 2]
+print(f(*xs), f(0, *xs), f(*xs, 9, *range(3)), f(*"ab"))
+print(max(*[3, 9, 4]), "x".join(*[["a", "b"]]))
+class K:
+    def m(self, *a):
+        return a
+print(K().m(*[1, 2]), K().m(0, *(5, 6)))
+def wrap(func):
+    def w(*args):
+        return func(*args) * 10
+    return w
+@wrap
+def add(a, b):
+    return a + b
+print(add(1, 2))

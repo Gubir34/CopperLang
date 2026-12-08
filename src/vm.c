@@ -479,7 +479,9 @@ static bool stringify(StrBuf* sb, Value v, bool repr, int depth) {
         case OBJ_UPVALUE: sb_puts(sb, "<upvalue>"); return true;
         case OBJ_INSTANCE: {
             Value m;
-            if ((repr && findDunder(v, "__repr__", &m)) || findDunder(v, "__str__", &m)) {
+            /* str() prefers __str__, repr() prefers __repr__; each falls back to the other */
+            if ((repr && findDunder(v, "__repr__", &m)) || findDunder(v, "__str__", &m) ||
+                (!repr && findDunder(v, "__repr__", &m))) {
                 Value result;
                 if (!callDunder(v, m, 0, NULL, &result)) return false;
                 if (!IS_STRING(result)) {
@@ -1927,6 +1929,33 @@ static bool run(int baseFrame) {
                 }
                 vm.stackTop -= 2 * n + 1;
                 push(OBJ_VAL(d));
+                break;
+            }
+            case OP_LIST_EXTEND: {
+                ObjList* items;
+                if (!vm_iterToList(peek(0), &items)) THROW();
+                vm_pushRoot(OBJ_VAL(items));
+                ObjList* l = AS_LIST(peek(1));
+                for (int i = 0; i < items->items.count; i++) writeValueArray(&l->items, items->items.values[i]);
+                vm_popRoot();
+                pop();
+                break;
+            }
+            case OP_CALL_SPREAD: {
+                ObjList* argList = AS_LIST(peek(0));
+                int argc = argList->items.count;
+                if (argc > MAX_ARGS) {
+                    vm_raise(vm.typeError, "too many arguments (%d)", argc);
+                    THROW();
+                }
+                if (vm.stackTop + argc + 300 >= vm.stack + STACK_MAX) {
+                    vm_raise(vm.recursionError, "stack overflow");
+                    THROW();
+                }
+                pop();   /* the list stays reachable until its items are on the stack: no allocation below */
+                for (int i = 0; i < argc; i++) push(argList->items.values[i]);
+                if (!callValue(peek(argc), argc, NULL)) THROW();
+                frame = &vm.frames[vm.frameCount - 1];
                 break;
             }
             case OP_LIST_APPEND: {

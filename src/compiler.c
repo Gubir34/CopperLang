@@ -394,6 +394,18 @@ static void prescanAdd(NameRef* cands, int* n, Token* t) {
     (*n)++;
 }
 
+/* index of the ':' that ends a Python-style lambda's parameter list starting at i */
+static int skipLambdaParams(int i) {
+    int depth = 0;
+    for (int j = i + 1;; j++) {
+        TokenType t = tok(j)->type;
+        if (t == T_EOF || t == T_NEWLINE) return j - 1;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (t == T_COLON && depth == 0) return j;
+    }
+}
+
 static void prescanBody(int start) {
     int end = bodyEnd(start);
     static NameRef cands[UINT8_COUNT];
@@ -406,6 +418,7 @@ static void prescanBody(int start) {
             case T_LPAREN: case T_LBRACKET: case T_LBRACE: depth++; break;
             case T_RPAREN: case T_RBRACKET: case T_RBRACE: depth--; break;
             case T_NEWLINE: case T_SEMICOLON: inFrom = false; break;
+            case T_LAMBDA: i = skipLambdaParams(i); break;
             case T_DEF: case T_CLASS:
                 if (tok(i + 1)->type == T_NAME) prescanAdd(cands, &n, tok(i + 1));
                 i = skipDefBlock(i) - 1;
@@ -1010,7 +1023,49 @@ static int argumentList(int* kwConst) {
     return argc;
 }
 
+/* is there a starred argument, f(*xs), before the closing ')'? CUR is first token after '(' */
+static bool hasStarArgs(void) {
+    int depth = 0;
+    for (int i = P.pos; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && t == T_STAR && (i == P.pos || tok(i - 1)->type == T_COMMA)) {
+            return true;
+        } else if (t == T_EOF) return false;
+    }
+    return false;
+}
+
+/* f(a, *xs, b): arguments are collected into a list, then spread into the call */
+static void spreadCall(void) {
+    emitByte(OP_BUILD_LIST);
+    emitShort(0);
+    if (!check(T_RPAREN)) {
+        do {
+            if (check(T_RPAREN)) break;
+            if (check(T_NAME) && checkAt(1, T_EQ))
+                errorAtCurrent("keyword arguments cannot be combined with *args yet");
+            if (match(T_STAR)) {
+                expression();
+                emitByte(OP_LIST_EXTEND);
+            } else {
+                expression();
+                emitBytes(OP_LIST_APPEND, 0);
+            }
+        } while (match(T_COMMA));
+    }
+    consume(T_RPAREN, "expected ')' after arguments");
+    emitByte(OP_CALL_SPREAD);
+}
+
 static void call(void) {
+    if (hasStarArgs()) {
+        spreadCall();
+        return;
+    }
     int kw;
     int argc = argumentList(&kw);
     if (kw >= 0) {
@@ -1028,7 +1083,7 @@ static void dot(void) {
     uint16_t nc = tokenConstant(name);
     if (check(T_LPAREN)) {
         advance();
-        if (!hasKwArgs()) {
+        if (!hasKwArgs() && !hasStarArgs()) {
             int kw;
             int argc = argumentList(&kw);
             emitByte(OP_INVOKE);
@@ -1253,7 +1308,7 @@ static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
             names[count++] = copyString(name->start, name->length);
             vm_pushRoot(OBJ_VAL(names[count - 1]));
             f->arity++;
-            if (match(T_COLON)) skipExpression(); /* type annotation (ignored) */
+            if (closer != T_COLON && match(T_COLON)) skipExpression(); /* type annotation (ignored; lambdas have none) */
             if (match(T_EQ)) {
                 info->defaultPos[info->numDefaults++] = P.pos;
                 skipExpression();
@@ -1303,6 +1358,22 @@ static void lambda(void) {
     vm_popRoot();
 }
 
+/* Python-style: lambda x, y=1: expr */
+static void pyLambda(void) {
+    Compiler c;
+    initCompiler(&c, TYPE_LAMBDA, "<lambda>", 8);
+    vm_pushRoot(OBJ_VAL(c.function));
+    ParamInfo info;
+    parameters(&info, T_COLON, false);
+    consume(T_COLON, "expected ':' after lambda parameters");
+    expression();
+    emitByte(OP_RETURN);
+    ObjFunction* f = current->function;
+    current = current->enclosing;
+    emitClosure(f, &c, &info);
+    vm_popRoot();
+}
+
 static ParseRule rules[T_EOF + 1];
 static bool rulesReady = false;
 
@@ -1344,6 +1415,7 @@ static void initRules(void) {
     rules[T_FALSE] = (ParseRule){literal, NULL, PREC_NONE};
     rules[T_NIL] = (ParseRule){literal, NULL, PREC_NONE};
     rules[T_FN] = (ParseRule){lambda, NULL, PREC_NONE};
+    rules[T_LAMBDA] = (ParseRule){pyLambda, NULL, PREC_NONE};
     rulesReady = true;
 }
 
@@ -1523,9 +1595,7 @@ static void expressionOrAssignment(void) {
         else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
         else if (depth == 0 && t == T_EQ) { if (ne < 64) eqs[ne++] = i; }
         else if (depth == 0 && isAugOp(t) && aug < 0 && ne == 0) aug = i;
-        else if (t == T_FN) {
-            /* lambda bodies cannot contain '=' at top level; skip to its '=>' */
-        }
+        else if (t == T_LAMBDA) i = skipLambdaParams(i);   /* 'lambda x=1: ...' defaults are not assignments */
     }
 
     if (aug >= 0) {

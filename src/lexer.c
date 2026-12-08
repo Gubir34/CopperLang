@@ -44,7 +44,7 @@ static const Keyword keywords[] = {
     {"and", T_AND}, {"as", T_AS}, {"assert", T_ASSERT}, {"break", T_BREAK},
     {"case", T_CASE}, {"class", T_CLASS}, {"continue", T_CONTINUE}, {"def", T_DEF},
     {"del", T_DEL}, {"elif", T_ELIF}, {"else", T_ELSE}, {"except", T_EXCEPT},
-    {"false", T_FALSE}, {"False", T_FALSE}, {"finally", T_FINALLY}, {"fn", T_FN},
+    {"false", T_FALSE}, {"False", T_FALSE}, {"finally", T_FINALLY}, {"fn", T_FN}, {"lambda", T_LAMBDA},
     {"for", T_FOR}, {"from", T_FROM}, {"global", T_GLOBAL}, {"if", T_IF},
     {"import", T_IMPORT}, {"in", T_IN}, {"is", T_IS}, {"match", T_MATCH},
     {"nil", T_NIL}, {"None", T_NIL}, {"nonlocal", T_NONLOCAL}, {"not", T_NOT},

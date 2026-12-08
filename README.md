@@ -52,7 +52,7 @@ CopperLang follows Python closely: indentation blocks, dynamic typing, `def`/`cl
 `if/elif/else`, `while`/`for ... else`, `try/except/else/finally`, list/dict
 comprehensions, slicing, f-strings with format specs, tuple
 unpacking, `*args` and keyword arguments, default parameters, decorators, closures with
-`nonlocal`/`global`, `match/case`, `assert`, `del`, `lambda` (also written `fn(x) => x * 2`).
+`nonlocal`/`global`, `match/case`, `assert`, `del`, `lambda x: x * 2` (also written `fn(x) => x * 2`), `f(*args)` spreading.
 
 Classes support inheritance, `super()`, `@property` with setters and operator overloading
 through dunder methods (`__add__`, `__eq__`, `__lt__`, `__len__`, `__getitem__`,

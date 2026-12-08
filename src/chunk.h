@@ -72,6 +72,8 @@ typedef enum {
     OP_FORMAT,          /* u16 spec const (0xFFFF = none): [value] -> [string] */
     OP_BUILD_STRING,    /* u16 count */
     OP_PRINT_EXPR,      /* REPL echo */
+    OP_LIST_EXTEND,     /* [list iterable] -> [list] (items appended) */
+    OP_CALL_SPREAD,     /* [callee argList] -> call with the list's items as arguments */
     OP_COUNT_
 } OpCode;
 
