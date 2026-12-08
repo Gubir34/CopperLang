@@ -1896,7 +1896,15 @@ static ObjModule* initGui(void) {
     return m;
 }
 
+#ifdef COPPER_GUI_PLUGIN
+/* entry point looked up by gui_loader.c after dlopen() */
+__attribute__((visibility("default"))) ObjModule* copper_gui_init(void) {
+    uiOnShouldQuit(cbShouldQuit, NULL);
+    return initGui();
+}
+#else
 void registerGui(void) {
     uiOnShouldQuit(cbShouldQuit, NULL);
     registerNativeModule("gui", initGui);
 }
+#endif

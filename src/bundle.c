@@ -5,13 +5,14 @@
 #include "bundle.h"
 #include "compiler.h"
 #include "memory.h"
+#include "modules/modules.h"
 #include "native.h"
 #include "platform.h"
 #include "util.h"
 #include "vm.h"
 
 #define BUNDLE_MAGIC "CPPRBNDL"
-#define BUNDLE_VERSION 1
+#define BUNDLE_VERSION 2   /* 2: modules followed by named binary blobs (e.g. the gui plugin) */
 
 /* ------------------------------------------------------------------ */
 /* Serialization                                                       */
@@ -245,7 +246,28 @@ void bundle_free(BundleData* b) {
     free(b);
 }
 
-/* payload: "CPPR" u32 version, u32 count, then (name, function)*; first is the main program */
+/* blobs of the running bundle (point into its payload, valid while it runs) */
+typedef struct {
+    char name[64];
+    const char* data;
+    size_t length;
+} Blob;
+static Blob blobs[8];
+static int blobCount = 0;
+
+bool bundle_findBlob(const char* name, const char** data, size_t* length) {
+    for (int i = 0; i < blobCount; i++) {
+        if (strcmp(blobs[i].name, name) == 0) {
+            *data = blobs[i].data;
+            *length = blobs[i].length;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* payload: "CPPR" u32 version, u32 count, then (name, function)* (the first is the main
+   program), then u32 blobCount and (name, u32 length, bytes)* */
 static int runPayload(const char* data, size_t length, const char* exePath) {
     Reader r = {data, length, 0, false};
     if (length < 12 || memcmp(data, "CPPR", 4) != 0) {
@@ -275,6 +297,20 @@ static int runPayload(const char* data, size_t length, const char* exePath) {
             tableSetStr(&vm.bundled, name, OBJ_VAL(fn));
         }
         vm_pop();
+    }
+    blobCount = 0;
+    int nblobs = r.bad ? 0 : getI32(&r);
+    for (int i = 0; i < nblobs && !r.bad; i++) {
+        ObjString* bname = getStr(&r);
+        int32_t blen = getI32(&r);
+        if (!bname || blen < 0 || r.pos + (size_t)blen > r.len) { r.bad = true; break; }
+        if (blobCount < 8) {
+            Blob* b = &blobs[blobCount++];
+            snprintf(b->name, sizeof b->name, "%s", bname->chars);
+            b->data = r.d + r.pos;
+            b->length = (size_t)blen;
+        }
+        r.pos += (size_t)blen;
     }
     if (r.bad || !mainFn) {
         fprintf(stderr, "copper: corrupt bundle\n");
@@ -315,6 +351,7 @@ typedef struct {
 
 static BuildModule modulesB[256];
 static int moduleCountB = 0;
+static bool buildUsesGui = false;
 
 static bool isNativeModuleName(const char* name) {
     static const char* natives[] = {"math", "time", "random", "os", "json", "tui", "gui", NULL};
@@ -382,6 +419,8 @@ static bool compileForBuild(const char* name, const char* path, const char* main
         strcpy(imports[i], s);
     }
     bool ok = true;
+    for (int i = 0; i < n; i++)
+        if (strcmp(imports[i], "gui") == 0) buildUsesGui = true;
     for (int i = 0; i < n && ok; i++) {
         if (!isNativeModuleName(imports[i]) && !hasModule(imports[i])) {
             char* file = findModuleFile(imports[i], mainDir);
@@ -470,6 +509,7 @@ int build_command(int argc, char** argv, const char* exePath) {
     }
     char* mainDir = platform_dirname(src);
     moduleCountB = 0;
+    buildUsesGui = false;
     if (!compileForBuild(src, src, mainDir)) {
         free(mainDir);
         return 65;
@@ -484,6 +524,28 @@ int build_command(int argc, char** argv, const char* exePath) {
         ObjString* nm = cstr(i == 0 ? modulesB[i].path : modulesB[i].name);
         putStr(&payload, nm);
         serializeFunction(&payload, modulesB[i].fn);
+    }
+    /* blobs: on Linux the gui module is a plugin (so copper itself does not need GTK);
+       programs that import gui carry it inside so they stay a single file */
+    int nblobs = 0;
+    char* plugin = NULL;
+    size_t pluginSize = 0;
+    if (buildUsesGui) {
+        char* pluginPath = gui_pluginPath();
+        if (pluginPath) {
+            plugin = platform_readFile(pluginPath, &pluginSize);
+            free(pluginPath);
+        }
+        if (plugin) nblobs = 1;
+        else if (gui_isPlugin())
+            fprintf(stderr, "copper build: warning: gui plugin not found, the program will need it at runtime\n");
+    }
+    putI32(&payload, nblobs);
+    if (plugin) {
+        putStr(&payload, cstr("gui"));
+        putI32(&payload, (int32_t)pluginSize);
+        sb_append(&payload, plugin, pluginSize);
+        free(plugin);
     }
 
     char* outName = out ? NULL : defaultOutputName(src);

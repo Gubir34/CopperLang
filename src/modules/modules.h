@@ -10,6 +10,12 @@
 
 void registerStdlib(void);   /* math, time, random, os, json */
 void registerTui(void);      /* tui */
-void registerGui(void);      /* gui (no-op stub when built without libui) */
+void registerGui(void);      /* gui (raises ImportError when built without libui) */
+
+#include <stdbool.h>
+/* Linux builds the gui module as a plugin loaded on `import gui`, so copper itself does
+   not depend on GTK. gui_pluginPath() returns the plugin file (malloc'd) or NULL. */
+bool gui_isPlugin(void);
+char* gui_pluginPath(void);
 
 #endif

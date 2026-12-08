@@ -30,8 +30,10 @@ cd build && ctest                 # run the test suite
   gui module uses Win32 / Cocoa directly.
 * `-DCOPPER_GUI=OFF` builds without the gui module. If GTK3 is missing on Linux the
   module is skipped automatically, and `import gui` raises an `ImportError` explaining why.
-* On Linux a GUI-enabled `copper` links against GTK3, so it needs the GTK3 runtime
-  libraries even for scripts that don't use `gui`.
+* On Linux the gui module is a plugin (`libcopper_gui.so`, next to `copper` or in
+  `lib/copper/` when installed) that is loaded on `import gui`: `copper` itself and the
+  programs it builds only need GTK3 when they use the gui module. Programs built with
+  `copper build` that import `gui` carry the plugin inside, so they stay a single file.
 
 ## Usage
 

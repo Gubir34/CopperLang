@@ -1,6 +1,8 @@
+#include <stdlib.h>
+
 #include "modules.h"
 
-#ifndef COPPER_HAS_GUI
+#if !defined(COPPER_HAS_GUI) && !defined(COPPER_GUI_PLUGIN)
 #include "../vm.h"
 
 static ObjModule* initGuiMissing(void) {
@@ -10,4 +12,9 @@ static ObjModule* initGuiMissing(void) {
 }
 
 void registerGui(void) { registerNativeModule("gui", initGuiMissing); }
+#endif
+
+#ifndef COPPER_GUI_PLUGIN
+bool gui_isPlugin(void) { return false; }
+char* gui_pluginPath(void) { return NULL; }
 #endif

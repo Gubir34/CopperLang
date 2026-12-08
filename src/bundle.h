@@ -1,6 +1,7 @@
 #ifndef COPPER_BUNDLE_H
 #define COPPER_BUNDLE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include "object.h"
 
@@ -13,6 +14,9 @@ typedef struct {
 BundleData* bundle_load(const char* exePath);
 int bundle_run(BundleData* bundle);
 void bundle_free(BundleData* bundle);
+
+/* named binary blob carried by the running bundle (e.g. "gui"), if any */
+bool bundle_findBlob(const char* name, const char** data, size_t* length);
 
 /* `copper build ...` */
 int build_command(int argc, char** argv, const char* exePath);
