@@ -1435,8 +1435,16 @@ void registerNativeModule(const char* name, NativeModuleInit init) {
     }
 }
 
-static bool runModuleFunction(ObjFunction* fn, ObjModule* module) {
+static void bindModule(ObjFunction* fn, ObjModule* module) {
     fn->module = module;
+    for (int i = 0; i < fn->chunk.constants.count; i++) {
+        Value v = fn->chunk.constants.values[i];
+        if (IS_FUNCTION(v)) bindModule(AS_FUNCTION(v), module);
+    }
+}
+
+static bool runModuleFunction(ObjFunction* fn, ObjModule* module) {
+    bindModule(fn, module);
     push(OBJ_VAL(fn));
     ObjClosure* c = newClosure(fn);
     pop();

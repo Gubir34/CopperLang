@@ -267,6 +267,7 @@ static int runPayload(const char* data, size_t length, const char* exePath) {
         if (i == 0) {
             mainFn = fn;
             mainPath = name;
+            vm_pushRoot(OBJ_VAL(name));
             vm_pushRoot(OBJ_VAL(fn));
         } else {
             tableSetStr(&vm.bundled, name, OBJ_VAL(fn));
@@ -281,6 +282,7 @@ static int runPayload(const char* data, size_t length, const char* exePath) {
     vm.mainDir = exePath ? platform_dirname(exePath) : NULL;
     ObjModule* m = newMainModule(mainPath->chars);
     setFunctionModule(mainFn, m);
+    vm_popRoot();
     vm_popRoot();
     InterpretResult res = runMainFunction(mainFn);
     fflush(stdout);
