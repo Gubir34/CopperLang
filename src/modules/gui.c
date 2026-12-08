@@ -574,7 +574,7 @@ NATIVE(w_progress) {
 
 static bool fillItems(Value self, Value items, bool combo) {
     if (IS_NIL(items)) return true;
-    if (!IS_LIST(items)) return vm_raise(vm.typeError, "items must be a list");
+    if (!IS_SEQ(items)) return vm_raise(vm.typeError, "items must be a list");
     Widget* w = (Widget*)AS_INSTANCE(self)->foreign;
     ObjList* src = AS_LIST(items);
     ObjList* store = AS_LIST(getField(AS_INSTANCE(self), "_items"));
@@ -606,7 +606,7 @@ static bool makeChoice(int argc, Value* args, bool combo) {
     Value items = NIL_VAL;
     optArg(argc, args, 1, "items", &items);
     if (!fillItems(args[0], items, combo)) return false;
-    int64_t sel = (combo && IS_LIST(items) && AS_LIST(items)->items.count > 0) ? 0 : -1;
+    int64_t sel = (combo && IS_SEQ(items) && AS_LIST(items)->items.count > 0) ? 0 : -1;
     if (!kwInt("selected", sel, &sel)) return false;
     if (combo) uiComboboxSetSelected((uiCombobox*)w->handle, (int)sel);
     else uiRadioButtonsSetSelected((uiRadioButtons*)w->handle, (int)sel);
@@ -964,7 +964,7 @@ NATIVE(p_size_set) {
     UNUSED;
     Widget* w;
     if (!getKind(args[0], W_WINDOW, &w)) return false;
-    if (!IS_LIST(args[1]) || AS_LIST(args[1])->items.count != 2)
+    if (!IS_SEQ(args[1]) || AS_LIST(args[1])->items.count != 2)
         return vm_raise(vm.typeError, "size must be [width, height]");
     int64_t width, height;
     if (!argInt(AS_LIST(args[1])->items.values[0], "size", 1, &width) ||
@@ -1209,7 +1209,7 @@ static bool parseRGBA(Value v, RGBA* out) {
         }
         return vm_raise(vm.valueError, "unknown color '%s'", s);
     }
-    if (IS_LIST(v) && (AS_LIST(v)->items.count == 3 || AS_LIST(v)->items.count == 4)) {
+    if (IS_SEQ(v) && (AS_LIST(v)->items.count == 3 || AS_LIST(v)->items.count == 4)) {
         ValueArray* a = &AS_LIST(v)->items;
         double c[4] = {0, 0, 0, 255};
         for (int i = 0; i < a->count; i++) {
@@ -1345,7 +1345,7 @@ NATIVE(d_polygon) {
     UNUSED;
     uiAreaDrawParams* p;
     if (!getPainter(args[0], &p)) return false;
-    if (!IS_LIST(args[1])) return vm_raise(vm.typeError, "points must be a list of [x, y]");
+    if (!IS_SEQ(args[1])) return vm_raise(vm.typeError, "points must be a list of [x, y]");
     ObjList* pts = AS_LIST(args[1]);
     if (pts->items.count < 2) RETURN(NIL_VAL);
     bool closed = kwBool("closed", true);
@@ -1353,7 +1353,7 @@ NATIVE(d_polygon) {
     for (int i = 0; i < pts->items.count; i++) {
         Value pt = pts->items.values[i];
         double xy[2];
-        if (!IS_LIST(pt) || AS_LIST(pt)->items.count != 2 ||
+        if (!IS_SEQ(pt) || AS_LIST(pt)->items.count != 2 ||
             !argNumber(AS_LIST(pt)->items.values[0], "x", 1, &xy[0]) ||
             !argNumber(AS_LIST(pt)->items.values[1], "y", 2, &xy[1])) {
             uiDrawFreePath(path);

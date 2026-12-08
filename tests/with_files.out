@@ -1,0 +1,45 @@
+enter a
+body A
+exit a nil nil
+enter outer
+enter inner
+both OUTER INNER
+exit inner nil nil
+exit outer nil nil
+enter quiet
+exit quiet <class ValueError> swallowed
+after quiet
+enter loud
+exit loud <class KeyError> k
+caught k
+enter ret
+exit ret nil nil
+returned
+enter loop0
+exit loop0 nil nil
+enter loop1
+exit loop1 nil nil
+loop done 1
+enter w
+inner finally
+exit w nil nil
+outer finally
+1
+[0, 'f0', 1, 'f1', 'f2']
+[0, 'f', 'f', 2, 'f']
+finally wins
+TypeError: 'int' object does not support the context manager protocol
+closed inside? false
+closed after? true
+'first line\n' 'second' 17
+
+third ünicode
+
+line: first line
+line: second
+line: third ünicode
+line: appended
+['first line\n', 'second\n', 'third ünicode\n', 'appended\n']
+ValueError: I/O operation on closed file
+FileNotFoundError caught
+File true

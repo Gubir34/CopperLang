@@ -169,26 +169,37 @@ static bool run(int baseFrame, bool step);
 
 static const char* fnName(ObjFunction* f) { return f->name ? f->name->chars : "function"; }
 
-/* defaults, keyword arguments, *rest: kept out of line, its frame is big */
+/* defaults, keyword arguments, *rest, keyword-only parameters, **kwargs: kept out of line, its
+   frame is big. Leaves the parameters in slot order: positional, *rest, keyword-only, **kwargs. */
 static NOINLINE bool bindArgumentsSlow(ObjClosure* closure, int argc, ObjList* kwnames) {
     ObjFunction* f = closure->function;
     int nkw = kwnames ? kwnames->items.count : 0;
     int npos = argc - nkw;
-
     Value* args = vm.stackTop - argc;
     if (npos > f->arity && !f->hasRest) {
-        return vm_raise(vm.typeError, "%s() takes %d argument%s but %d were given",
+        return vm_raise(vm.typeError, "%s() takes %d positional argument%s but %d were given",
                         fnName(f), f->arity, f->arity == 1 ? "" : "s", npos);
     }
-    ObjList* rest = NULL;
+    int kwStart = f->arity + (f->hasRest ? 1 : 0);   /* slot index of the first keyword-only parameter */
+    int nslots = paramSlots(f);
+    Value slots[MAX_ARGS + 70];
+    bool filled[MAX_ARGS + 70];
+    for (int i = 0; i < nslots; i++) filled[i] = false;
+    int roots = 0;
     if (f->hasRest) {
-        rest = newList();
-        vm_pushRoot(OBJ_VAL(rest));
-        for (int i = f->arity; i < npos; i++) listAppend(rest, args[i]);
+        int extra = npos > f->arity ? npos - f->arity : 0;
+        ObjTuple* rest = newTuple(extra, args + f->arity);
+        slots[f->arity] = OBJ_VAL(rest);
+        vm_pushRoot(slots[f->arity]);
+        roots++;
     }
-    Value slots[MAX_ARGS + 1];
-    bool filled[MAX_ARGS + 1];
-    for (int i = 0; i < f->arity; i++) filled[i] = false;
+    ObjDict* kwargs = NULL;
+    if (f->hasKwargs) {
+        kwargs = newDict();
+        slots[nslots - 1] = OBJ_VAL(kwargs);
+        vm_pushRoot(slots[nslots - 1]);
+        roots++;
+    }
     for (int i = 0; i < npos && i < f->arity; i++) {
         slots[i] = args[i];
         filled[i] = true;
@@ -199,39 +210,56 @@ static NOINLINE bool bindArgumentsSlow(ObjClosure* closure, int argc, ObjList* k
         for (int i = 0; i < f->arity; i++) {
             if (f->paramNames[i] == name) { idx = i; break; }
         }
+        for (int i = kwStart; idx < 0 && i < kwStart + f->kwOnlyCount; i++) {
+            if (f->paramNames[i] == name) idx = i;
+        }
         if (idx < 0) {
-            if (rest) vm_popRoot();
+            if (kwargs) {
+                tableSet(&kwargs->table, OBJ_VAL(name), args[npos + k]);
+                continue;
+            }
+            while (roots--) vm_popRoot();
             return vm_raise(vm.typeError, "%s() got an unexpected keyword argument '%s'", fnName(f), name->chars);
         }
         if (filled[idx]) {
-            if (rest) vm_popRoot();
+            while (roots--) vm_popRoot();
             return vm_raise(vm.typeError, "%s() got multiple values for argument '%s'", fnName(f), name->chars);
         }
         slots[idx] = args[npos + k];
         filled[idx] = true;
     }
-    int firstDefault = f->arity - closure->numDefaults;
+    int firstDefault = f->arity - f->numDefaults;
     for (int i = 0; i < f->arity; i++) {
         if (filled[i]) continue;
         if (i >= firstDefault) {
             slots[i] = closure->defaults[i - firstDefault];
         } else {
-            if (rest) vm_popRoot();
+            while (roots--) vm_popRoot();
             return vm_raise(vm.typeError, "%s() missing required argument '%s'", fnName(f), f->paramNames[i]->chars);
         }
     }
-    vm.stackTop = args;
-    for (int i = 0; i < f->arity; i++) push(slots[i]);
-    if (rest) {
-        push(OBJ_VAL(rest));
-        vm_popRoot();
+    for (int j = 0; j < f->kwOnlyCount; j++) {
+        if (filled[kwStart + j]) continue;
+        if ((f->kwDefaults >> j) & 1) {
+            /* keyword-only defaults follow the positional ones */
+            int rank = 0;
+            for (int b = 0; b < j; b++) rank += (int)((f->kwDefaults >> b) & 1);
+            slots[kwStart + j] = closure->defaults[f->numDefaults + rank];
+        } else {
+            while (roots--) vm_popRoot();
+            return vm_raise(vm.typeError, "%s() missing required keyword-only argument '%s'", fnName(f),
+                            f->paramNames[kwStart + j]->chars);
+        }
     }
+    vm.stackTop = args;
+    for (int i = 0; i < nslots; i++) push(slots[i]);
+    while (roots--) vm_popRoot();
     return true;
 }
 
 static inline bool bindArguments(ObjClosure* closure, int argc, ObjList* kwnames) {
     ObjFunction* f = closure->function;
-    if ((kwnames == NULL || kwnames->items.count == 0) && argc == f->arity && !f->hasRest) return true;
+    if ((kwnames == NULL || kwnames->items.count == 0) && argc == f->arity && f->simpleParams) return true;
     return bindArgumentsSlow(closure, argc, kwnames);
 }
 
@@ -248,11 +276,27 @@ static void initStackGuard(void) {
     cStackLimit = avail > 2 * margin ? avail - margin : avail / 2;
 }
 
+/* calling a generator function: the bound arguments (and slot 0) move into a new generator */
+static NOINLINE bool makeGenerator(ObjClosure* closure, Value* slots) {
+    ObjGenerator* g = newGenerator(closure);
+    vm_pushRoot(OBJ_VAL(g));
+    int n = (int)(vm.stackTop - slots);
+    g->stack = ALLOCATE(Value, n);
+    g->stackCapacity = n;
+    memcpy(g->stack, slots, sizeof(Value) * (size_t)n);
+    g->stackCount = n;
+    vm_popRoot();
+    vm.stackTop = slots;
+    push(OBJ_VAL(g));
+    return true;
+}
+
 /* slot (stackTop - argc - 1) already holds the receiver or the closure */
 static bool callClosure(ObjClosure* closure, int argc, ObjList* kwnames) {
     if (!bindArguments(closure, argc, kwnames)) return false;
     ObjFunction* f = closure->function;
-    int nparams = f->arity + (f->hasRest ? 1 : 0);
+    int nparams = paramSlots(f);
+    if (f->isGenerator) return makeGenerator(closure, vm.stackTop - nparams - 1);
     if (vm.frameCount == FRAMES_MAX || vm.stackTop + 300 >= vm.stack + STACK_MAX ||
         (f->nativeCode && cStackExhausted())) {
         return vm_raise(vm.recursionError, "maximum recursion depth exceeded");
@@ -261,6 +305,7 @@ static bool callClosure(ObjClosure* closure, int argc, ObjList* kwnames) {
     frame->closure = closure;
     frame->ip = f->chunk.code;
     frame->slots = vm.stackTop - nparams - 1;
+    frame->generator = NULL;
     if (f->nativeCode) {
         /* compiled function: runs to completion here (its RETURN pops the frame) */
         NativeCtx ctx = {frame, frame->slots, f->chunk.constants.values, f->chunk.code, &vm.stackTop, &frame->ip};
@@ -457,17 +502,37 @@ static bool stringify(StrBuf* sb, Value v, bool repr, int depth) {
             if (repr) reprString(sb, AS_STRING(v));
             else sb_append(sb, AS_CSTRING(v), AS_STRING(v)->length);
             return true;
-        case OBJ_LIST: {
+        case OBJ_LIST:
+        case OBJ_TUPLE: {
             ObjList* l = AS_LIST(v);
-            sb_putc(sb, '[');
+            bool tuple = IS_TUPLE(v);
+            sb_putc(sb, tuple ? '(' : '[');
             for (int i = 0; i < l->items.count; i++) {
                 if (i) sb_puts(sb, ", ");
                 if (IS_OBJ(l->items.values[i]) && AS_OBJ(l->items.values[i]) == (Obj*)l) sb_puts(sb, "[...]");
                 else if (!stringify(sb, l->items.values[i], true, depth + 1)) return false;
             }
-            sb_putc(sb, ']');
+            if (tuple && l->items.count == 1) sb_putc(sb, ',');
+            sb_putc(sb, tuple ? ')' : ']');
             return true;
         }
+        case OBJ_SET: {
+            Table* t = &AS_SET(v)->table;
+            if (t->count == 0) { sb_puts(sb, "set()"); return true; }
+            sb_putc(sb, '{');
+            bool first = true;
+            for (int i = 0; i < t->entryCount; i++) {
+                if (!t->entries[i].live) continue;
+                if (!first) sb_puts(sb, ", ");
+                first = false;
+                if (!stringify(sb, t->entries[i].key, true, depth + 1)) return false;
+            }
+            sb_putc(sb, '}');
+            return true;
+        }
+        case OBJ_GENERATOR:
+            sb_printf(sb, "<generator %s>", fnName(AS_GENERATOR(v)->closure->function));
+            return true;
         case OBJ_DICT: {
             Table* t = &AS_DICT(v)->table;
             sb_putc(sb, '{');
@@ -756,6 +821,19 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
             case OBJ_DICT:
                 if (tableGetStr(&vm.dictMethods, name, out)) { *out = bindIfMethod(obj, *out); return true; }
                 break;
+            case OBJ_TUPLE:
+                if (tableGetStr(&vm.tupleMethods, name, out)) { *out = bindIfMethod(obj, *out); return true; }
+                break;
+            case OBJ_SET:
+                if (tableGetStr(&vm.setMethods, name, out)) { *out = bindIfMethod(obj, *out); return true; }
+                break;
+            case OBJ_GENERATOR:
+                if (tableGetStr(&vm.generatorMethods, name, out)) { *out = bindIfMethod(obj, *out); return true; }
+                if (strcmp(name->chars, "__name__") == 0) {
+                    *out = OBJ_VAL(AS_GENERATOR(obj)->closure->function->name);
+                    return true;
+                }
+                break;
             case OBJ_RANGE: {
                 ObjRange* r = AS_RANGE(obj);
                 if (strcmp(name->chars, "start") == 0) { *out = INT_VAL(r->start); return true; }
@@ -886,6 +964,43 @@ static ObjList* repeatList(ObjList* l, int64_t n) {
     return r;
 }
 
+/* a tuple holding the items of list l (which stays reachable while this runs) */
+static ObjTuple* tupleFromList(ObjList* l) { return newTuple(l->items.count, l->items.values); }
+
+static bool setContains(ObjSet* s, Value v) {
+    Value dummy;
+    return isHashable(v) && tableGet(&s->table, v, &dummy);
+}
+
+/* |, &, - and ^ on sets */
+static ObjSet* setOp(uint8_t op, ObjSet* a, ObjSet* b) {
+    ObjSet* r = newSet();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = 0; i < a->table.entryCount; i++) {
+        Entry* e = &a->table.entries[i];
+        if (!e->live) continue;
+        bool inB = setContains(b, e->key);
+        if (op == OP_BOR || (op == OP_BAND && inB) || ((op == OP_SUB || op == OP_BXOR) && !inB))
+            tableSet(&r->table, e->key, BOOL_VAL(true));
+    }
+    if (op == OP_BOR || op == OP_BXOR) {
+        for (int i = 0; i < b->table.entryCount; i++) {
+            Entry* e = &b->table.entries[i];
+            if (e->live && (op == OP_BOR || !setContains(a, e->key))) tableSet(&r->table, e->key, BOOL_VAL(true));
+        }
+    }
+    vm_popRoot();
+    return r;
+}
+
+/* a <= b for sets */
+static bool setIsSubset(ObjSet* a, ObjSet* b) {
+    if (a->table.count > b->table.count) return false;
+    for (int i = 0; i < a->table.entryCount; i++)
+        if (a->table.entries[i].live && !setContains(b, a->table.entries[i].key)) return false;
+    return true;
+}
+
 static ObjString* repeatString(ObjString* s, int64_t n) {
     if (n <= 0 || s->length == 0) return copyString("", 0);
     size_t total = (size_t)s->length * (size_t)n;
@@ -986,13 +1101,14 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
             *out = OBJ_VAL(takeString(buf, len));
             return true;
         }
-        if (IS_LIST(a) && IS_LIST(b)) {
+        if ((IS_LIST(a) && IS_LIST(b)) || (IS_TUPLE(a) && IS_TUPLE(b))) {
             ObjList* r = newList();
             vm_pushRoot(OBJ_VAL(r));
             for (int i = 0; i < AS_LIST(a)->items.count; i++) listAppend(r, AS_LIST(a)->items.values[i]);
             for (int i = 0; i < AS_LIST(b)->items.count; i++) listAppend(r, AS_LIST(b)->items.values[i]);
+            if (IS_TUPLE(a)) *out = OBJ_VAL(tupleFromList(r));
+            else *out = OBJ_VAL(r);
             vm_popRoot();
-            *out = OBJ_VAL(r);
             return true;
         }
     }
@@ -1005,10 +1121,21 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
             *out = OBJ_VAL(s);
             return true;
         }
-        if (IS_INT(cnt) && IS_LIST(seq)) {
-            *out = OBJ_VAL(repeatList(AS_LIST(seq), AS_INT(cnt)));
+        if (IS_INT(cnt) && IS_SEQ(seq)) {
+            ObjList* r = repeatList(AS_LIST(seq), AS_INT(cnt));
+            if (IS_TUPLE(seq)) {
+                vm_pushRoot(OBJ_VAL(r));
+                *out = OBJ_VAL(tupleFromList(r));
+                vm_popRoot();
+            } else {
+                *out = OBJ_VAL(r);
+            }
             return true;
         }
+    }
+    if (IS_SET(a) && IS_SET(b) && (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
+        *out = OBJ_VAL(setOp(op, AS_SET(a), AS_SET(b)));
+        return true;
     }
     if (op == OP_BOR && IS_DICT(a) && IS_DICT(b)) {
         ObjDict* d = newDict();
@@ -1047,7 +1174,7 @@ bool vm_compare(Value a, Value b, int* out) {
         *out = c < 0 ? -1 : c > 0 ? 1 : 0;
         return true;
     }
-    if (IS_LIST(a) && IS_LIST(b)) {
+    if (IS_SEQ(a) && IS_SEQ(b) && OBJ_TYPE(a) == OBJ_TYPE(b)) {
         ObjList* x = AS_LIST(a);
         ObjList* y = AS_LIST(b);
         int n = x->items.count < y->items.count ? x->items.count : y->items.count;
@@ -1079,7 +1206,7 @@ bool vm_equals(Value a, Value b, bool* out) {
         *out = !isFalsey(r);
         return true;
     }
-    if (IS_LIST(a) && IS_LIST(b)) {
+    if (IS_SEQ(a) && IS_SEQ(b) && OBJ_TYPE(a) == OBJ_TYPE(b)) {
         ObjList* x = AS_LIST(a);
         ObjList* y = AS_LIST(b);
         if (x->items.count != y->items.count) { *out = false; return true; }
@@ -1096,6 +1223,20 @@ bool vm_equals(Value a, Value b, bool* out) {
 }
 
 static bool compareOp(uint8_t op, Value a, Value b, Value* out) {
+    if (IS_SET(a) && IS_SET(b)) {
+        /* subset / superset */
+        ObjSet* x = AS_SET(a);
+        ObjSet* y = AS_SET(b);
+        bool r;
+        switch (op) {
+            case OP_LT: r = x->table.count < y->table.count && setIsSubset(x, y); break;
+            case OP_LE: r = setIsSubset(x, y); break;
+            case OP_GT: r = y->table.count < x->table.count && setIsSubset(y, x); break;
+            default: r = setIsSubset(y, x); break;
+        }
+        *out = BOOL_VAL(r);
+        return true;
+    }
     Value m;
     const char* dn = dunderFor(op);
     if (IS_INSTANCE(a) && findDunder(a, dn, &m)) {
@@ -1129,7 +1270,11 @@ static bool compareOp(uint8_t op, Value a, Value b, Value* out) {
 static bool containsOp(Value item, Value container, bool* out) {
     if (IS_OBJ(container)) {
         switch (OBJ_TYPE(container)) {
-            case OBJ_LIST: {
+            case OBJ_SET:
+                *out = setContains(AS_SET(container), item);
+                return true;
+            case OBJ_LIST:
+            case OBJ_TUPLE: {
                 ObjList* l = AS_LIST(container);
                 for (int i = 0; i < l->items.count; i++) {
                     bool eq;
@@ -1207,10 +1352,11 @@ static ObjString* charAt(ObjString* s, int64_t cp) {
 static bool getIndex(Value obj, Value idx, Value* out) {
     if (IS_OBJ(obj)) {
         switch (OBJ_TYPE(obj)) {
-            case OBJ_LIST: {
+            case OBJ_LIST:
+            case OBJ_TUPLE: {
                 int64_t i;
                 ObjList* l = AS_LIST(obj);
-                if (!normIndex(idx, l->items.count, &i, "list")) return false;
+                if (!normIndex(idx, l->items.count, &i, IS_TUPLE(obj) ? "tuple" : "list")) return false;
                 *out = l->items.values[i];
                 return true;
             }
@@ -1319,14 +1465,15 @@ static bool sliceIndices(Value vstart, Value vstop, Value vstep, int64_t len,
 
 static bool sliceOp(Value obj, Value a, Value b, Value c, Value* out) {
     int64_t start, stop, step;
-    if (IS_LIST(obj)) {
+    if (IS_SEQ(obj)) {
         ObjList* l = AS_LIST(obj);
         if (!sliceIndices(a, b, c, l->items.count, &start, &stop, &step)) return false;
         ObjList* r = newList();
         vm_pushRoot(OBJ_VAL(r));
         for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) listAppend(r, l->items.values[i]);
+        if (IS_TUPLE(obj)) *out = OBJ_VAL(tupleFromList(r));
+        else *out = OBJ_VAL(r);
         vm_popRoot();
-        *out = OBJ_VAL(r);
         return true;
     }
     if (IS_STRING(obj)) {
@@ -1367,9 +1514,12 @@ static bool getIterator(Value v, Value* out) {
     if (IS_OBJ(v)) {
         switch (OBJ_TYPE(v)) {
             case OBJ_LIST:
+            case OBJ_TUPLE:
             case OBJ_STRING:
             case OBJ_DICT:
+            case OBJ_SET:
             case OBJ_RANGE:
+            case OBJ_GENERATOR:
                 *out = OBJ_VAL(newIterator(v));
                 return true;
             case OBJ_ITERATOR:
@@ -1405,11 +1555,23 @@ static bool getIterator(Value v, Value* out) {
 static int iterNext(ObjIterator* it, Value* out) {
     Value src = it->source;
     switch (OBJ_TYPE(src)) {
-        case OBJ_LIST: {
+        case OBJ_LIST:
+        case OBJ_TUPLE: {
             ObjList* l = AS_LIST(src);
             if (it->index >= l->items.count) return 0;
             *out = l->items.values[it->index++];
             return 1;
+        }
+        case OBJ_SET: {
+            Table* t = &AS_SET(src)->table;
+            while (it->index < t->entryCount && !t->entries[it->index].live) it->index++;
+            if (it->index >= t->entryCount) return 0;
+            *out = t->entries[it->index++].key;
+            return 1;
+        }
+        case OBJ_GENERATOR: {
+            int r = vm_resumeGenerator(AS_GENERATOR(src), NIL_VAL, out);
+            return r;   /* the return value of a finished generator is dropped */
         }
         case OBJ_STRING: {
             ObjString* s = AS_STRING(src);
@@ -1451,6 +1613,15 @@ static int iterNext(ObjIterator* it, Value* out) {
     }
 }
 
+bool vm_getIter(Value iterable, Value* out) { return getIterator(iterable, out); }
+
+int vm_iterNext(Value iterator, Value* out) {
+    if (IS_ITERATOR(iterator)) return iterNext(AS_ITERATOR(iterator), out);
+    if (IS_GENERATOR(iterator)) return vm_resumeGenerator(AS_GENERATOR(iterator), NIL_VAL, out);
+    vm_raise(vm.typeError, "'%s' object is not an iterator", valueTypeName(iterator));
+    return -1;
+}
+
 bool vm_iterToList(Value iterable, ObjList** out) {
     if (IS_LIST(iterable)) {
         *out = AS_LIST(iterable);
@@ -1472,6 +1643,143 @@ bool vm_iterToList(Value iterable, ObjList** out) {
     vm_popRoot();
     *out = l;
     return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Generators                                                          */
+/* ------------------------------------------------------------------ */
+
+static void growGenStack(ObjGenerator* g, int n) {
+    if (n <= g->stackCapacity) return;
+    int cap = g->stackCapacity < 8 ? 8 : g->stackCapacity;
+    while (cap < n) cap *= 2;
+    g->stack = GROW_ARRAY(Value, g->stack, g->stackCapacity, cap);
+    g->stackCapacity = cap;
+}
+
+/* the frame of g executed a yield: its stack slice, open upvalues and try handlers move into g
+   and the frame is popped. The yielded value must be rooted by the caller. */
+static void suspendGenerator(ObjGenerator* g, CallFrame* frame) {
+    int n = (int)(vm.stackTop - frame->slots);
+    growGenStack(g, n);   /* may collect: everything is still on the VM stack */
+    int myCount = (int)(frame - vm.frames) + 1;
+    int first = vm.handlerCount;
+    while (first > 0 && vm.handlers[first - 1].frameCount >= myCount) first--;
+    int nh = vm.handlerCount - first;
+    if (nh > g->handlerCapacity) {
+        g->handlers = GROW_ARRAY(GenHandler, g->handlers, g->handlerCapacity, nh);
+        g->handlerCapacity = nh;
+    }
+    memcpy(g->stack, frame->slots, sizeof(Value) * (size_t)n);
+    g->stackCount = n;
+    ObjUpvalue** tail = &g->openUpvalues;
+    while (vm.openUpvalues != NULL && vm.openUpvalues->location >= frame->slots) {
+        ObjUpvalue* u = vm.openUpvalues;
+        vm.openUpvalues = u->next;
+        u->location = g->stack + (u->location - frame->slots);
+        u->owner = (Obj*)g;
+        u->next = NULL;
+        *tail = u;
+        tail = &u->next;
+    }
+    for (int i = 0; i < nh; i++) {
+        Handler* h = &vm.handlers[first + i];
+        g->handlers[i].ip = h->ip;
+        g->handlers[i].stackOffset = (int)(h->stackTop - frame->slots);
+    }
+    g->handlerCount = nh;
+    vm.handlerCount = first;
+    g->ip = frame->ip;
+    g->state = GEN_SUSPENDED;
+}
+
+static void finishGenerator(ObjGenerator* g) {
+    g->state = GEN_DONE;
+    g->stackCount = 0;
+    g->handlerCount = 0;
+}
+
+int vm_resumeGenerator(ObjGenerator* g, Value sent, Value* out) {
+    *out = NIL_VAL;
+    if (g->state == GEN_DONE) return 0;
+    if (g->state == GEN_RUNNING) {
+        vm_raise(vm.valueError, "generator already executing");
+        return -1;
+    }
+    if (g->state == GEN_CREATED && !IS_NIL(sent)) {
+        vm_raise(vm.typeError, "can't send a value to a just-started generator");
+        return -1;
+    }
+    if (vm.frameCount == FRAMES_MAX || vm.stackTop + g->stackCount + 300 >= vm.stack + STACK_MAX ||
+        vm.handlerCount + g->handlerCount > HANDLERS_MAX || cStackExhausted()) {
+        vm_raise(vm.recursionError, "maximum recursion depth exceeded");
+        return -1;
+    }
+    Value* slots = vm.stackTop;
+    int baseFrame = vm.frameCount;
+    int savedHandlers = vm.handlerCount;
+    ObjDict* savedKw = vm.kwargs;
+    vm_pushRoot(OBJ_VAL(g));
+
+    memcpy(slots, g->stack, sizeof(Value) * (size_t)g->stackCount);
+    vm.stackTop = slots + g->stackCount;
+    /* its upvalues point above everything on the stack: they go first in the open list */
+    if (g->openUpvalues != NULL) {
+        ObjUpvalue* last = NULL;
+        for (ObjUpvalue* u = g->openUpvalues; u != NULL; u = u->next) {
+            u->location = slots + (u->location - g->stack);
+            u->owner = NULL;
+            last = u;
+        }
+        last->next = vm.openUpvalues;
+        vm.openUpvalues = g->openUpvalues;
+        g->openUpvalues = NULL;
+    }
+    CallFrame* frame = &vm.frames[vm.frameCount++];
+    frame->closure = g->closure;
+    frame->ip = g->ip;
+    frame->slots = slots;
+    frame->generator = g;
+    for (int i = 0; i < g->handlerCount; i++) {
+        Handler* h = &vm.handlers[vm.handlerCount++];
+        h->frameCount = vm.frameCount;
+        h->ip = g->handlers[i].ip;
+        h->stackTop = slots + g->handlers[i].stackOffset;
+    }
+    g->handlerCount = 0;
+    g->stackCount = 0;   /* the live copy is on the VM stack now */
+    if (g->state == GEN_SUSPENDED) push(sent);   /* the value of the yield expression */
+    g->state = GEN_RUNNING;
+
+    bool ok = run(baseFrame, false);
+    vm_popRoot();
+    vm.kwargs = savedKw;
+    if (!ok) {
+        closeUpvalues(slots);
+        vm.frameCount = baseFrame;
+        vm.stackTop = slots;
+        vm.handlerCount = savedHandlers;
+        finishGenerator(g);
+        return -1;
+    }
+    *out = pop();
+    if (g->state == GEN_RUNNING) {   /* it returned */
+        finishGenerator(g);
+        return 0;
+    }
+    return 1;
+}
+
+/* gen.close(): a suspended generator is finished without running further */
+void vm_closeGenerator(ObjGenerator* g) {
+    if (g->state == GEN_RUNNING) return;
+    for (ObjUpvalue* u = g->openUpvalues; u != NULL; u = u->next) {
+        u->closed = *u->location;
+        u->location = &u->closed;
+        u->owner = NULL;
+    }
+    g->openUpvalues = NULL;
+    finishGenerator(g);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1636,9 +1944,17 @@ static bool invokeOp(ObjString* name, int argc) {
         return callValue(m, argc, NULL);
     }
     Table* methods = NULL;
-    if (IS_STRING(receiver)) methods = &vm.stringMethods;
-    else if (IS_LIST(receiver)) methods = &vm.listMethods;
-    else if (IS_DICT(receiver)) methods = &vm.dictMethods;
+    if (IS_OBJ(receiver)) {
+        switch (OBJ_TYPE(receiver)) {
+            case OBJ_STRING: methods = &vm.stringMethods; break;
+            case OBJ_LIST: methods = &vm.listMethods; break;
+            case OBJ_DICT: methods = &vm.dictMethods; break;
+            case OBJ_TUPLE: methods = &vm.tupleMethods; break;
+            case OBJ_SET: methods = &vm.setMethods; break;
+            case OBJ_GENERATOR: methods = &vm.generatorMethods; break;
+            default: break;
+        }
+    }
     Value m;
     if (methods && tableGetStr(methods, name, &m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
     Value v;
@@ -1956,7 +2272,121 @@ static bool run(int baseFrame, bool step) {
                 push(OBJ_VAL(d));
                 break;
             }
+            case OP_BUILD_TUPLE: {
+                int n = READ_SHORT();
+                ObjTuple* t = newTuple(n, vm.stackTop - n);
+                vm.stackTop -= n;
+                push(OBJ_VAL(t));
+                break;
+            }
+            case OP_BUILD_SET: {
+                int n = READ_SHORT();
+                ObjSet* set = newSet();
+                push(OBJ_VAL(set));
+                for (int i = 0; i < n; i++) {
+                    Value k = vm.stackTop[-1 - n + i];
+                    if (!isHashable(k)) {
+                        vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(k));
+                        THROW();
+                    }
+                    tableSet(&set->table, k, BOOL_VAL(true));
+                }
+                vm.stackTop -= n + 1;
+                push(OBJ_VAL(set));
+                break;
+            }
+            case OP_SET_ADD: {
+                int depth = READ_BYTE();
+                Value v = peek(0);
+                if (!isHashable(v)) {
+                    vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(v));
+                    THROW();
+                }
+                tableSet(&AS_SET(peek(depth + 1))->table, v, BOOL_VAL(true));
+                pop();
+                break;
+            }
+            case OP_YIELD:
+            case OP_YIELD_FROM: {
+                Value v;
+                if (instruction == OP_YIELD) {
+                    v = pop();
+                } else {
+                    Value sent = peek(0), it = peek(1);
+                    int r = IS_GENERATOR(it) ? vm_resumeGenerator(AS_GENERATOR(it), sent, &v)
+                                             : iterNext(AS_ITERATOR(it), &v);
+                    if (r < 0) THROW();
+                    if (r == 0) {   /* delegation finished: v is the sub-generator's return value */
+                        vm.stackTop -= 2;
+                        push(v);
+                        break;
+                    }
+                    /* pass the item on; when resumed, the sent value is pushed and this runs again */
+                    vm.stackTop--;
+                    frame->ip--;
+                }
+                if (frame->generator == NULL) {
+                    vm_raise(vm.errorClass, "internal error: yield outside a generator frame");
+                    THROW();
+                }
+                vm_pushRoot(v);
+                suspendGenerator(frame->generator, frame);
+                vm_popRoot();
+                vm.frameCount--;
+                vm.stackTop = frame->slots;
+                push(v);
+                if (vm.frameCount == baseFrame || step) return true;
+                frame = &vm.frames[vm.frameCount - 1];
+                break;
+            }
+            case OP_WITH_ENTER: {
+                /* [manager] -> [bound __exit__, __enter__()] */
+                Value mgr = peek(0), exitM, enterM, r;
+                bool found = vm_getAttr(mgr, copyString("__exit__", 8), &exitM);
+                if (found) {
+                    push(exitM);   /* a fresh bound method: rooted before the next lookup allocates */
+                    found = vm_getAttr(mgr, copyString("__enter__", 9), &enterM);
+                    if (found) push(enterM);
+                }
+                if (!found) {
+                    if (IS_INSTANCE(vm.exception) && AS_INSTANCE(vm.exception)->klass == vm.attrError)
+                        vm_raise(vm.typeError, "'%s' object does not support the context manager protocol",
+                                 valueTypeName(mgr));
+                    THROW();
+                }
+                if (!vm_call(enterM, 0, NULL, &r)) THROW();
+                vm.stackTop -= 3;
+                push(exitM);
+                push(r);
+                break;
+            }
+            case OP_WITH_EXIT_EXC: {
+                /* [exit exc]: exit(type, exc, nil) decides whether the exception is swallowed */
+                Value exc = peek(0), exitM = peek(1), r;
+                Value args[3] = {IS_INSTANCE(exc) ? OBJ_VAL(AS_INSTANCE(exc)->klass) : NIL_VAL, exc, NIL_VAL};
+                if (!vm_call(exitM, 3, args, &r)) THROW();
+                vm.stackTop -= 2;
+                if (isFalsey(r)) {
+                    vm.exception = exc;
+                    THROW();
+                }
+                break;
+            }
+            case OP_GET_YIELD_FROM_ITER: {
+                if (IS_GENERATOR(peek(0))) break;
+                Value it;
+                if (!getIterator(peek(0), &it)) THROW();
+                vm.stackTop[-1] = it;
+                break;
+            }
             case OP_LIST_EXTEND: {
+                if (IS_TUPLE(peek(0))) {
+                    ObjTuple* t = AS_TUPLE(peek(0));
+                    ObjList* l = AS_LIST(peek(1));
+                    for (int i = 0; i < t->items.count; i++) writeValueArray(&l->items, t->items.values[i]);
+                    pop();
+                    break;
+                }
                 ObjList* items;
                 if (!vm_iterToList(peek(0), &items)) THROW();
                 vm_pushRoot(OBJ_VAL(items));
@@ -1981,6 +2411,91 @@ static bool run(int baseFrame, bool step) {
                 for (int i = 0; i < argc; i++) push(argList->items.values[i]);
                 if (!callValue(peek(argc), argc, NULL)) THROW();
                 frame = &vm.frames[vm.frameCount - 1];
+                break;
+            }
+            case OP_CALL_EX: {
+                ObjDict* kw = AS_DICT(peek(0));
+                ObjList* argList = AS_LIST(peek(1));
+                int npos = argList->items.count, nkw = kw->table.count;
+                int argc = npos + nkw;
+                if (argc > MAX_ARGS) {
+                    vm_raise(vm.typeError, "too many arguments (%d)", argc);
+                    THROW();
+                }
+                if (vm.stackTop + argc + 300 >= vm.stack + STACK_MAX) {
+                    vm_raise(vm.recursionError, "stack overflow");
+                    THROW();
+                }
+                ObjList* names = newList();
+                vm_pushRoot(OBJ_VAL(names));
+                for (int i = 0; i < kw->table.entryCount; i++)
+                    if (kw->table.entries[i].live) listAppend(names, kw->table.entries[i].key);
+                /* the list and the dict stay reachable until their items are on the stack: no allocation */
+                vm.stackTop -= 2;
+                for (int i = 0; i < npos; i++) push(argList->items.values[i]);
+                for (int i = 0; i < kw->table.entryCount; i++)
+                    if (kw->table.entries[i].live) push(kw->table.entries[i].value);
+                bool ok = callValue(peek(argc), argc, nkw > 0 ? names : NULL);
+                vm_popRoot();
+                if (!ok) THROW();
+                frame = &vm.frames[vm.frameCount - 1];
+                break;
+            }
+            case OP_DICT_UPDATE: {
+                int mode = READ_BYTE();
+                Value m = peek(0);
+                if (!IS_DICT(m)) {
+                    if (mode == 1) vm_raise(vm.typeError, "argument after ** must be a dict, not %s", valueTypeName(m));
+                    else vm_raise(vm.typeError, "'%s' object is not a mapping", valueTypeName(m));
+                    THROW();
+                }
+                Table* dst = &AS_DICT(peek(1))->table;
+                Table* src = &AS_DICT(m)->table;
+                for (int i = 0; i < src->entryCount; i++) {
+                    Entry* e = &src->entries[i];
+                    if (!e->live) continue;
+                    if (mode == 1) {
+                        Value dummy;
+                        if (!IS_STRING(e->key)) {
+                            vm_raise(vm.typeError, "keywords must be strings");
+                            THROW();
+                        }
+                        if (tableGet(dst, e->key, &dummy)) {
+                            vm_raise(vm.typeError, "got multiple values for keyword argument '%s'", AS_CSTRING(e->key));
+                            THROW();
+                        }
+                    }
+                    tableSet(dst, e->key, e->value);
+                }
+                pop();
+                break;
+            }
+            case OP_UNPACK_EX: {
+                int before = READ_BYTE(), after = READ_BYTE();
+                Value v = peek(0);
+                ObjList* l;
+                if (IS_SEQ(v)) l = AS_LIST(v);
+                else if (!vm_iterToList(v, &l)) THROW();
+                int n = l->items.count;
+                if (n < before + after) {
+                    vm_raise(vm.valueError, "not enough values to unpack (expected at least %d, got %d)", before + after, n);
+                    THROW();
+                }
+                vm_pushRoot(OBJ_VAL(l));
+                ObjList* mid = newList();
+                vm_pushRoot(OBJ_VAL(mid));
+                for (int i = before; i < n - after; i++) listAppend(mid, l->items.values[i]);
+                pop();
+                for (int i = n - 1; i >= n - after; i--) push(l->items.values[i]);
+                push(OBJ_VAL(mid));
+                for (int i = before - 1; i >= 0; i--) push(l->items.values[i]);
+                vm_popRoot();
+                vm_popRoot();
+                break;
+            }
+            case OP_LIST_TO_TUPLE: {
+                ObjTuple* t = newTuple(AS_LIST(peek(0))->items.count, AS_LIST(peek(0))->items.values);
+                vm.stackTop[-1] = OBJ_VAL(t);
                 break;
             }
             case OP_LIST_APPEND: {
@@ -2025,7 +2540,8 @@ static bool run(int baseFrame, bool step) {
                 int n = READ_BYTE();
                 Value v = peek(0);
                 ObjList* l;
-                if (!vm_iterToList(v, &l)) THROW();
+                if (IS_TUPLE(v)) l = AS_LIST(v);
+                else if (!vm_iterToList(v, &l)) THROW();
                 if (l->items.count != n) {
                     if (l->items.count > n) vm_raise(vm.valueError, "too many values to unpack (expected %d)", n);
                     else vm_raise(vm.valueError, "not enough values to unpack (expected %d, got %d)", n, l->items.count);
@@ -2115,7 +2631,7 @@ static bool run(int baseFrame, bool step) {
                 if (IS_INSTANCE(exc)) {
                     if (IS_CLASS(type)) {
                         m = classIsSubclass(AS_INSTANCE(exc)->klass, AS_CLASS(type));
-                    } else if (IS_LIST(type)) {
+                    } else if (IS_SEQ(type)) {
                         ObjList* l = AS_LIST(type);
                         for (int i = 0; i < l->items.count; i++)
                             if (IS_CLASS(l->items.values[i]) && classIsSubclass(AS_INSTANCE(exc)->klass, AS_CLASS(l->items.values[i]))) m = true;
@@ -2261,12 +2777,13 @@ static bool nativeCall(void* framep, int argc) {
         /* compiled function called with exactly its parameters: straight in */
         ObjClosure* cl = AS_CLOSURE(callee);
         ObjFunction* f = cl->function;
-        if (f->nativeCode && argc == f->arity && !f->hasRest && !f->isMethod && vm.frameCount < FRAMES_MAX &&
+        if (f->nativeCode && argc == f->arity && f->simpleParams && !f->isMethod && vm.frameCount < FRAMES_MAX &&
             vm.stackTop + 300 < vm.stack + STACK_MAX && !cStackExhausted()) {
             CallFrame* frame = &vm.frames[vm.frameCount++];
             frame->closure = cl;
             frame->ip = f->chunk.code;
             frame->slots = vm.stackTop - argc - 1;
+            frame->generator = NULL;
             NativeCtx ctx = {frame, frame->slots, f->chunk.constants.values, f->chunk.code, &vm.stackTop, &frame->ip};
             return ((NativeCodeFn)f->nativeCode)(&ctx);
         }
@@ -2468,6 +2985,9 @@ void initVM(int argc, char** argv) {
     initTable(&vm.stringMethods);
     initTable(&vm.listMethods);
     initTable(&vm.dictMethods);
+    initTable(&vm.tupleMethods);
+    initTable(&vm.setMethods);
+    initTable(&vm.generatorMethods);
 
     vm.initString = cstr("__init__");
     vm.mainString = cstr("__main__");
@@ -2488,6 +3008,9 @@ void freeVM(void) {
     freeTable(&vm.stringMethods);
     freeTable(&vm.listMethods);
     freeTable(&vm.dictMethods);
+    freeTable(&vm.tupleMethods);
+    freeTable(&vm.setMethods);
+    freeTable(&vm.generatorMethods);
     vm.initString = NULL;
     vm.mainString = NULL;
     vm.fgetString = vm.fsetString = NULL;

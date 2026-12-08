@@ -1,0 +1,116 @@
+import os
+import random
+class Ctx:
+    def __init__(self, name, swallow=False):
+        self.name = name
+        self.swallow = swallow
+    def __enter__(self):
+        print("enter", self.name)
+        return self.name.upper()
+    def __exit__(self, kind, exc, tb):
+        print("exit", self.name, kind, exc)
+        return self.swallow
+
+with Ctx("a") as v:
+    print("body", v)
+with Ctx("outer") as o, Ctx("inner") as i:
+    print("both", o, i)
+with Ctx("quiet", swallow=True):
+    raise ValueError("swallowed")
+print("after quiet")
+try:
+    with Ctx("loud"):
+        raise KeyError("k")
+except KeyError as e:
+    print("caught", e)
+
+def early():
+    with Ctx("ret"):
+        return "returned"
+    print("not here")
+print(early())
+
+for n in range(3):
+    with Ctx("loop" + str(n)):
+        if n == 0:
+            continue
+        if n == 1:
+            break
+print("loop done", n)
+
+def nested():
+    try:
+        with Ctx("w"):
+            try:
+                return 1
+            finally:
+                print("inner finally")
+    finally:
+        print("outer finally")
+print(nested())
+
+def fin_break():
+    out = []
+    for i in range(5):
+        try:
+            if i == 2:
+                break
+            out.append(i)
+        finally:
+            out.append("f" + str(i))
+    return out
+print(fin_break())
+
+def fin_continue():
+    out = []
+    for i in range(3):
+        try:
+            if i == 1:
+                continue
+            out.append(i)
+        finally:
+            out.append("f")
+    return out
+print(fin_continue())
+
+def ret_in_finally():
+    try:
+        raise ValueError("lost")
+    finally:
+        return "finally wins"
+print(ret_in_finally())
+
+try:
+    with 42:
+        pass
+except TypeError as e:
+    print("TypeError:", e)
+
+path = "copper_with_test_" + str(random.randint(0, 999999999)) + ".txt"
+with open(path, "w") as f:
+    f.write("first line\n")
+    f.writelines(["second\n", "third ünicode\n"])
+    print("closed inside?", f.closed)
+print("closed after?", f.closed)
+with open(path) as f:
+    print(repr(f.readline()), repr(f.read(6)), f.tell())
+    print(f.read())
+with open(path, "a") as f:
+    print("appended", file=f)
+with open(path) as f:
+    for line in f:
+        print("line:", line.rstrip())
+with open(path) as f:
+    print(f.readlines())
+try:
+    f.read()
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    open("does/not/exist.txt")
+except FileNotFoundError as e:
+    print("FileNotFoundError caught")
+except OSError as e:
+    print("OSError", e)
+os.remove(path)
+print(type(f), isinstance(f, File))

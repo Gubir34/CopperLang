@@ -70,6 +70,16 @@ typedef enum {
     TYPE_LAMBDA,
 } FunctionType;
 
+/* a construct whose clean-up code must run when return, break or continue leave it: the
+   finally block of a try (compiled again at each exit) or the __exit__ call of a with */
+typedef struct Unwind {
+    struct Unwind* enclosing;
+    bool isWith;
+    int bodyPos;         /* finally: token index of the ':' that starts its block */
+    int slot;            /* with: stack slot of the bound __exit__ */
+    int tryDepth;        /* handlers open outside the construct */
+} Unwind;
+
 typedef struct Loop {
     struct Loop* enclosing;
     int start;
@@ -78,6 +88,7 @@ typedef struct Loop {
     int tryDepth;        /* compiler tryDepth when loop started */
     int tempsAtBreak;    /* temps to pop on break */
     int tempsAtContinue; /* temps to pop on continue */
+    Unwind* unwind;      /* clean-ups open when the loop started */
 } Loop;
 
 typedef struct {
@@ -99,6 +110,7 @@ typedef struct Compiler {
     Loop* loop;
     int tryDepth;
     int temps;           /* hidden values on the stack (iterators, match subjects, ...) */
+    Unwind* unwind;      /* innermost finally / with */
 } Compiler;
 
 static Parser P;
@@ -244,6 +256,7 @@ static void initCompiler(Compiler* c, FunctionType type, const char* name, int n
     c->loop = NULL;
     c->tryDepth = 0;
     c->temps = 0;
+    c->unwind = NULL;
     current = c;
     c->function = newFunction(compilingModule);
     c->function->name = copyString(name, nameLen);
@@ -520,6 +533,17 @@ static void statement(void);
 static void block(void);
 static void compileStoreTarget(int start, int end);
 static void function(FunctionType type, Token* name);
+
+#define MAX_KWONLY 64
+#define MAX_PARAMS (MAX_ARGS + MAX_KWONLY + 2)
+
+typedef struct {
+    int defaultPos[MAX_ARGS + MAX_KWONLY];   /* positional defaults, then keyword-only ones */
+    int numDefaults;
+} ParamInfo;
+
+static void emitClosure(ObjFunction* f, Compiler* fc, ParamInfo* info);
+static void generatorExpression(int eltStart, int codeStart);
 
 /* ------------------------------------------------------------------ */
 /* Literals                                                            */
@@ -1006,9 +1030,10 @@ static int argumentList(int* kwConst) {
                 int codeStart = chunk()->count;
                 expression();
                 if (check(T_FOR)) {
-                    /* f(x for x in xs) -> list comprehension argument */
-                    (void)startPos; (void)codeStart;
-                    error("generator expressions need brackets: f([x for x in xs])");
+                    /* f(x for x in xs): the generator is the only argument */
+                    if (argc != 0) errorAtCurrent("a generator expression argument needs parentheses here");
+                    generatorExpression(startPos, codeStart);
+                    if (!check(T_RPAREN)) errorAtCurrent("a generator expression argument needs parentheses here");
                 }
             }
             if (argc == MAX_ARGS) error("too many arguments");
@@ -1032,33 +1057,90 @@ static bool hasStarArgs(void) {
         else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
             if (depth == 0) return false;
             depth--;
-        } else if (depth == 0 && t == T_STAR && (i == P.pos || tok(i - 1)->type == T_COMMA)) {
+        } else if (depth == 0 && (t == T_STAR || t == T_STARSTAR) && (i == P.pos || tok(i - 1)->type == T_COMMA)) {
             return true;
         } else if (t == T_EOF) return false;
     }
     return false;
 }
 
-/* f(a, *xs, b): arguments are collected into a list, then spread into the call */
+/* f(a, *xs, b, k=1, **kw): positional arguments are collected into a list and keyword arguments
+   into a dict, then spread into the call */
 static void spreadCall(void) {
     emitByte(OP_BUILD_LIST);
     emitShort(0);
+    bool kw = false;
     if (!check(T_RPAREN)) {
         do {
             if (check(T_RPAREN)) break;
-            if (check(T_NAME) && checkAt(1, T_EQ))
-                errorAtCurrent("keyword arguments cannot be combined with *args yet");
-            if (match(T_STAR)) {
-                expression();
-                emitByte(OP_LIST_EXTEND);
+            bool keyword = check(T_NAME) && checkAt(1, T_EQ);
+            if (keyword || check(T_STARSTAR)) {
+                if (!kw) {
+                    emitByte(OP_BUILD_DICT);
+                    emitShort(0);
+                    kw = true;
+                }
+                if (match(T_STARSTAR)) {
+                    expression();
+                } else {
+                    Token* name = CUR;
+                    advance();
+                    advance();
+                    emitConstant(OBJ_VAL(copyString(name->start, name->length)));
+                    expression();
+                    emitByte(OP_BUILD_DICT);
+                    emitShort(1);
+                }
+                emitBytes(OP_DICT_UPDATE, 1);   /* also catches a name given twice */
             } else {
-                expression();
-                emitBytes(OP_LIST_APPEND, 0);
+                if (kw) errorAtCurrent("positional argument follows keyword argument");
+                if (match(T_STAR)) {
+                    expression();
+                    emitByte(OP_LIST_EXTEND);
+                } else {
+                    expression();
+                    emitBytes(OP_LIST_APPEND, 0);
+                }
             }
         } while (match(T_COMMA));
     }
     consume(T_RPAREN, "expected ')' after arguments");
-    emitByte(OP_CALL_SPREAD);
+    emitByte(kw ? OP_CALL_EX : OP_CALL_SPREAD);
+}
+
+/* is there a *item (or **item when dict) directly inside the brackets that start at CUR? */
+static bool hasStarItem(TokenType star) {
+    int depth = 0;
+    for (int i = P.pos; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_EOF) return false;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && t == star && (i == P.pos || tok(i - 1)->type == T_COMMA)) {
+            return true;
+        } else if (depth == 0 && t == T_LAMBDA) {
+            i = skipLambdaParams(i);
+        }
+    }
+    return false;
+}
+
+/* [a, *b, c] (also used for tuples): items go into a new list one by one; CUR is the first item */
+static void starredItems(TokenType closer) {
+    emitByte(OP_BUILD_LIST);
+    emitShort(0);
+    while (!check(closer)) {
+        if (match(T_STAR)) {
+            expression();
+            emitByte(OP_LIST_EXTEND);
+        } else {
+            expression();
+            emitBytes(OP_LIST_APPEND, 0);
+        }
+        if (!match(T_COMMA)) break;
+    }
 }
 
 static void call(void) {
@@ -1077,7 +1159,7 @@ static void call(void) {
 }
 
 static void dot(void) {
-    if (!check(T_NAME) && !(CUR->type >= T_AND && CUR->type <= T_WHILE)) errorAtCurrent("expected attribute name after '.'");
+    if (!check(T_NAME) && !(CUR->type >= T_AND && CUR->type <= T_YIELD)) errorAtCurrent("expected attribute name after '.'");
     advance();
     Token* name = PREV;
     uint16_t nc = tokenConstant(name);
@@ -1100,10 +1182,24 @@ static void dot(void) {
     emitShort(nc);
 }
 
+/* the index inside [...]: x[a, b] indexes with the tuple (a, b) */
+static void indexExpr(void) {
+    expression();
+    if (!check(T_COMMA)) return;
+    int count = 1;
+    while (match(T_COMMA)) {
+        if (check(T_RBRACKET)) break;
+        expression();
+        count++;
+    }
+    emitByte(OP_BUILD_TUPLE);
+    emitShort((uint16_t)count);
+}
+
 static void subscript(void) {
     bool isSlice = false;
     if (check(T_COLON)) emitByte(OP_NIL);
-    else expression();
+    else indexExpr();
     if (match(T_COLON)) {
         isSlice = true;
         if (check(T_RBRACKET) || check(T_COLON)) emitByte(OP_NIL);
@@ -1119,8 +1215,10 @@ static void subscript(void) {
     emitByte(isSlice ? OP_SLICE : OP_GET_INDEX);
 }
 
+typedef enum { COMP_LIST, COMP_DICT, COMP_SET, COMP_GEN } CompKind;
+
 /* comprehension: elt region [eltStart, eltEnd) ; CUR is 'for' */
-static void compClauses(int eltStart, bool isDict, int depth) {
+static void compClauses(int eltStart, CompKind kind, int depth) {
     if (match(T_FOR)) {
         int targetStart = P.pos;
         int d = 0;
@@ -1141,7 +1239,7 @@ static void compClauses(int eltStart, bool isDict, int depth) {
         int after = P.pos;
         compileStoreTarget(targetStart, targetEnd);
         P.pos = after;
-        compClauses(eltStart, isDict, depth + 1);
+        compClauses(eltStart, kind, depth + 1);
         emitLoop(loopStart);
         patchJump(exitJump);
         current->temps--;
@@ -1150,33 +1248,130 @@ static void compClauses(int eltStart, bool isDict, int depth) {
     if (match(T_IF)) {
         parsePrecedence(PREC_OR);
         int skip = emitJump(OP_POP_JUMP_IF_FALSE);
-        compClauses(eltStart, isDict, depth);
+        compClauses(eltStart, kind, depth);
         patchJump(skip);
         return;
     }
     int after = P.pos;
     P.pos = eltStart;
-    if (isDict) {
-        expression();
-        consume(T_COLON, "expected ':'");
-        expression();
-        emitBytes(OP_DICT_SET, (uint8_t)depth);
-    } else {
-        expression();
-        emitBytes(OP_LIST_APPEND, (uint8_t)depth);
+    expression();
+    switch (kind) {
+        case COMP_DICT:
+            consume(T_COLON, "expected ':'");
+            expression();
+            emitBytes(OP_DICT_SET, (uint8_t)depth);
+            break;
+        case COMP_SET: emitBytes(OP_SET_ADD, (uint8_t)depth); break;
+        case COMP_GEN: emitByte(OP_YIELD); emitByte(OP_POP); break;
+        default: emitBytes(OP_LIST_APPEND, (uint8_t)depth); break;
     }
     P.pos = after;
 }
 
-static void comprehension(int eltStart, int codeStart, bool isDict, TokenType closer) {
+static void comprehension(int eltStart, int codeStart, CompKind kind, TokenType closer) {
     chunk()->count = codeStart;
-    emitByte(isDict ? OP_BUILD_DICT : OP_BUILD_LIST);
+    emitByte(kind == COMP_DICT ? OP_BUILD_DICT : kind == COMP_SET ? OP_BUILD_SET : OP_BUILD_LIST);
     emitShort(0);
     current->temps++;
-    compClauses(eltStart, isDict, 0);
+    compClauses(eltStart, kind, 0);
     current->temps--;
     if (!check(closer)) errorAtCurrent("unexpected token in comprehension");
     advance();
+}
+
+/* adds the targets of every 'for' clause in [start, end) as locals of the current function */
+static void addComprehensionTargets(int start, int end) {
+    int depth = 0;
+    for (int i = start; i < end; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (t == T_FOR && depth == 0) {
+            for (i++; i < end && !(tok(i)->type == T_IN && depth == 0); i++) {
+                Token* n = tok(i);
+                TokenType tt = n->type;
+                if (tt == T_LPAREN || tt == T_LBRACKET) depth++;
+                else if (tt == T_RPAREN || tt == T_RBRACKET) depth--;
+                else if (tt == T_NAME && tok(i - 1)->type != T_DOT && resolveLocal(current, n->start, n->length) < 0) {
+                    addLocal(n->start, n->length);
+                    emitByte(OP_NIL);
+                }
+            }
+        }
+    }
+}
+
+/* (elt for x in xs if c ...): a generator function that gets the iterator of the first iterable
+   (evaluated here, in the enclosing scope) as its argument. CUR is the first 'for'; the closer
+   is left for the caller. */
+static void generatorExpression(int eltStart, int codeStart) {
+    chunk()->count = codeStart;   /* the element was compiled once to find the 'for': drop it */
+    int forPos = P.pos;
+    int depth = 0, closerPos = P.pos;
+    for (;; closerPos++) {
+        TokenType t = tok(closerPos)->type;
+        if (t == T_EOF) break;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) break;
+            depth--;
+        }
+    }
+    /* first clause: for <target> in <iterable> */
+    int targetStart = forPos + 1, targetEnd = targetStart;
+    depth = 0;
+    while (targetEnd < closerPos && !(tok(targetEnd)->type == T_IN && depth == 0)) {
+        TokenType t = tok(targetEnd)->type;
+        if (t == T_LPAREN || t == T_LBRACKET) depth++;
+        if (t == T_RPAREN || t == T_RBRACKET) depth--;
+        targetEnd++;
+    }
+    if (targetEnd >= closerPos) errorAt(tok(forPos), "expected 'in' in generator expression");
+    int iterStart = targetEnd + 1, iterEnd = iterStart;
+    depth = 0;
+    while (iterEnd < closerPos) {
+        TokenType t = tok(iterEnd)->type;
+        if (depth == 0 && (t == T_FOR || t == T_IF)) break;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        iterEnd++;
+    }
+
+    Compiler c;
+    initCompiler(&c, TYPE_LAMBDA, "<genexpr>", 9);
+    vm_pushRoot(OBJ_VAL(c.function));
+    c.function->isGenerator = true;
+    c.function->arity = 1;
+    addLocal("", 0);   /* slot 1: the iterator, never found by name */
+    ObjString* paramName = cstr(".0");
+    vm_pushRoot(OBJ_VAL(paramName));
+    ObjString** names = ALLOCATE(ObjString*, 1);   /* may collect: paramNames is still NULL */
+    names[0] = paramName;
+    c.function->paramNames = names;
+    vm_popRoot();
+    addComprehensionTargets(forPos, closerPos);
+    emitBytes(OP_GET_LOCAL, 1);
+    current->temps++;
+    int loopStart = chunk()->count;
+    int exitJump = emitJump(OP_FOR_ITER);
+    compileStoreTarget(targetStart, targetEnd);
+    P.pos = iterEnd;
+    compClauses(eltStart, COMP_GEN, 0);
+    emitLoop(loopStart);
+    patchJump(exitJump);
+    current->temps--;
+    ObjFunction* f = endCompiler();
+    ParamInfo info;
+    info.numDefaults = 0;
+    emitClosure(f, &c, &info);
+    vm_popRoot();
+
+    P.pos = iterStart;
+    parsePrecedence(PREC_OR);
+    if (P.pos != iterEnd) errorAtCurrent("unexpected token in generator expression");
+    emitByte(OP_GET_ITER);
+    emitBytes(OP_CALL, 1);
+    P.pos = closerPos;
 }
 
 static void list(void) {
@@ -1186,10 +1381,15 @@ static void list(void) {
         emitShort(0);
         return;
     }
+    if (hasStarItem(T_STAR)) {
+        starredItems(T_RBRACKET);
+        consume(T_RBRACKET, "expected ']' after list items");
+        return;
+    }
     int eltStart = P.pos;
     expression();
     if (check(T_FOR)) {
-        comprehension(eltStart, codeStart, false, T_RBRACKET);
+        comprehension(eltStart, codeStart, COMP_LIST, T_RBRACKET);
         return;
     }
     int count = 1;
@@ -1210,12 +1410,48 @@ static void dict(void) {
         emitShort(0);
         return;
     }
+    if (hasStarItem(T_STARSTAR)) {
+        /* {**a, 'k': v, **b}: later keys win */
+        emitByte(OP_BUILD_DICT);
+        emitShort(0);
+        while (!check(T_RBRACE)) {
+            if (match(T_STARSTAR)) {
+                expression();
+                emitBytes(OP_DICT_UPDATE, 0);
+            } else {
+                expression();
+                consume(T_COLON, "expected ':' after dict key");
+                expression();
+                emitBytes(OP_DICT_SET, 0);
+            }
+            if (!match(T_COMMA)) break;
+        }
+        consume(T_RBRACE, "expected '}' after dict items");
+        return;
+    }
     int eltStart = P.pos;
     expression();
-    if (!match(T_COLON)) errorAtCurrent("expected ':' in dict literal (set literals are not supported)");
+    if (!check(T_COLON)) {
+        /* set literal or set comprehension */
+        if (check(T_FOR)) {
+            comprehension(eltStart, codeStart, COMP_SET, T_RBRACE);
+            return;
+        }
+        int count = 1;
+        while (match(T_COMMA)) {
+            if (check(T_RBRACE)) break;
+            expression();
+            count++;
+        }
+        consume(T_RBRACE, "expected '}' after set items");
+        emitByte(OP_BUILD_SET);
+        emitShort((uint16_t)count);
+        return;
+    }
+    advance();
     expression();
     if (check(T_FOR)) {
-        comprehension(eltStart, codeStart, true, T_RBRACE);
+        comprehension(eltStart, codeStart, COMP_DICT, T_RBRACE);
         return;
     }
     int count = 1;
@@ -1234,14 +1470,21 @@ static void dict(void) {
 static void grouping(void) {
     int codeStart = chunk()->count;
     if (match(T_RPAREN)) {
-        emitByte(OP_BUILD_LIST);
+        emitByte(OP_BUILD_TUPLE);
         emitShort(0);
+        return;
+    }
+    if (hasStarItem(T_STAR)) {
+        starredItems(T_RPAREN);
+        consume(T_RPAREN, "expected ')'");
+        emitByte(OP_LIST_TO_TUPLE);
         return;
     }
     int eltStart = P.pos;
     expression();
     if (check(T_FOR)) {
-        comprehension(eltStart, codeStart, false, T_RPAREN);
+        generatorExpression(eltStart, codeStart);
+        consume(T_RPAREN, "expected ')' after generator expression");
         return;
     }
     if (match(T_RPAREN)) return;
@@ -1252,7 +1495,7 @@ static void grouping(void) {
         count++;
     }
     consume(T_RPAREN, "expected ')'");
-    emitByte(OP_BUILD_LIST);
+    emitByte(OP_BUILD_TUPLE);
     emitShort((uint16_t)count);
 }
 
@@ -1269,32 +1512,32 @@ static void skipExpression(void) {
     }
 }
 
-typedef struct {
-    int defaultPos[MAX_ARGS];
-    int numDefaults;
-} ParamInfo;
-
+/* (a, b=1, *args, c, d=2, **kwargs); a bare * starts keyword-only parameters and / is ignored.
+   Locals and paramNames follow the slot order: positional, *args, keyword-only, **kwargs. */
 static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
     ObjFunction* f = current->function;
-    ObjString* names[MAX_ARGS + 1];
+    ObjString* names[MAX_PARAMS];
     int count = 0;
+    int posDefaults = 0;
     bool sawSelf = !isMethod;
+    bool kwOnly = false;
     info->numDefaults = 0;
     if (!check(closer)) {
         do {
             if (check(closer)) break;
-            if (match(T_STAR)) {
-                consume(T_NAME, "expected parameter name after '*'");
-                if (f->hasRest) error("only one *rest parameter allowed");
-                f->hasRest = true;
-                addLocal(PREV->start, PREV->length);
-                names[count++] = copyString(PREV->start, PREV->length);
-                vm_pushRoot(OBJ_VAL(names[count - 1]));
-                continue;
+            if (f->hasKwargs) errorAtCurrent("no parameters can follow **kwargs");
+            if (match(T_SLASH)) continue;   /* positional-only marker */
+            bool star = false, starstar = false;
+            if (match(T_STARSTAR)) starstar = true;
+            else if (match(T_STAR)) star = true;
+            if (star) {
+                if (kwOnly) error("only one '*' parameter allowed");
+                kwOnly = true;
+                if (!check(T_NAME)) continue;   /* bare '*' */
             }
-            consume(T_NAME, "expected parameter name");
+            consume(T_NAME, starstar ? "expected parameter name after '**'" : "expected parameter name");
             Token* name = PREV;
-            if (!sawSelf) {
+            if (!sawSelf && !star && !starstar) {
                 /* first parameter of a method is the receiver (slot 0) */
                 current->locals[0].name = name->start;
                 current->locals[0].length = name->length;
@@ -1302,23 +1545,39 @@ static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
                 if (match(T_EQ)) error("'self' parameter cannot have a default");
                 continue;
             }
-            if (f->hasRest) error("parameters after *rest are not supported");
             if (resolveLocal(current, name->start, name->length) != -1) error("duplicate parameter name");
+            if (count == MAX_PARAMS) error("too many parameters");
             addLocal(name->start, name->length);
             names[count++] = copyString(name->start, name->length);
             vm_pushRoot(OBJ_VAL(names[count - 1]));
-            f->arity++;
             if (closer != T_COLON && match(T_COLON)) skipExpression(); /* type annotation (ignored; lambdas have none) */
+            if (star || starstar) {
+                if (star) f->hasRest = true;
+                else f->hasKwargs = true;
+                if (check(T_EQ)) errorAtCurrent("a '*' or '**' parameter cannot have a default");
+                continue;
+            }
+            int kwIndex = -1;
+            if (kwOnly) {
+                if (f->kwOnlyCount == MAX_KWONLY) error("too many keyword-only parameters");
+                kwIndex = f->kwOnlyCount++;
+            } else {
+                if (f->arity == MAX_ARGS) error("too many parameters");
+                f->arity++;
+            }
             if (match(T_EQ)) {
                 info->defaultPos[info->numDefaults++] = P.pos;
+                if (kwOnly) f->kwDefaults |= (uint64_t)1 << kwIndex;
+                else posDefaults++;
                 skipExpression();
-            } else if (info->numDefaults > 0) {
+            } else if (!kwOnly && posDefaults > 0) {
                 error("non-default parameter follows default parameter");
             }
         } while (match(T_COMMA));
     }
     if (isMethod && !sawSelf) error("methods need a 'self' parameter");
-    f->numDefaults = info->numDefaults;
+    f->numDefaults = posDefaults;
+    f->simpleParams = !f->hasRest && !f->hasKwargs && f->kwOnlyCount == 0;
     f->paramNames = ALLOCATE(ObjString*, count > 0 ? count : 1);
     for (int i = 0; i < count; i++) f->paramNames[i] = names[i];
     for (int i = 0; i < count; i++) vm_popRoot();
@@ -1374,6 +1633,42 @@ static void pyLambda(void) {
     vm_popRoot();
 }
 
+/* yield [value], yield a, b (a tuple where a statement or assignment could start), yield from it */
+static void yieldExpr(void) {
+    int at = P.pos - 1;
+    if (current->type == TYPE_SCRIPT) error("'yield' outside function");
+    current->function->isGenerator = true;
+    if (match(T_FROM)) {
+        expression();
+        emitByte(OP_GET_YIELD_FROM_ITER);
+        emitByte(OP_NIL);
+        emitByte(OP_YIELD_FROM);
+        return;
+    }
+    TokenType t = CUR->type;
+    if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE || t == T_COMMA || t == T_COLON || t == T_EQ ||
+        atStmtEnd()) {
+        emitByte(OP_NIL);
+        emitByte(OP_YIELD);
+        return;
+    }
+    expression();
+    TokenType before = at > 0 ? tok(at - 1)->type : T_NEWLINE;
+    bool listContext = before == T_EQ || before == T_NEWLINE || before == T_INDENT || before == T_DEDENT ||
+                       before == T_SEMICOLON || before == T_COLON || before == T_LPAREN || isAugOp(before);
+    if (listContext && check(T_COMMA)) {
+        int count = 1;
+        while (match(T_COMMA)) {
+            if (atStmtEnd() || check(T_RPAREN)) break;
+            expression();
+            count++;
+        }
+        emitByte(OP_BUILD_TUPLE);
+        emitShort((uint16_t)count);
+    }
+    emitByte(OP_YIELD);
+}
+
 static ParseRule rules[T_EOF + 1];
 static bool rulesReady = false;
 
@@ -1416,6 +1711,7 @@ static void initRules(void) {
     rules[T_NIL] = (ParseRule){literal, NULL, PREC_NONE};
     rules[T_FN] = (ParseRule){lambda, NULL, PREC_NONE};
     rules[T_LAMBDA] = (ParseRule){pyLambda, NULL, PREC_NONE};
+    rules[T_YIELD] = (ParseRule){yieldExpr, NULL, PREC_NONE};
     rulesReady = true;
 }
 
@@ -1443,8 +1739,42 @@ static void parsePrecedence(Precedence prec) {
 
 static void expression(void) { parsePrecedence(PREC_TERNARY); }
 
-/* expression list: a, b, c -> list */
+/* is there a *item at the top level of the expression list starting at CUR? */
+static bool exprListHasStar(void) {
+    int depth = 0;
+    for (int i = P.pos; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (--depth < 0) return false;
+        } else if (depth == 0) {
+            if (t == T_NEWLINE || t == T_SEMICOLON || t == T_EOF || t == T_DEDENT || t == T_EQ || t == T_COLON) return false;
+            if (t == T_STAR && (i == P.pos || tok(i - 1)->type == T_COMMA)) return true;
+            if (t == T_LAMBDA) return false;
+        }
+    }
+    return false;
+}
+
+/* expression list: a, b, c -> tuple */
 static void exprList(void) {
+    if (exprListHasStar()) {
+        /* x = *a, b */
+        emitByte(OP_BUILD_LIST);
+        emitShort(0);
+        do {
+            if (atStmtEnd() || check(T_EQ) || check(T_COLON)) break;
+            if (match(T_STAR)) {
+                expression();
+                emitByte(OP_LIST_EXTEND);
+            } else {
+                expression();
+                emitBytes(OP_LIST_APPEND, 0);
+            }
+        } while (match(T_COMMA));
+        emitByte(OP_LIST_TO_TUPLE);
+        return;
+    }
     expression();
     if (!check(T_COMMA)) return;
     int count = 1;
@@ -1453,7 +1783,7 @@ static void exprList(void) {
         expression();
         count++;
     }
-    emitByte(OP_BUILD_LIST);
+    emitByte(OP_BUILD_TUPLE);
     emitShort((uint16_t)count);
 }
 
@@ -1520,7 +1850,7 @@ static void storeSingle(int start, int end) {
         int close = matchingClose(last);
         if (close + 1 != end) errorAt(tok(last), "invalid assignment target");
         P.pos = last + 1;
-        expression();
+        indexExpr();
         if (P.pos != close) errorAt(tok(last), "slice assignment is not supported");
         emitByte(OP_ROT3);
         emitByte(OP_SET_INDEX);
@@ -1560,8 +1890,21 @@ tuple: {
         parts[n] = end + 1;
         int count = n;
         if (parts[n - 1] >= end) count--; /* trailing comma */
-        emitBytes(OP_UNPACK, (uint8_t)count);
-        for (int i = 0; i < count; i++) compileStoreTarget(parts[i], parts[i + 1] - 1);
+        int star = -1;
+        for (int i = 0; i < count; i++) {
+            if (tok(parts[i])->type != T_STAR) continue;
+            if (star >= 0) errorAt(tok(parts[i]), "multiple starred targets in assignment");
+            star = i;
+        }
+        if (star >= 0) {
+            /* a, *rest, z = seq */
+            emitByte(OP_UNPACK_EX);
+            emitByte((uint8_t)star);
+            emitByte((uint8_t)(count - star - 1));
+        } else {
+            emitBytes(OP_UNPACK, (uint8_t)count);
+        }
+        for (int i = 0; i < count; i++) compileStoreTarget(parts[i] + (i == star ? 1 : 0), parts[i + 1] - 1);
         P.pos = end;
     }
 }
@@ -1645,7 +1988,7 @@ static void expressionOrAssignment(void) {
             emitShort(nc);
         } else {
             P.pos = last + 1;
-            expression();
+            indexExpr();
             consume(T_RBRACKET, "expected ']'");
             emitByte(OP_DUP2);
             emitByte(OP_GET_INDEX);
@@ -1682,10 +2025,39 @@ static void emitPopTemps(int n) {
     for (int i = 0; i < n; i++) emitByte(OP_POP);
 }
 
+/* runs the clean-ups from the innermost one up to (not including) stop, closing the try handlers
+   they leave; current->tryDepth ends at the depth outside the last one */
+static void emitUnwind(Unwind* stop) {
+    for (Unwind* u = current->unwind; u != stop; u = u->enclosing) {
+        for (int i = u->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
+        current->tryDepth = u->tryDepth;
+        if (u->isWith) {
+            emitBytes(OP_GET_LOCAL, (uint8_t)u->slot);
+            emitByte(OP_NIL);
+            emitByte(OP_NIL);
+            emitByte(OP_NIL);
+            emitBytes(OP_CALL, 3);
+            emitByte(OP_POP);
+        } else {
+            /* the finally block again, here; a return or break in it leaves only outer constructs */
+            Unwind* saved = current->unwind;
+            int savedPos = P.pos;
+            current->unwind = u->enclosing;
+            P.pos = u->bodyPos;
+            block();
+            P.pos = savedPos;
+            current->unwind = saved;
+        }
+    }
+}
+
 static void breakStatement(void) {
     Loop* loop = current->loop;
     if (loop == NULL) error("'break' outside loop");
+    int savedDepth = current->tryDepth;
+    emitUnwind(loop->unwind);
     for (int i = loop->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
+    current->tryDepth = savedDepth;
     emitPopTemps(current->temps - loop->tempsAtBreak);
     if (loop->breakCount == 256) error("too many 'break' statements in loop");
     loop->breakJumps[loop->breakCount++] = emitJump(OP_JUMP);
@@ -1694,7 +2066,10 @@ static void breakStatement(void) {
 static void continueStatement(void) {
     Loop* loop = current->loop;
     if (loop == NULL) error("'continue' outside loop");
+    int savedDepth = current->tryDepth;
+    emitUnwind(loop->unwind);
     for (int i = loop->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
+    current->tryDepth = savedDepth;
     emitPopTemps(current->temps - loop->tempsAtContinue);
     emitLoop(loop->start);
 }
@@ -1702,11 +2077,20 @@ static void continueStatement(void) {
 static void returnStatement(void) {
     if (current->type == TYPE_SCRIPT) error("'return' outside function");
     if (atStmtEnd()) {
-        emitReturn();
-        return;
+        if (current->type == TYPE_INIT) emitBytes(OP_GET_LOCAL, 0);
+        else emitByte(OP_NIL);
+    } else {
+        if (current->type == TYPE_INIT) error("cannot return a value from __init__");
+        exprList();
     }
-    if (current->type == TYPE_INIT) error("cannot return a value from __init__");
-    exprList();
+    if (current->unwind != NULL) {
+        /* finally blocks and __exit__ calls run with the return value kept on the stack */
+        int savedDepth = current->tryDepth;
+        current->temps++;
+        emitUnwind(NULL);
+        current->temps--;
+        current->tryDepth = savedDepth;
+    }
     emitByte(OP_RETURN);
 }
 
@@ -1854,7 +2238,7 @@ static void delStatement(void) {
             parsePrecedence(PREC_CALL);
             tok(open)->type = saved;
             P.pos = open + 1;
-            expression();
+            indexExpr();
             consume(T_RBRACKET, "expected ']'");
             emitByte(OP_DEL_INDEX);
         } else {
@@ -1933,6 +2317,7 @@ static void beginLoop(Loop* loop, int start) {
     loop->start = start;
     loop->breakCount = 0;
     loop->tryDepth = current->tryDepth;
+    loop->unwind = current->unwind;
     current->loop = loop;
 }
 
@@ -1991,6 +2376,7 @@ static void forStatement(void) {
 static void tryStatement(void) {
     /* find out whether there is a finally clause at this level */
     bool hasFinally = false;
+    int finallyAt = -1;
     {
         int i = P.pos;
         int end = bodyEnd(i + 1);
@@ -2010,13 +2396,23 @@ static void tryStatement(void) {
                 i = bodyEnd(j + 1);
                 continue;
             }
-            if (t == T_FINALLY) hasFinally = true;
+            if (t == T_FINALLY) {
+                hasFinally = true;
+                finallyAt = i;
+            }
             break;
         }
     }
 
     int finTry = -1;
+    Unwind fin;
     if (hasFinally) {
+        fin.enclosing = current->unwind;
+        fin.isWith = false;
+        fin.bodyPos = finallyAt + 1;
+        fin.slot = 0;
+        fin.tryDepth = current->tryDepth;
+        current->unwind = &fin;
         finTry = emitJump(OP_TRY);
         current->tryDepth++;
     }
@@ -2061,6 +2457,7 @@ static void tryStatement(void) {
     for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
 
     if (hasFinally) {
+        current->unwind = fin.enclosing;
         consume(T_FINALLY, "expected 'finally'");
         emitByte(OP_END_TRY);
         current->tryDepth--;
@@ -2080,6 +2477,55 @@ static void tryStatement(void) {
     } else if (!hasExcept) {
         errorAtCurrent("'try' needs 'except' or 'finally'");
     }
+}
+
+/* with a as x, b: body  ==  with a as x: with b: body. The bound __exit__ of each manager
+   stays on the stack as a hidden value while its body runs. */
+static void withItems(void) {
+    expression();
+    emitByte(OP_WITH_ENTER);   /* [exit value] */
+    if (match(T_AS)) {
+        int start = P.pos, end = start, depth = 0;
+        for (;; end++) {
+            TokenType t = tok(end)->type;
+            if (t == T_EOF || t == T_NEWLINE) break;
+            if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+            else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+            else if (depth == 0 && (t == T_COMMA || t == T_COLON)) break;
+        }
+        compileStoreTarget(start, end);
+        P.pos = end;
+    } else {
+        emitByte(OP_POP);
+    }
+    current->temps++;
+    int slot = current->localCount + current->temps - 1;
+    if (slot > 255) error("too many nested blocks");
+    Unwind u;
+    u.enclosing = current->unwind;
+    u.isWith = true;
+    u.bodyPos = 0;
+    u.slot = slot;
+    u.tryDepth = current->tryDepth;
+    int handler = emitJump(OP_TRY);
+    current->tryDepth++;
+    current->unwind = &u;
+    if (match(T_COMMA)) withItems();
+    else block();
+    current->unwind = u.enclosing;
+    emitByte(OP_END_TRY);
+    current->tryDepth--;
+    /* normal exit: exit(nil, nil, nil) */
+    emitByte(OP_NIL);
+    emitByte(OP_NIL);
+    emitByte(OP_NIL);
+    emitBytes(OP_CALL, 3);
+    emitByte(OP_POP);
+    int over = emitJump(OP_JUMP);
+    patchJump(handler);
+    emitByte(OP_WITH_EXIT_EXC);   /* [exit exc]: suppressed or raised again */
+    patchJump(over);
+    current->temps--;
 }
 
 static void matchStatement(void) {
@@ -2240,6 +2686,7 @@ static void statement(void) {
         case T_WHILE: advance(); whileStatement(); return;
         case T_FOR: advance(); forStatement(); return;
         case T_TRY: advance(); tryStatement(); return;
+        case T_WITH: advance(); withItems(); return;
         case T_MATCH:
             /* 'match' is a soft keyword: treat as statement only if followed by expression and ':' */
             advance();

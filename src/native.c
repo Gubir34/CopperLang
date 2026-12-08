@@ -80,6 +80,11 @@ static const char* const opNames[OP_COUNT_] = {
     [OP_IMPORT_STAR] = "IMPORT_STAR", [OP_TRY] = "TRY", [OP_END_TRY] = "END_TRY", [OP_RAISE] = "RAISE",
     [OP_EXC_MATCH] = "EXC_MATCH", [OP_FORMAT] = "FORMAT", [OP_BUILD_STRING] = "BUILD_STRING",
     [OP_PRINT_EXPR] = "PRINT_EXPR", [OP_LIST_EXTEND] = "LIST_EXTEND", [OP_CALL_SPREAD] = "CALL_SPREAD",
+    [OP_BUILD_TUPLE] = "BUILD_TUPLE", [OP_BUILD_SET] = "BUILD_SET", [OP_SET_ADD] = "SET_ADD",
+    [OP_YIELD] = "YIELD", [OP_GET_YIELD_FROM_ITER] = "GET_YIELD_FROM_ITER", [OP_YIELD_FROM] = "YIELD_FROM",
+    [OP_CALL_EX] = "CALL_EX", [OP_DICT_UPDATE] = "DICT_UPDATE", [OP_UNPACK_EX] = "UNPACK_EX",
+    [OP_WITH_ENTER] = "WITH_ENTER", [OP_WITH_EXIT_EXC] = "WITH_EXIT_EXC", [OP_SHL] = "SHL", [OP_SHR] = "SHR",
+    [OP_SET_SLICE] = "SET_SLICE", [OP_DEL_SLICE] = "DEL_SLICE", [OP_LIST_TO_TUPLE] = "LIST_TO_TUPLE",
 };
 
 static int u16at(const uint8_t* code, int off) { return (code[off] << 8) | code[off + 1]; }
@@ -92,10 +97,10 @@ static int instrLength(ObjFunction* f, int off) {
         case OP_GET_SUPER: case OP_JUMP: case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE:
         case OP_POP_JUMP_IF_FALSE: case OP_LOOP: case OP_CLASS: case OP_METHOD: case OP_BUILD_LIST:
         case OP_BUILD_DICT: case OP_FOR_ITER: case OP_IMPORT: case OP_IMPORT_FROM: case OP_TRY:
-        case OP_FORMAT: case OP_BUILD_STRING:
+        case OP_FORMAT: case OP_BUILD_STRING: case OP_BUILD_TUPLE: case OP_BUILD_SET: case OP_UNPACK_EX:
             return 3;
         case OP_GET_LOCAL: case OP_SET_LOCAL: case OP_GET_UPVALUE: case OP_SET_UPVALUE: case OP_CALL:
-        case OP_LIST_APPEND: case OP_DICT_SET: case OP_UNPACK:
+        case OP_LIST_APPEND: case OP_DICT_SET: case OP_UNPACK: case OP_SET_ADD: case OP_DICT_UPDATE:
             return 2;
         case OP_CALL_KW: case OP_INVOKE:
             return 4;
@@ -147,7 +152,7 @@ static int stackEffect(ObjFunction* f, int off) {
     switch ((OpCode)code[off]) {
         case OP_CONSTANT: case OP_NIL: case OP_TRUE: case OP_FALSE: case OP_DUP: case OP_GET_LOCAL:
         case OP_GET_GLOBAL: case OP_GET_UPVALUE: case OP_CLASS: case OP_IMPORT: case OP_IMPORT_FROM:
-        case OP_FOR_ITER:
+        case OP_FOR_ITER: case OP_WITH_ENTER:
             return 1;
         case OP_DUP2:
             return 2;
@@ -156,25 +161,33 @@ static int stackEffect(ObjFunction* f, int off) {
         case OP_BAND: case OP_BOR: case OP_BXOR: case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT:
         case OP_GE: case OP_IN: case OP_IS: case OP_POP_JUMP_IF_FALSE: case OP_INHERIT: case OP_METHOD:
         case OP_LIST_APPEND: case OP_IMPORT_STAR: case OP_RAISE: case OP_PRINT_EXPR: case OP_LIST_EXTEND:
-        case OP_CALL_SPREAD: case OP_RETURN:
+        case OP_CALL_SPREAD: case OP_RETURN: case OP_SET_ADD: case OP_YIELD_FROM: case OP_DICT_UPDATE:
+        case OP_SHL: case OP_SHR:
             return -1;
-        case OP_SET_ATTR: case OP_DEL_INDEX: case OP_DICT_SET:
+        case OP_SET_ATTR: case OP_DEL_INDEX: case OP_DICT_SET: case OP_CALL_EX: case OP_WITH_EXIT_EXC:
             return -2;
         case OP_SET_INDEX: case OP_SLICE:
             return -3;
+        case OP_DEL_SLICE:
+            return -4;
+        case OP_SET_SLICE:
+            return -5;
         case OP_CALL: case OP_CALL_KW:
             return -code[off + 1];
         case OP_INVOKE:
             return -code[off + 3];
         case OP_CLOSURE:
             return 1 - code[off + 3];
-        case OP_BUILD_LIST: case OP_BUILD_STRING:
+        case OP_BUILD_LIST: case OP_BUILD_STRING: case OP_BUILD_TUPLE: case OP_BUILD_SET:
             return 1 - u16at(code, off + 1);
+        case OP_UNPACK_EX:
+            return code[off + 1] + code[off + 2];
         case OP_BUILD_DICT:
             return 1 - 2 * u16at(code, off + 1);
         case OP_UNPACK:
             return code[off + 1] - 1;
-        default:   /* SWAP ROT3 GET_ATTR GET_SUPER NEG BNOT NOT JUMP* LOOP GET_ITER TRY END_TRY EXC_MATCH FORMAT */
+        default:   /* SWAP ROT3 GET_ATTR GET_SUPER NEG BNOT NOT JUMP* LOOP GET_ITER TRY END_TRY EXC_MATCH FORMAT
+                      YIELD GET_YIELD_FROM_ITER */
             return 0;
     }
 }
@@ -191,7 +204,7 @@ static bool analyzeDepth(ObjFunction* f, int* depth) {
     int n = f->chunk.count;
     for (int i = 0; i < n; i++) depth[i] = -1;
     if (n == 0) return false;
-    depth[0] = 1 + f->arity + (f->hasRest ? 1 : 0);
+    depth[0] = 1 + paramSlots(f);
     for (int off = 0, next; off < n; off = next) {
         next = off + instrLength(f, off);
         int d = depth[off];
@@ -847,6 +860,7 @@ bool native_generate(ObjFunction** fns, int count, StrBuf* out) {
     sb_puts(out, preamble);
     for (int i = 0; i < count; i++) {
         ObjFunction* f = fns[i];
+        if (f->isGenerator) continue;   /* a generator's frame is suspended mid-way: it stays bytecode */
         size_t n = (size_t)(f->chunk.count > 0 ? f->chunk.count : 1);
         uint8_t* start = (uint8_t*)calloc(n, 1);
         uint8_t* target = (uint8_t*)calloc(n, 1);
@@ -859,7 +873,11 @@ bool native_generate(ObjFunction** fns, int count, StrBuf* out) {
         if (!ok) return false;
     }
     sb_printf(out, "static bool (*const table[%d])(const NativeCtx*) = {", count > 0 ? count : 1);
-    for (int i = 0; i < count; i++) sb_printf(out, "%sf%d", i % 16 ? ", " : (i ? ",\n    " : "\n    "), i);
+    for (int i = 0; i < count; i++) {
+        sb_puts(out, i % 16 ? ", " : (i ? ",\n    " : "\n    "));
+        if (fns[i]->isGenerator) sb_puts(out, "0");
+        else sb_printf(out, "f%d", i);
+    }
     if (count == 0) sb_puts(out, "0");
     sb_puts(out, "\n};\n\n");
     sb_printf(out,

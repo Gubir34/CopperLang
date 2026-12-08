@@ -12,7 +12,8 @@
 #include "vm.h"
 
 #define BUNDLE_MAGIC "CPPRBNDL"
-#define BUNDLE_VERSION 2   /* 2: modules followed by named binary blobs (e.g. the gui plugin) */
+#define BUNDLE_VERSION 3   /* 2: modules followed by named binary blobs (e.g. the gui plugin)
+                              3: keyword-only parameters, **kwargs, generators */
 
 /* ------------------------------------------------------------------ */
 /* Serialization                                                       */
@@ -42,9 +43,12 @@ void serializeFunction(void* sbv, ObjFunction* f) {
     putStr(sb, f->name);
     putI32(sb, f->arity);
     putI32(sb, f->numDefaults);
-    putU8(sb, (uint8_t)((f->hasRest ? 1 : 0) | (f->isMethod ? 2 : 0)));
+    putU8(sb, (uint8_t)((f->hasRest ? 1 : 0) | (f->isMethod ? 2 : 0) | (f->hasKwargs ? 4 : 0) |
+                        (f->isGenerator ? 8 : 0)));
+    putI32(sb, f->kwOnlyCount);
+    putI64(sb, (int64_t)f->kwDefaults);
     putI32(sb, f->upvalueCount);
-    int np = f->arity + (f->hasRest ? 1 : 0);
+    int np = paramSlots(f);
     putI32(sb, np);
     for (int i = 0; i < np; i++) putStr(sb, f->paramNames[i]);
     putI32(sb, f->chunk.count);
@@ -135,9 +139,22 @@ static ObjFunction* readFunction(Reader* r, ObjModule* module) {
     uint8_t flags = getU8(r);
     f->hasRest = (flags & 1) != 0;
     f->isMethod = (flags & 2) != 0;
+    f->hasKwargs = (flags & 4) != 0;
+    f->isGenerator = (flags & 8) != 0;
+    f->kwOnlyCount = getI32(r);
+    f->kwDefaults = (uint64_t)getI64(r);
+    f->simpleParams = !f->hasRest && !f->hasKwargs && f->kwOnlyCount == 0;
     f->upvalueCount = getI32(r);
     int np = getI32(r);
-    if (r->bad || np < 0 || np > MAX_ARGS + 1) { vm_pop(); r->bad = true; return NULL; }
+    if (r->bad || f->arity < 0 || f->arity > MAX_ARGS || f->kwOnlyCount < 0 || f->kwOnlyCount > 64 ||
+        np != paramSlots(f)) {
+        f->kwOnlyCount = 0;   /* keep paramSlots() in line with what gets freed */
+        f->arity = 0;
+        f->hasRest = f->hasKwargs = false;
+        vm_pop();
+        r->bad = true;
+        return NULL;
+    }
     f->paramNames = ALLOCATE(ObjString*, np > 0 ? np : 1);
     for (int i = 0; i < np; i++) f->paramNames[i] = NULL;
     for (int i = 0; i < np; i++) f->paramNames[i] = getStr(r);

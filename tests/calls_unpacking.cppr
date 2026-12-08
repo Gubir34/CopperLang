@@ -1,0 +1,68 @@
+def f(a, b=2, *args, c, d=4, **kwargs):
+    return (a, b, args, c, d, kwargs)
+print(f(1, c=3))
+print(f(1, 9, 8, 7, c=3, e=5, d=0))
+print(f(*[1, 2, 3], **{"c": 10, "z": 26}))
+def g(*, key=None, reverse=False):
+    return key, reverse
+print(g(), g(reverse=True), g(key=len))
+def h(**kw):
+    return kw
+print(h(), h(x=1, y=2), h(**{"a": 1}, b=2))
+def pos(a, b, /, c):
+    return a + b + c
+print(pos(1, 2, 3), pos(1, 2, c=3))
+try:
+    f(1)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    g(1)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    g(nope=1)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    h(**{"a": 1}, a=2)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    h(**{1: 2})
+except TypeError as e:
+    print("TypeError:", e)
+print(*[1, 2, 3], sep="-")
+print("x", *("a", "b"), end="!\n")
+a, *rest = [1, 2, 3, 4]
+print(a, rest)
+first, *mid, last = "hello"
+print(first, mid, last)
+*init, tail = (1, 2, 3)
+print(init, tail)
+x, *y = [1]
+print(x, y)
+for k, *vs in [(1, 2, 3), (4,)]:
+    print(k, vs)
+try:
+    p, *q, r = [1]
+except ValueError as e:
+    print("ValueError:", e)
+xs = [1, 2]
+print([*xs, 3, *range(2)], (*xs, 5), {**{"a": 1}, "b": 2, **{"a": 3}})
+t = *xs, 9
+print(t)
+def wrap(*args, **kwargs):
+    return f(*args, **kwargs)
+print(wrap(5, c=6))
+lam = lambda *a, **k: (a, k)
+print(lam(1, 2, z=3))
+class C:
+    def __init__(self, *items, sep=", "):
+        self.items = items
+        self.sep = sep
+    def show(self, **opts):
+        return self.sep.join([str(i) for i in self.items]) + str(opts)
+c = C(1, 2, 3, sep="/")
+print(c.show(), c.show(x=1))
+print(sorted([3, 1, 2], reverse=True), max([1, 5, 3], key=lambda v: -v))

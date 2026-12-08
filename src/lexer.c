@@ -50,6 +50,7 @@ static const Keyword keywords[] = {
     {"nil", T_NIL}, {"None", T_NIL}, {"nonlocal", T_NONLOCAL}, {"not", T_NOT},
     {"or", T_OR}, {"pass", T_PASS}, {"raise", T_RAISE}, {"return", T_RETURN},
     {"true", T_TRUE}, {"True", T_TRUE}, {"try", T_TRY}, {"while", T_WHILE},
+    {"with", T_WITH}, {"yield", T_YIELD},
     {NULL, T_EOF},
 };
 
@@ -232,6 +233,14 @@ void tokenize(const char* source, TokenList* out, int firstLine) {
 #define OP2(a, b, t) if (s[0] == a && s[1] == b) { L.current += 2; push(&L, t, s, 2, L.line); continue; }
         OP3('*', '*', '=', T_STARSTAREQ)
         OP3('/', '/', '=', T_SLASHSLASHEQ)
+        OP3('<', '<', '=', T_LSHIFTEQ)
+        OP3('>', '>', '=', T_RSHIFTEQ)
+        OP2('<', '<', T_LSHIFT)
+        OP2('>', '>', T_RSHIFT)
+        OP2('&', '=', T_AMPEQ)
+        OP2('|', '=', T_PIPEEQ)
+        OP2('^', '=', T_CARETEQ)
+        OP2(':', '=', T_WALRUS)
         OP2('=', '=', T_EQEQ)
         OP2('!', '=', T_NE)
         OP2('<', '=', T_LE)

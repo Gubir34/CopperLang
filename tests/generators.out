@@ -1,0 +1,33 @@
+[0, 1, 2, 3] generator <function count_up>
+0 1 end
+[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+for 0
+for 1
+for 2
+30 3
+<generator <genexpr>> [0, 1, 9] []
+1, 2, 3
+{'a': 'aa', 'b': 'bb'} {'h', 'e', 'l', 'o'} (0, 1, 2)
+ready got 1 got x
+stopped: finished
+inner returned inner done
+[1, 2, 10, 20, 'a', 'b']
+cleanup
+[1, 2]
+[[0], [1, 1], [2, 2, 2]]
+2 3
+value 1
+value 2
+handled two
+value 3
+boom got 1
+boom raised inside
+[1, 2, 3, 4]
+(1, 2) nil
+x is sent
+pairs done
+['1+2+3', {'z': 1}]
+1.0
+lazy error: division by zero
+['bottom']
+[]

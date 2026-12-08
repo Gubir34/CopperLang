@@ -56,12 +56,23 @@ bool valuesEqual(Value a, Value b) {
             return x->length == y->length && x->hash == y->hash &&
                    memcmp(x->chars, y->chars, x->length) == 0;
         }
-        case OBJ_LIST: {
+        case OBJ_LIST:
+        case OBJ_TUPLE: {
             ObjList* x = AS_LIST(a);
             ObjList* y = AS_LIST(b);
             if (x->items.count != y->items.count) return false;
             for (int i = 0; i < x->items.count; i++)
                 if (!valuesEqual(x->items.values[i], y->items.values[i])) return false;
+            return true;
+        }
+        case OBJ_SET: {
+            Table* x = &AS_SET(a)->table;
+            Table* y = &AS_SET(b)->table;
+            if (x->count != y->count) return false;
+            for (int i = 0; i < x->entryCount; i++) {
+                Value other;
+                if (x->entries[i].live && !tableGet(y, x->entries[i].key, &other)) return false;
+            }
             return true;
         }
         case OBJ_DICT: {
@@ -96,8 +107,10 @@ bool isFalsey(Value v) {
         case VAL_OBJ:
             switch (OBJ_TYPE(v)) {
                 case OBJ_STRING: return AS_STRING(v)->length == 0;
-                case OBJ_LIST: return AS_LIST(v)->items.count == 0;
+                case OBJ_LIST:
+                case OBJ_TUPLE: return AS_LIST(v)->items.count == 0;
                 case OBJ_DICT: return AS_DICT(v)->table.count == 0;
+                case OBJ_SET: return AS_SET(v)->table.count == 0;
                 case OBJ_RANGE: return rangeLength(AS_RANGE(v)) == 0;
                 default: return false;
             }
@@ -120,7 +133,14 @@ bool isHashable(Value v) {
     switch (OBJ_TYPE(v)) {
         case OBJ_LIST:
         case OBJ_DICT:
+        case OBJ_SET:
             return false;
+        case OBJ_TUPLE: {
+            ObjTuple* t = AS_TUPLE(v);
+            for (int i = 0; i < t->items.count; i++)
+                if (!isHashable(t->items.values[i])) return false;
+            return true;
+        }
         default:
             return true;
     }
@@ -140,6 +160,17 @@ uint32_t hashValue(Value v) {
         }
         case VAL_OBJ:
             if (OBJ_TYPE(v) == OBJ_STRING) return AS_STRING(v)->hash;
+            if (OBJ_TYPE(v) == OBJ_TUPLE) {
+                /* equal tuples hash alike: combine the items */
+                ObjTuple* t = AS_TUPLE(v);
+                uint32_t h = 0x345678u;
+                for (int i = 0; i < t->items.count; i++) h = (h ^ hashValue(t->items.values[i])) * 1000003u;
+                return h ^ (uint32_t)t->items.count;
+            }
+            if (OBJ_TYPE(v) == OBJ_RANGE) {
+                ObjRange* r = AS_RANGE(v);
+                return hashInt(r->start) ^ (hashInt(r->stop) * 31u) ^ (hashInt(r->step) * 961u);
+            }
             return hashInt((int64_t)(intptr_t)AS_OBJ(v));
     }
     return 0;
@@ -166,6 +197,9 @@ const char* valueTypeName(Value v) {
                 case OBJ_RANGE: return "range";
                 case OBJ_ITERATOR: return "iterator";
                 case OBJ_UPVALUE: return "upvalue";
+                case OBJ_TUPLE: return "tuple";
+                case OBJ_SET: return "set";
+                case OBJ_GENERATOR: return "generator";
             }
     }
     return "unknown";

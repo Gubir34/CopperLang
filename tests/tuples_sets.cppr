@@ -1,0 +1,51 @@
+t = (1, 2, 3)
+print(t, type(t), len(t), t[0], t[-1], t[1:], t[::-1])
+print((), (5,), tuple(), tuple([1, 2]), tuple("ab"))
+a, b, c = t
+print(a, b, c, t + (4,), t * 2, 2 in t, 9 in t, t.count(2), t.index(3))
+d = {(0, 0): "origin", (1, 2): "p"}
+print(d[(0, 0)], d[1, 2], (1, 2) in d)
+print(hash((1, 2)) == hash((1, 2)), (1, 2) == (1, 2), (1, 2) < (1, 3), [1, 2] == (1, 2))
+def pair():
+    return 1, 2
+print(pair(), type(pair()))
+try:
+    t[0] = 5
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    hash(([1], 2))
+except TypeError as e:
+    print("TypeError:", e)
+s = {3, 1, 2, 3}
+print(s, len(s), 2 in s, 5 in s, set(), set([1, 1, 2]), type(s))
+s.add(10); s.discard(1); s.remove(2)
+print(s, sorted(s))
+x = {1, 2, 3}; y = {2, 3, 4}
+print(x | y, x & y, x - y, x ^ y, x <= y, {2, 3} <= x, {2, 3} < x, x >= {1}, x == {3, 2, 1})
+print(x.union([9]), x.intersection(y, {3}), x.difference(y), x.symmetric_difference(y), x.issubset(range(10)), x.isdisjoint({7}))
+print({n * n for n in range(5) if n % 2 == 0}, {(i, j) for i in range(2) for j in range(2)})
+try:
+    {[1]}
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    set().pop()
+except KeyError as e:
+    print("KeyError:", e)
+for k, v in {"a": 1, "b": 2}.items():
+    print(k, v, end="; ")
+print()
+print(list(enumerate("ab")), list(zip([1, 2], "xy")), dict([("k", 1), ("j", 2)]))
+print(isinstance(t, tuple), isinstance(s, set), isinstance(t, (list, tuple)), isinstance([], tuple))
+match (1, 2):
+    case (1, 2):
+        print("matched tuple")
+it = iter([10, 20])
+print(next(it), next(it), next(it, "done"))
+try:
+    next(it)
+except StopIteration:
+    print("StopIteration")
+print(min((3, 1, 2)), max({4, 9}), sum((1, 2, 3)), sorted((3, 1, 2)), list((1, 2)), any(()), all(set()))
+print(", ".join(("a", "b")), str((1, "x")), repr(((1,),)))

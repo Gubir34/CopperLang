@@ -81,6 +81,11 @@ ObjFunction* newFunction(ObjModule* module) {
     f->numDefaults = 0;
     f->hasRest = false;
     f->isMethod = false;
+    f->hasKwargs = false;
+    f->isGenerator = false;
+    f->kwOnlyCount = 0;
+    f->kwDefaults = 0;
+    f->simpleParams = true;
     f->nativeCode = NULL;
     f->upvalueCount = 0;
     f->name = NULL;
@@ -110,6 +115,7 @@ ObjUpvalue* newUpvalue(Value* slot) {
     u->closed = NIL_VAL;
     u->location = slot;
     u->next = NULL;
+    u->owner = NULL;
     return u;
 }
 
@@ -199,6 +205,38 @@ ObjIterator* newIterator(Value source) {
     it->source = source;
     it->index = 0;
     return it;
+}
+
+ObjTuple* newTuple(int count, const Value* items) {
+    /* the items must stay reachable elsewhere until this returns */
+    Value* values = count > 0 ? ALLOCATE(Value, count) : NULL;
+    for (int i = 0; i < count; i++) values[i] = items ? items[i] : NIL_VAL;
+    ObjTuple* t = ALLOCATE_OBJ(ObjTuple, OBJ_TUPLE);
+    t->items.values = values;
+    t->items.capacity = count;
+    t->items.count = count;
+    return t;
+}
+
+ObjSet* newSet(void) {
+    ObjSet* s = ALLOCATE_OBJ(ObjSet, OBJ_SET);
+    initTable(&s->table);
+    return s;
+}
+
+ObjGenerator* newGenerator(ObjClosure* closure) {
+    vm_pushRoot(OBJ_VAL(closure));
+    ObjGenerator* g = ALLOCATE_OBJ(ObjGenerator, OBJ_GENERATOR);
+    vm_popRoot();
+    g->closure = closure;
+    g->ip = closure->function->chunk.code;
+    g->state = GEN_CREATED;
+    g->stack = NULL;
+    g->stackCount = g->stackCapacity = 0;
+    g->openUpvalues = NULL;
+    g->handlers = NULL;
+    g->handlerCount = g->handlerCapacity = 0;
+    return g;
 }
 
 int64_t rangeLength(ObjRange* r) { return r->length; }

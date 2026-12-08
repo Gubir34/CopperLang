@@ -74,6 +74,21 @@ typedef enum {
     OP_PRINT_EXPR,      /* REPL echo */
     OP_LIST_EXTEND,     /* [list iterable] -> [list] (items appended) */
     OP_CALL_SPREAD,     /* [callee argList] -> call with the list's items as arguments */
+    OP_BUILD_TUPLE,     /* u16 count */
+    OP_BUILD_SET,       /* u16 count */
+    OP_SET_ADD,         /* u8 depth: set is depth slots below the value */
+    OP_YIELD,           /* [value] -> suspends the generator; on resume [sent] */
+    OP_GET_YIELD_FROM_ITER, /* [iterable] -> [generator or iterator] */
+    OP_YIELD_FROM,      /* [it sent] -> [result] when it is exhausted, else yields its next item */
+    OP_CALL_EX,         /* [callee argList kwDict] -> call with spread positional and keyword arguments */
+    OP_DICT_UPDATE,     /* u8 mode: [dict mapping] -> [dict]; mode 1 (call **kw): str keys, no repeats */
+    OP_UNPACK_EX,       /* u8 before, u8 after: a, *b, c = seq; pushes so that the first item is on top */
+    OP_WITH_ENTER,      /* [manager] -> [exit value]: exit is bound __exit__, value is __enter__() */
+    OP_WITH_EXIT_EXC,   /* [exit exc] -> [] if exit(type, exc, nil) is true, else re-raises exc */
+    OP_SHL, OP_SHR,
+    OP_SET_SLICE,       /* [obj a b c value] -> [] */
+    OP_DEL_SLICE,       /* [obj a b c] -> [] */
+    OP_LIST_TO_TUPLE,   /* [list] -> [tuple] */
     OP_COUNT_
 } OpCode;
 

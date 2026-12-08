@@ -63,7 +63,7 @@ static void blackenObject(Obj* object) {
             markObject((Obj*)f->name);
             markObject((Obj*)f->module);
             markObject((Obj*)f->ownerClass);
-            int n = f->arity + (f->hasRest ? 1 : 0);
+            int n = paramSlots(f);
             if (f->paramNames) for (int i = 0; i < n; i++) markObject((Obj*)f->paramNames[i]);
             markArray(&f->chunk.constants);
             break;
@@ -77,6 +77,7 @@ static void blackenObject(Obj* object) {
         }
         case OBJ_UPVALUE:
             markValue(((ObjUpvalue*)object)->closed);
+            markObject(((ObjUpvalue*)object)->owner);   /* keeps the storage of a generator's local alive */
             break;
         case OBJ_CLASS: {
             ObjClass* k = (ObjClass*)object;
@@ -107,6 +108,19 @@ static void blackenObject(Obj* object) {
         case OBJ_ITERATOR:
             markValue(((ObjIterator*)object)->source);
             break;
+        case OBJ_TUPLE:
+            markArray(&((ObjTuple*)object)->items);
+            break;
+        case OBJ_SET:
+            markTable(&((ObjSet*)object)->table);
+            break;
+        case OBJ_GENERATOR: {
+            ObjGenerator* g = (ObjGenerator*)object;
+            markObject((Obj*)g->closure);
+            for (int i = 0; i < g->stackCount; i++) markValue(g->stack[i]);
+            for (ObjUpvalue* u = g->openUpvalues; u != NULL; u = u->next) markObject((Obj*)u);
+            break;
+        }
     }
 }
 
@@ -128,7 +142,7 @@ static void freeObject(Obj* object) {
         case OBJ_FUNCTION: {
             ObjFunction* f = (ObjFunction*)object;
             freeChunk(&f->chunk);
-            if (f->paramNames) FREE_ARRAY(ObjString*, f->paramNames, f->arity + (f->hasRest ? 1 : 0));
+            if (f->paramNames) FREE_ARRAY(ObjString*, f->paramNames, paramSlots(f) > 0 ? paramSlots(f) : 1);
             FREE(ObjFunction, object);
             break;
         }
@@ -159,6 +173,22 @@ static void freeObject(Obj* object) {
             break;
         case OBJ_RANGE: FREE(ObjRange, object); break;
         case OBJ_ITERATOR: FREE(ObjIterator, object); break;
+        case OBJ_TUPLE:
+            if (((ObjTuple*)object)->items.values)
+                FREE_ARRAY(Value, ((ObjTuple*)object)->items.values, ((ObjTuple*)object)->items.capacity);
+            FREE(ObjTuple, object);
+            break;
+        case OBJ_SET:
+            freeTable(&((ObjSet*)object)->table);
+            FREE(ObjSet, object);
+            break;
+        case OBJ_GENERATOR: {
+            ObjGenerator* g = (ObjGenerator*)object;
+            if (g->stack) FREE_ARRAY(Value, g->stack, g->stackCapacity);
+            if (g->handlers) FREE_ARRAY(GenHandler, g->handlers, g->handlerCapacity);
+            FREE(ObjGenerator, object);
+            break;
+        }
     }
 }
 
@@ -173,6 +203,10 @@ static void markRoots(void) {
     markTable(&vm.stringMethods);
     markTable(&vm.listMethods);
     markTable(&vm.dictMethods);
+    markTable(&vm.tupleMethods);
+    markTable(&vm.setMethods);
+    markTable(&vm.generatorMethods);
+    for (int i = 0; i < vm.frameCount; i++) markObject((Obj*)vm.frames[i].generator);
     markObject((Obj*)vm.initString);
     markObject((Obj*)vm.mainString);
     markObject((Obj*)vm.fgetString);

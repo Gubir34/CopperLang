@@ -1,0 +1,131 @@
+def count_up(n):
+    i = 0
+    while i < n:
+        yield i
+        i += 1
+print(list(count_up(4)), type(count_up(1)), count_up)
+g = count_up(2)
+print(next(g), next(g), next(g, "end"))
+def fib():
+    a, b = 0, 1
+    while True:
+        yield a
+        a, b = b, a + b
+f = fib()
+print([next(f) for _ in range(10)])
+for x in count_up(3):
+    print("for", x)
+print(sum(x * x for x in range(5)), max(len(w) for w in ["a", "abc", "ab"]))
+squares = (n * n for n in range(4) if n != 2)
+print(squares, list(squares), list(squares))
+print(", ".join(str(i) for i in [1, 2, 3]))
+print(dict((k, k * 2) for k in "ab"), set(c for c in "hello"), tuple(i for i in range(3)))
+def echo():
+    received = yield "ready"
+    while received != "stop":
+        received = yield "got " + str(received)
+    return "finished"
+e = echo()
+print(next(e), e.send(1), e.send("x"))
+try:
+    e.send("stop")
+except StopIteration as s:
+    print("stopped:", s.value)
+def inner():
+    yield 1
+    yield 2
+    return "inner done"
+def outer():
+    r = yield from inner()
+    print("inner returned", r)
+    yield from [10, 20]
+    yield from (c for c in "ab")
+print(list(outer()))
+def with_finally():
+    try:
+        yield 1
+        yield 2
+    finally:
+        print("cleanup")
+print(list(with_finally()))
+def closures():
+    fns = []
+    for i in range(3):
+        def get():
+            return i
+        fns.append(get)
+        yield [func() for func in fns]
+print(list(closures()))
+def counter():
+    n = 0
+    def bump():
+        nonlocal n
+        n += 1
+        return n
+    yield bump
+    yield n
+    bump()
+    yield n
+c = counter()
+b = next(c)
+b(); b()
+print(next(c), next(c))
+def catcher():
+    while True:
+        try:
+            v = yield
+            print("value", v)
+            if v == 2:
+                raise ValueError("two")
+        except ValueError as err:
+            print("handled", err)
+cg = catcher()
+next(cg); cg.send(1); cg.send(2); cg.send(3)
+def boom():
+    yield 1
+    raise KeyError("inside")
+try:
+    for v in boom():
+        print("boom got", v)
+except KeyError as err:
+    print("boom raised", err)
+class Tree:
+    def __init__(self, v, kids=()):
+        self.v = v
+        self.kids = kids
+    def walk(self):
+        yield self.v
+        for k in self.kids:
+            yield from k.walk()
+t = Tree(1, (Tree(2, (Tree(3),)), Tree(4)))
+print(list(t.walk()))
+def pairs():
+    yield 1, 2
+    x = yield
+    print("x is", x)
+p = pairs()
+print(next(p), next(p), p.send("sent"), "") if False else print(next(p), next(p))
+try:
+    p.send("sent")
+except StopIteration:
+    print("pairs done")
+def gen_args(*args, sep="-", **kw):
+    yield sep.join(str(a) for a in args)
+    yield kw
+print(list(gen_args(1, 2, 3, sep="+", z=1)))
+lazy = (1 / x for x in [1, 0])
+print(next(lazy))
+try:
+    next(lazy)
+except ZeroDivisionError as err:
+    print("lazy error:", err)
+def deep(n):
+    if n == 0:
+        yield "bottom"
+    else:
+        yield from deep(n - 1)
+print(list(deep(200)))
+g2 = count_up(3)
+next(g2)
+g2.close()
+print(list(g2))

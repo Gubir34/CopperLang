@@ -65,6 +65,18 @@ NATIVE(n_print) {
         sb_append(&sb, s->chars, s->length);
     }
     sb_puts(&sb, end);
+    Value file;
+    if (getKwarg("file", &file) && !IS_NIL(file)) {
+        /* print(..., file=f): anything with a write() method */
+        ObjString* text = copyString(sb.data, sb.length);
+        sb_free(&sb);
+        Value arg = OBJ_VAL(text), ignored;
+        vm_pushRoot(arg);
+        bool ok = vm_callMethod(file, cstr("write"), 1, &arg, &ignored);
+        vm_popRoot();
+        if (!ok) return false;
+        RETURN(NIL_VAL);
+    }
     fwrite(sb.data, 1, sb.length, stdout);
     Value flush;
     if (getKwarg("flush", &flush) && !isFalsey(flush)) fflush(stdout);
@@ -101,8 +113,9 @@ NATIVE(n_len) {
     UNUSED;
     Value v = args[0];
     if (IS_STRING(v)) RETURN(INT_VAL(AS_STRING(v)->cpLength));
-    if (IS_LIST(v)) RETURN(INT_VAL(AS_LIST(v)->items.count));
+    if (IS_SEQ(v)) RETURN(INT_VAL(AS_LIST(v)->items.count));
     if (IS_DICT(v)) RETURN(INT_VAL(AS_DICT(v)->table.count));
+    if (IS_SET(v)) RETURN(INT_VAL(AS_SET(v)->table.count));
     if (IS_RANGE(v)) RETURN(INT_VAL(rangeLength(AS_RANGE(v))));
     if (IS_INSTANCE(v)) {
         Value r;
@@ -242,9 +255,9 @@ NATIVE(n_dict) {
             vm_pushRoot(OBJ_VAL(d));
             for (int i = 0; i < l->items.count; i++) {
                 Value pair = l->items.values[i];
-                if (!IS_LIST(pair) || AS_LIST(pair)->items.count != 2) {
+                if (!IS_SEQ(pair) || AS_LIST(pair)->items.count != 2) {
                     vm_popRoot();
-                    return vm_raise(vm.typeError, "dict() needs a list of [key, value] pairs");
+                    return vm_raise(vm.typeError, "dict() needs a sequence of (key, value) pairs");
                 }
                 Value k = AS_LIST(pair)->items.values[0];
                 if (!isHashable(k)) { vm_popRoot(); return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(k)); }
@@ -467,12 +480,9 @@ NATIVE(n_enumerate) {
     ObjList* r = newList();
     vm_pushRoot(OBJ_VAL(r));
     for (int i = 0; i < src->items.count; i++) {
-        ObjList* pair = newList();
-        vm_pushRoot(OBJ_VAL(pair));
-        listAppend(pair, INT_VAL(start + i));
-        listAppend(pair, src->items.values[i]);
+        Value items[2] = {INT_VAL(start + i), src->items.values[i]};
+        ObjTuple* pair = newTuple(2, items);
         listAppend(r, OBJ_VAL(pair));
-        vm_popRoot();
     }
     vm_popRoot();
     vm_popRoot();
@@ -493,11 +503,10 @@ NATIVE(n_zip) {
     ObjList* r = newList();
     vm_pushRoot(OBJ_VAL(r));
     for (int k = 0; k < minLen; k++) {
-        ObjList* t = newList();
-        vm_pushRoot(OBJ_VAL(t));
-        for (int i = 0; i < argc; i++) listAppend(t, lists[i]->items.values[k]);
+        Value items[16];
+        for (int i = 0; i < argc; i++) items[i] = lists[i]->items.values[k];
+        ObjTuple* t = newTuple(argc, items);
         listAppend(r, OBJ_VAL(t));
-        vm_popRoot();
     }
     vm_popRoot();
     while (roots--) vm_popRoot();
@@ -613,6 +622,8 @@ static bool isInstanceOf(Value v, Value t, bool* out) {
         else if (f == n_bool) *out = IS_BOOL(v);
         else if (f == n_list) *out = IS_LIST(v);
         else if (f == n_dict) *out = IS_DICT(v);
+        else if (f == n_tuple) *out = IS_TUPLE(v);
+        else if (f == n_set) *out = IS_SET(v);
         else if (f == n_range) *out = IS_RANGE(v);
         else return vm_raise(vm.typeError, "isinstance() arg 2 must be a type or class");
         return true;
@@ -621,7 +632,7 @@ static bool isInstanceOf(Value v, Value t, bool* out) {
         *out = strcmp(valueTypeName(v), AS_CSTRING(t)) == 0;
         return true;
     }
-    if (IS_LIST(t)) {
+    if (IS_SEQ(t)) {
         ObjList* l = AS_LIST(t);
         for (int i = 0; i < l->items.count; i++) {
             if (!isInstanceOf(v, l->items.values[i], out)) return false;
@@ -736,9 +747,9 @@ NATIVE(n_file_exists) {
 
 NATIVE(n_iter) {
     UNUSED;
-    ObjList* l;
-    if (!vm_iterToList(args[0], &l)) return false;
-    RETURN(OBJ_VAL(newIterator(OBJ_VAL(l))));
+    Value it;
+    if (!vm_getIter(args[0], &it)) return false;
+    RETURN(it);
 }
 
 NATIVE(n_globals) {
@@ -1319,12 +1330,9 @@ NATIVE(d_items) {
     vm_pushRoot(OBJ_VAL(l));
     for (int i = 0; i < t->entryCount; i++) {
         if (!t->entries[i].live) continue;
-        ObjList* p = newList();
-        vm_pushRoot(OBJ_VAL(p));
-        listAppend(p, t->entries[i].key);
-        listAppend(p, t->entries[i].value);
+        Value items[2] = {t->entries[i].key, t->entries[i].value};
+        ObjTuple* p = newTuple(2, items);
         listAppend(l, OBJ_VAL(p));
-        vm_popRoot();
     }
     vm_popRoot();
     RETURN(OBJ_VAL(l));
@@ -1486,6 +1494,8 @@ void initBuiltins(void) {
     vm.recursionError = errorSub("RecursionError", vm.errorClass);
     vm.stopIteration = errorSub("StopIteration", vm.errorClass);
     defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
+    initCollections();
+    initFileIO();
 
     Table* s = &vm.stringMethods;
     defineNative(s, "upper", s_upper, 1, 1);

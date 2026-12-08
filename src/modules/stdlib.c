@@ -516,7 +516,7 @@ static bool jsonEncode(StrBuf* sb, Value v, int indent, int level) {
         sb_putc(sb, '"');
         return true;
     }
-    if (IS_LIST(v)) {
+    if (IS_SEQ(v)) {
         ObjList* l = AS_LIST(v);
         sb_putc(sb, '[');
         for (int i = 0; i < l->items.count; i++) {

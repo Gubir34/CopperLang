@@ -14,6 +14,7 @@ typedef struct {
     ObjClosure* closure;
     uint8_t* ip;
     Value* slots;
+    ObjGenerator* generator;   /* the generator running in this frame, or NULL */
 } CallFrame;
 
 /* ---- interface for natively compiled code (see native.c, which emits the same layout) ---- */
@@ -86,6 +87,9 @@ typedef struct {
     Table stringMethods;
     Table listMethods;
     Table dictMethods;
+    Table tupleMethods;
+    Table setMethods;
+    Table generatorMethods;
     ObjString* initString;
     ObjString* mainString;
     ObjString* fgetString;
@@ -160,6 +164,12 @@ ObjString* vm_repr(Value v);
 /* Attribute / iteration helpers usable from natives */
 bool vm_getAttr(Value obj, ObjString* name, Value* out);
 bool vm_iterToList(Value iterable, ObjList** out);
+/* iteration step by step: getIter makes an iterator, iterNext returns 1 (item), 0 (done), -1 (error) */
+bool vm_getIter(Value iterable, Value* out);
+int vm_iterNext(Value iterator, Value* out);
+/* resumes a generator, sending it a value: 1 = yielded *out, 0 = finished (*out = return value), -1 = error */
+int vm_resumeGenerator(ObjGenerator* g, Value sent, Value* out);
+void vm_closeGenerator(ObjGenerator* g);
 bool vm_compare(Value a, Value b, int* out);  /* -1, 0, 1 */
 bool vm_equals(Value a, Value b, bool* out);
 
