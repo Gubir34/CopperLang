@@ -112,40 +112,48 @@ static bool writeAll(int fd, const char* data, size_t length) {
     return true;
 }
 
+/* writes the library to fd and dlopens it through path */
+static void* openFd(int fd, const char* path, const char* data, size_t length, char* err, size_t errSize) {
+    if (!writeAll(fd, data, length)) {
+        snprintf(err, errSize, "write failed");
+        return NULL;
+    }
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) snprintf(err, errSize, "%s", dlerror());
+    return h;
+}
+
 void* dynlib_openBytes(const char* data, size_t length, const char* tag, char* err, size_t errSize) {
     char path[4096];
-    int fd = -1;
-    bool temp = false;
+    int fd;
 #if defined(__linux__) && defined(MFD_CLOEXEC)
-    fd = memfd_create(tag, MFD_CLOEXEC);
-    if (fd >= 0) snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
 #endif
-    if (fd < 0) {
-        char* dir = dynlib_tempDir();
-        snprintf(path, sizeof path, "%s/copper_%s_XXXXXX", dir, tag);
-        free(dir);
-        fd = mkstemp(path);
-        temp = true;
+    /* with vm.memfd_noexec set, a memfd is only executable when asked for with MFD_EXEC,
+       which kernels before 6.3 reject */
+    fd = memfd_create(tag, MFD_CLOEXEC | MFD_EXEC);
+    if (fd < 0) fd = memfd_create(tag, MFD_CLOEXEC);
+    if (fd >= 0) {
+        snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+        void* h = openFd(fd, path, data, length, err, errSize);
+        /* a loaded memfd stays open: if its number were reused, a later /proc/self/fd/N would
+           be taken by dlopen for the library already loaded under that name */
+        if (h) return h;
+        close(fd);   /* e.g. memfds may not be executable here: try a file */
     }
+#endif
+    char* dir = dynlib_tempDir();
+    snprintf(path, sizeof path, "%s/copper_%s_XXXXXX", dir, tag);
+    free(dir);
+    fd = mkstemp(path);
     if (fd < 0) {
         snprintf(err, errSize, "cannot create a temporary file");
         return NULL;
     }
-    void* h = NULL;
-    if (writeAll(fd, data, length)) {
-        h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) snprintf(err, errSize, "%s", dlerror());
-    } else {
-        snprintf(err, errSize, "write failed");
-    }
-    if (temp) {
-        unlink(path);   /* the mapping stays valid */
-        close(fd);
-    } else if (!h) {
-        close(fd);
-    }
-    /* a loaded memfd stays open: if its number were reused, a later /proc/self/fd/N would be
-       taken by dlopen for the library already loaded under that name */
+    void* h = openFd(fd, path, data, length, err, errSize);
+    unlink(path);   /* a loaded library stays mapped */
+    close(fd);
     return h;
 }
 #endif
