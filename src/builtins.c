@@ -1,0 +1,1506 @@
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "builtins.h"
+#include "memory.h"
+#include "object.h"
+#include "platform.h"
+#include "util.h"
+#include "vm.h"
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+bool getKwarg(const char* name, Value* out) {
+    if (vm.kwargs == NULL) return false;
+    return tableGet(&vm.kwargs->table, OBJ_VAL(cstr(name)), out);
+}
+
+bool checkNoKwargs(const char* fname) {
+    if (vm.kwargs != NULL && vm.kwargs->table.count > 0)
+        return vm_raise(vm.typeError, "%s() got unexpected keyword arguments", fname);
+    return true;
+}
+
+bool argString(Value v, const char* fname, int idx, ObjString** out) {
+    if (!IS_STRING(v)) return vm_raise(vm.typeError, "%s() argument %d must be str, not %s", fname, idx, valueTypeName(v));
+    *out = AS_STRING(v);
+    return true;
+}
+
+bool argInt(Value v, const char* fname, int idx, int64_t* out) {
+    if (IS_INT(v)) { *out = AS_INT(v); return true; }
+    if (IS_BOOL(v)) { *out = AS_BOOL(v); return true; }
+    if (IS_FLOAT(v) && AS_FLOAT(v) == floor(AS_FLOAT(v))) { *out = (int64_t)AS_FLOAT(v); return true; }
+    return vm_raise(vm.typeError, "%s() argument %d must be int, not %s", fname, idx, valueTypeName(v));
+}
+
+bool argNumber(Value v, const char* fname, int idx, double* out) {
+    if (IS_NUMBER(v)) { *out = AS_NUMBER(v); return true; }
+    if (IS_BOOL(v)) { *out = AS_BOOL(v); return true; }
+    return vm_raise(vm.typeError, "%s() argument %d must be a number, not %s", fname, idx, valueTypeName(v));
+}
+
+
+/* ------------------------------------------------------------------ */
+/* core builtins                                                       */
+/* ------------------------------------------------------------------ */
+
+NATIVE(n_print) {
+    Value sepV, endV;
+    const char* sep = " ";
+    const char* end = "\n";
+    if (getKwarg("sep", &sepV) && IS_STRING(sepV)) sep = AS_CSTRING(sepV);
+    if (getKwarg("end", &endV) && IS_STRING(endV)) end = AS_CSTRING(endV);
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < argc; i++) {
+        if (i) sb_puts(&sb, sep);
+        ObjString* s = vm_toString(args[i]);
+        if (!s) { sb_free(&sb); return false; }
+        sb_append(&sb, s->chars, s->length);
+    }
+    sb_puts(&sb, end);
+    fwrite(sb.data, 1, sb.length, stdout);
+    Value flush;
+    if (getKwarg("flush", &flush) && !isFalsey(flush)) fflush(stdout);
+    sb_free(&sb);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_input) {
+    if (argc > 0) {
+        ObjString* p = vm_toString(args[0]);
+        if (!p) return false;
+        fputs(p->chars, stdout);
+    }
+    fflush(stdout);
+    StrBuf sb;
+    sb_init(&sb);
+    int c;
+    bool any = false;
+    while ((c = fgetc(stdin)) != EOF) {
+        any = true;
+        if (c == '\n') break;
+        if (c != '\r') sb_putc(&sb, (char)c);
+    }
+    if (!any) {
+        sb_free(&sb);
+        RETURN(NIL_VAL);
+    }
+    ObjString* s = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(s));
+}
+
+NATIVE(n_len) {
+    UNUSED;
+    Value v = args[0];
+    if (IS_STRING(v)) RETURN(INT_VAL(AS_STRING(v)->cpLength));
+    if (IS_LIST(v)) RETURN(INT_VAL(AS_LIST(v)->items.count));
+    if (IS_DICT(v)) RETURN(INT_VAL(AS_DICT(v)->table.count));
+    if (IS_RANGE(v)) RETURN(INT_VAL(rangeLength(AS_RANGE(v))));
+    if (IS_INSTANCE(v)) {
+        Value r;
+        if (!vm_callMethod(v, cstr("__len__"), 0, NULL, &r)) return false;
+        RETURN(r);
+    }
+    return vm_raise(vm.typeError, "object of type '%s' has no len()", valueTypeName(v));
+}
+
+NATIVE(n_str) {
+    if (argc == 0) RETURN(OBJ_VAL(copyString("", 0)));
+    ObjString* s = vm_toString(args[0]);
+    if (!s) return false;
+    RETURN(OBJ_VAL(s));
+}
+
+NATIVE(n_repr) {
+    UNUSED;
+    ObjString* s = vm_repr(args[0]);
+    if (!s) return false;
+    RETURN(OBJ_VAL(s));
+}
+
+NATIVE(n_int) {
+    if (argc == 0) RETURN(INT_VAL(0));
+    Value v = args[0];
+    if (IS_INT(v)) RETURN(v);
+    if (IS_BOOL(v)) RETURN(INT_VAL(AS_BOOL(v) ? 1 : 0));
+    if (IS_FLOAT(v)) {
+        double d = AS_FLOAT(v);
+        if (isnan(d) || isinf(d)) return vm_raise(vm.valueError, "cannot convert %s to int", isnan(d) ? "nan" : "infinity");
+        RETURN(INT_VAL((int64_t)d));
+    }
+    if (IS_STRING(v)) {
+        int base = 10;
+        if (argc > 1) {
+            int64_t b;
+            if (!argInt(args[1], "int", 2, &b)) return false;
+            base = (int)b;
+        }
+        const char* s = AS_CSTRING(v);
+        while (isspace((unsigned char)*s)) s++;
+        char buf[128];
+        int n = 0;
+        for (; *s && n < 127; s++) if (*s != '_') buf[n++] = *s;
+        while (n > 0 && isspace((unsigned char)buf[n - 1])) n--;
+        buf[n] = '\0';
+        const char* p = buf;
+        bool neg = false;
+        if (*p == '-' || *p == '+') { neg = *p == '-'; p++; }
+        if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+        else if (base == 2 && p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) p += 2;
+        else if (base == 8 && p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) p += 2;
+        char* end;
+        long long r = strtoll(p, &end, base);
+        if (*p == '\0' || *end != '\0' || *p == '-' || *p == '+')
+            return vm_raise(vm.valueError, "invalid literal for int(): '%s'", AS_CSTRING(v));
+        RETURN(INT_VAL(neg ? -r : r));
+    }
+    return vm_raise(vm.typeError, "int() argument must be a string or number, not '%s'", valueTypeName(v));
+}
+
+NATIVE(n_float) {
+    if (argc == 0) RETURN(FLOAT_VAL(0));
+    Value v = args[0];
+    if (IS_FLOAT(v)) RETURN(v);
+    if (IS_INT(v)) RETURN(FLOAT_VAL((double)AS_INT(v)));
+    if (IS_BOOL(v)) RETURN(FLOAT_VAL(AS_BOOL(v) ? 1.0 : 0.0));
+    if (IS_STRING(v)) {
+        const char* s = AS_CSTRING(v);
+        while (isspace((unsigned char)*s)) s++;
+        char* end;
+        double d = strtod(s, &end);
+        while (isspace((unsigned char)*end)) end++;
+        if (end == s || *end != '\0') return vm_raise(vm.valueError, "could not convert string to float: '%s'", AS_CSTRING(v));
+        RETURN(FLOAT_VAL(d));
+    }
+    return vm_raise(vm.typeError, "float() argument must be a string or number, not '%s'", valueTypeName(v));
+}
+
+NATIVE(n_bool) {
+    if (argc == 0) RETURN(BOOL_VAL(false));
+    if (IS_INSTANCE(args[0])) {
+        Value r;
+        bool found;
+        classFindMethod(AS_INSTANCE(args[0])->klass, cstr("__bool__"), &found);
+        if (found) {
+            if (!vm_callMethod(args[0], cstr("__bool__"), 0, NULL, &r)) return false;
+            RETURN(BOOL_VAL(!isFalsey(r)));
+        }
+    }
+    RETURN(BOOL_VAL(!isFalsey(args[0])));
+}
+
+NATIVE(n_type) {
+    UNUSED;
+    RETURN(OBJ_VAL(cstr(valueTypeName(args[0]))));
+}
+
+NATIVE(n_range) {
+    int64_t start = 0, stop, step = 1;
+    if (argc == 1) {
+        if (!argInt(args[0], "range", 1, &stop)) return false;
+    } else {
+        if (!argInt(args[0], "range", 1, &start)) return false;
+        if (!argInt(args[1], "range", 2, &stop)) return false;
+        if (argc > 2 && !argInt(args[2], "range", 3, &step)) return false;
+    }
+    if (step == 0) return vm_raise(vm.valueError, "range() step must not be zero");
+    RETURN(OBJ_VAL(newRange(start, stop, step)));
+}
+
+NATIVE(n_list) {
+    if (argc == 0) RETURN(OBJ_VAL(newList()));
+    ObjList* src;
+    if (!vm_iterToList(args[0], &src)) return false;
+    if (src == (ObjList*)AS_OBJ(args[0]) || IS_LIST(args[0])) {
+        ObjList* copy = newList();
+        vm_pushRoot(OBJ_VAL(copy));
+        for (int i = 0; i < src->items.count; i++) listAppend(copy, src->items.values[i]);
+        vm_popRoot();
+        RETURN(OBJ_VAL(copy));
+    }
+    RETURN(OBJ_VAL(src));
+}
+
+NATIVE(n_dict) {
+    ObjDict* d = newDict();
+    vm_pushRoot(OBJ_VAL(d));
+    if (argc > 0) {
+        if (IS_DICT(args[0])) {
+            tableAddAll(&AS_DICT(args[0])->table, &d->table);
+        } else {
+            ObjList* l;
+            if (!vm_iterToList(args[0], &l)) { vm_popRoot(); return false; }
+            vm.tempRoots[vm.tempRootCount - 1] = OBJ_VAL(l);  /* d stays reachable via result below */
+            vm_pushRoot(OBJ_VAL(d));
+            for (int i = 0; i < l->items.count; i++) {
+                Value pair = l->items.values[i];
+                if (!IS_LIST(pair) || AS_LIST(pair)->items.count != 2) {
+                    vm_popRoot();
+                    return vm_raise(vm.typeError, "dict() needs a list of [key, value] pairs");
+                }
+                Value k = AS_LIST(pair)->items.values[0];
+                if (!isHashable(k)) { vm_popRoot(); return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(k)); }
+                tableSet(&d->table, k, AS_LIST(pair)->items.values[1]);
+            }
+            vm_popRoot();
+            vm.tempRoots[vm.tempRootCount - 1] = OBJ_VAL(d);
+        }
+    }
+    if (vm.kwargs) tableAddAll(&vm.kwargs->table, &d->table);
+    vm_popRoot();
+    RETURN(OBJ_VAL(d));
+}
+
+NATIVE(n_abs) {
+    UNUSED;
+    Value v = args[0];
+    if (IS_INT(v)) RETURN(AS_INT(v) < 0 ? INT_VAL(-AS_INT(v)) : v);
+    if (IS_FLOAT(v)) RETURN(FLOAT_VAL(fabs(AS_FLOAT(v))));
+    return vm_raise(vm.typeError, "bad operand type for abs(): '%s'", valueTypeName(v));
+}
+
+static bool callKey(Value key, Value v, Value* out) {
+    if (IS_NIL(key)) { *out = v; return true; }
+    return vm_call(key, 1, &v, out);
+}
+
+static bool minmax(int argc, Value* args, Value* result, bool wantMax) {
+    const char* name = wantMax ? "max" : "min";
+    ObjList* items;
+    if (argc == 1) {
+        if (!vm_iterToList(args[0], &items)) return false;
+        vm_pushRoot(OBJ_VAL(items));
+    } else {
+        items = newList();
+        vm_pushRoot(OBJ_VAL(items));
+        for (int i = 0; i < argc; i++) writeValueArray(&items->items, args[i]);
+    }
+    Value key = NIL_VAL, def;
+    getKwarg("key", &key);
+    if (items->items.count == 0) {
+        vm_popRoot();
+        if (getKwarg("default", &def)) RETURN(def);
+        return vm_raise(vm.valueError, "%s() arg is an empty sequence", name);
+    }
+    Value best = items->items.values[0];
+    Value bestKey;
+    if (!callKey(key, best, &bestKey)) { vm_popRoot(); return false; }
+    vm_pushRoot(bestKey);
+    for (int i = 1; i < items->items.count; i++) {
+        Value v = items->items.values[i];
+        Value k;
+        if (!callKey(key, v, &k)) { vm_popRoot(); vm_popRoot(); return false; }
+        int c;
+        if (!vm_compare(k, bestKey, &c)) { vm_popRoot(); vm_popRoot(); return false; }
+        if (wantMax ? c > 0 : c < 0) {
+            best = v;
+            bestKey = k;
+            vm.tempRoots[vm.tempRootCount - 1] = bestKey;
+        }
+    }
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(best);
+}
+
+NATIVE(n_min) { return minmax(argc, args, result, false); }
+NATIVE(n_max) { return minmax(argc, args, result, true); }
+
+NATIVE(n_sum) {
+    ObjList* l;
+    if (!vm_iterToList(args[0], &l)) return false;
+    vm_pushRoot(OBJ_VAL(l));
+    int64_t isum = 0;
+    double fsum = 0;
+    bool isFloat = false;
+    if (argc > 1) {
+        if (IS_FLOAT(args[1])) { isFloat = true; fsum = AS_FLOAT(args[1]); }
+        else if (IS_INT(args[1])) isum = AS_INT(args[1]);
+    }
+    for (int i = 0; i < l->items.count; i++) {
+        Value v = l->items.values[i];
+        if (IS_INT(v) && !isFloat) {
+            int64_t a = isum, b = AS_INT(v);
+            if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+                isFloat = true;
+                fsum = (double)a + (double)b;
+            } else {
+                isum = a + b;
+            }
+        } else if (IS_NUMBER(v) || IS_BOOL(v)) {
+            if (!isFloat) { isFloat = true; fsum = (double)isum; }
+            fsum += IS_BOOL(v) ? AS_BOOL(v) : AS_NUMBER(v);
+        } else {
+            vm_popRoot();
+            return vm_raise(vm.typeError, "sum() can't add '%s'", valueTypeName(v));
+        }
+    }
+    vm_popRoot();
+    RETURN(isFloat ? FLOAT_VAL(fsum) : INT_VAL(isum));
+}
+
+NATIVE(n_round) {
+    double d;
+    if (!argNumber(args[0], "round", 1, &d)) return false;
+    if (argc < 2 || IS_NIL(args[1])) {
+        if (IS_INT(args[0])) RETURN(args[0]);
+        double r = round(d);
+        /* banker's rounding like Python */
+        if (fabs(d - trunc(d)) == 0.5) r = 2.0 * round(d / 2.0);
+        RETURN(INT_VAL((int64_t)r));
+    }
+    int64_t nd;
+    if (!argInt(args[1], "round", 2, &nd)) return false;
+    double m = pow(10.0, (double)nd);
+    RETURN(FLOAT_VAL(round(d * m) / m));
+}
+
+/* merge sort with error propagation */
+static bool sortValues(Value* a, Value* keys, int n, bool reverse) {
+    if (n < 2) return true;
+    Value* tmp = (Value*)malloc(sizeof(Value) * n);
+    Value* tmpk = (Value*)malloc(sizeof(Value) * n);
+    bool ok = true;
+    for (int width = 1; width < n && ok; width *= 2) {
+        for (int lo = 0; lo < n && ok; lo += 2 * width) {
+            int mid = lo + width < n ? lo + width : n;
+            int hi = lo + 2 * width < n ? lo + 2 * width : n;
+            int i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) {
+                int c;
+                if (!vm_compare(keys[j], keys[i], &c)) { ok = false; break; }
+                bool takeRight = reverse ? c > 0 : c < 0;
+                if (takeRight) { tmp[k] = a[j]; tmpk[k++] = keys[j++]; }
+                else { tmp[k] = a[i]; tmpk[k++] = keys[i++]; }
+            }
+            if (!ok) break;
+            while (i < mid) { tmp[k] = a[i]; tmpk[k++] = keys[i++]; }
+            while (j < hi) { tmp[k] = a[j]; tmpk[k++] = keys[j++]; }
+            for (int x = lo; x < hi; x++) { a[x] = tmp[x]; keys[x] = tmpk[x]; }
+        }
+    }
+    free(tmp);
+    free(tmpk);
+    return ok;
+}
+
+bool sortList(ObjList* l, Value key, bool reverse) {
+    int n = l->items.count;
+    ObjList* keys = newList();
+    vm_pushRoot(OBJ_VAL(keys));
+    for (int i = 0; i < n; i++) {
+        Value k;
+        if (!callKey(key, l->items.values[i], &k)) { vm_popRoot(); return false; }
+        listAppend(keys, k);
+    }
+    /* work on copies so a failing comparison leaves the list intact */
+    Value* vals = (Value*)malloc(sizeof(Value) * (n > 0 ? n : 1));
+    memcpy(vals, l->items.values, sizeof(Value) * n);
+    bool ok = sortValues(vals, keys->items.values, n, reverse);
+    if (ok && l->items.count == n) memcpy(l->items.values, vals, sizeof(Value) * n);
+    free(vals);
+    vm_popRoot();
+    return ok;
+}
+
+NATIVE(n_sorted) {
+    UNUSED;
+    ObjList* src;
+    if (!vm_iterToList(args[0], &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    ObjList* copy = newList();
+    vm_pushRoot(OBJ_VAL(copy));
+    for (int i = 0; i < src->items.count; i++) listAppend(copy, src->items.values[i]);
+    Value key = NIL_VAL, rev = NIL_VAL;
+    getKwarg("key", &key);
+    getKwarg("reverse", &rev);
+    bool ok = sortList(copy, key, !isFalsey(rev));
+    vm_popRoot();
+    vm_popRoot();
+    if (!ok) return false;
+    RETURN(OBJ_VAL(copy));
+}
+
+NATIVE(n_reversed) {
+    UNUSED;
+    if (IS_STRING(args[0])) {
+        ObjString* s = AS_STRING(args[0]);
+        char* buf = (char*)malloc(s->length + 1);
+        int w = s->length;
+        for (int i = 0; i < s->length;) {
+            int cp;
+            int n = utf8Decode(s->chars + i, s->length - i, &cp);
+            w -= n;
+            memcpy(buf + w, s->chars + i, n);
+            i += n;
+        }
+        buf[s->length] = '\0';
+        RETURN(OBJ_VAL(takeString(buf, s->length)));
+    }
+    ObjList* src;
+    if (!vm_iterToList(args[0], &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = src->items.count - 1; i >= 0; i--) listAppend(r, src->items.values[i]);
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(n_enumerate) {
+    ObjList* src;
+    if (!vm_iterToList(args[0], &src)) return false;
+    int64_t start = 0;
+    Value sv;
+    if (argc > 1 && !argInt(args[1], "enumerate", 2, &start)) return false;
+    if (getKwarg("start", &sv) && !argInt(sv, "enumerate", 2, &start)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = 0; i < src->items.count; i++) {
+        ObjList* pair = newList();
+        vm_pushRoot(OBJ_VAL(pair));
+        listAppend(pair, INT_VAL(start + i));
+        listAppend(pair, src->items.values[i]);
+        listAppend(r, OBJ_VAL(pair));
+        vm_popRoot();
+    }
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(n_zip) {
+    ObjList* lists[16];
+    if (argc > 16) return vm_raise(vm.typeError, "zip() supports at most 16 arguments");
+    int minLen = argc > 0 ? 0x7fffffff : 0;
+    int roots = 0;
+    for (int i = 0; i < argc; i++) {
+        if (!vm_iterToList(args[i], &lists[i])) { while (roots--) vm_popRoot(); return false; }
+        vm_pushRoot(OBJ_VAL(lists[i]));
+        roots++;
+        if (lists[i]->items.count < minLen) minLen = lists[i]->items.count;
+    }
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int k = 0; k < minLen; k++) {
+        ObjList* t = newList();
+        vm_pushRoot(OBJ_VAL(t));
+        for (int i = 0; i < argc; i++) listAppend(t, lists[i]->items.values[k]);
+        listAppend(r, OBJ_VAL(t));
+        vm_popRoot();
+    }
+    vm_popRoot();
+    while (roots--) vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(n_map) {
+    UNUSED;
+    ObjList* src;
+    if (!vm_iterToList(args[1], &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = 0; i < src->items.count; i++) {
+        Value v;
+        if (!vm_call(args[0], 1, &src->items.values[i], &v)) { vm_popRoot(); vm_popRoot(); return false; }
+        listAppend(r, v);
+    }
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(n_filter) {
+    UNUSED;
+    ObjList* src;
+    if (!vm_iterToList(args[1], &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = 0; i < src->items.count; i++) {
+        Value keep = src->items.values[i];
+        if (!IS_NIL(args[0]) && !vm_call(args[0], 1, &src->items.values[i], &keep)) {
+            vm_popRoot(); vm_popRoot(); return false;
+        }
+        if (!isFalsey(keep)) listAppend(r, src->items.values[i]);
+    }
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(n_any) {
+    UNUSED;
+    ObjList* l;
+    if (!vm_iterToList(args[0], &l)) return false;
+    for (int i = 0; i < l->items.count; i++) if (!isFalsey(l->items.values[i])) RETURN(BOOL_VAL(true));
+    RETURN(BOOL_VAL(false));
+}
+
+NATIVE(n_all) {
+    UNUSED;
+    ObjList* l;
+    if (!vm_iterToList(args[0], &l)) return false;
+    for (int i = 0; i < l->items.count; i++) if (isFalsey(l->items.values[i])) RETURN(BOOL_VAL(false));
+    RETURN(BOOL_VAL(true));
+}
+
+NATIVE(n_chr) {
+    UNUSED;
+    int64_t cp;
+    if (!argInt(args[0], "chr", 1, &cp)) return false;
+    if (cp < 0 || cp > 0x10FFFF) return vm_raise(vm.valueError, "chr() arg not in range");
+    char buf[4];
+    int n = utf8Encode((int)cp, buf);
+    RETURN(OBJ_VAL(copyString(buf, n)));
+}
+
+NATIVE(n_ord) {
+    UNUSED;
+    ObjString* s;
+    if (!argString(args[0], "ord", 1, &s)) return false;
+    if (s->cpLength != 1) return vm_raise(vm.typeError, "ord() expected a character, got string of length %d", s->cpLength);
+    int cp;
+    utf8Decode(s->chars, s->length, &cp);
+    RETURN(INT_VAL(cp));
+}
+
+static bool intToBase(Value v, int base, const char* prefix, Value* result) {
+    int64_t x;
+    if (!argInt(v, "hex", 1, &x)) return false;
+    char buf[80];
+    int n = 0;
+    unsigned long long u = (unsigned long long)(x < 0 ? -x : x);
+    do {
+        int d = (int)(u % base);
+        buf[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        u /= base;
+    } while (u);
+    char out[96];
+    int o = 0;
+    if (x < 0) out[o++] = '-';
+    for (const char* p = prefix; *p; p++) out[o++] = *p;
+    while (n) out[o++] = buf[--n];
+    *result = OBJ_VAL(copyString(out, o));
+    return true;
+}
+
+NATIVE(n_hex) { UNUSED; return intToBase(args[0], 16, "0x", result); }
+NATIVE(n_bin) { UNUSED; return intToBase(args[0], 2, "0b", result); }
+NATIVE(n_oct) { UNUSED; return intToBase(args[0], 8, "0o", result); }
+
+static bool isInstanceOf(Value v, Value t, bool* out) {
+    if (IS_CLASS(t)) {
+        *out = IS_INSTANCE(v) && classIsSubclass(AS_INSTANCE(v)->klass, AS_CLASS(t));
+        return true;
+    }
+    if (IS_NATIVE(t)) {
+        NativeFn f = AS_NATIVE(t)->function;
+        if (f == n_int) *out = IS_INT(v);
+        else if (f == n_float) *out = IS_FLOAT(v);
+        else if (f == n_str) *out = IS_STRING(v);
+        else if (f == n_bool) *out = IS_BOOL(v);
+        else if (f == n_list) *out = IS_LIST(v);
+        else if (f == n_dict) *out = IS_DICT(v);
+        else if (f == n_range) *out = IS_RANGE(v);
+        else return vm_raise(vm.typeError, "isinstance() arg 2 must be a type or class");
+        return true;
+    }
+    if (IS_STRING(t)) {
+        *out = strcmp(valueTypeName(v), AS_CSTRING(t)) == 0;
+        return true;
+    }
+    if (IS_LIST(t)) {
+        ObjList* l = AS_LIST(t);
+        for (int i = 0; i < l->items.count; i++) {
+            if (!isInstanceOf(v, l->items.values[i], out)) return false;
+            if (*out) return true;
+        }
+        *out = false;
+        return true;
+    }
+    return vm_raise(vm.typeError, "isinstance() arg 2 must be a type or class");
+}
+
+NATIVE(n_isinstance) {
+    UNUSED;
+    bool r;
+    if (!isInstanceOf(args[0], args[1], &r)) return false;
+    RETURN(BOOL_VAL(r));
+}
+
+NATIVE(n_hasattr) {
+    UNUSED;
+    ObjString* name;
+    if (!argString(args[1], "hasattr", 2, &name)) return false;
+    Value v;
+    Value savedExc = vm.exception;
+    if (vm_getAttr(args[0], name, &v)) RETURN(BOOL_VAL(true));
+    vm.exception = savedExc;
+    RETURN(BOOL_VAL(false));
+}
+
+NATIVE(n_getattr) {
+    ObjString* name;
+    if (!argString(args[1], "getattr", 2, &name)) return false;
+    Value v;
+    Value savedExc = vm.exception;
+    if (vm_getAttr(args[0], name, &v)) RETURN(v);
+    if (argc > 2) {
+        vm.exception = savedExc;
+        RETURN(args[2]);
+    }
+    return false;
+}
+
+NATIVE(n_setattr) {
+    UNUSED;
+    ObjString* name;
+    if (!argString(args[1], "setattr", 2, &name)) return false;
+    if (IS_INSTANCE(args[0])) tableSetStr(&AS_INSTANCE(args[0])->fields, name, args[2]);
+    else if (IS_CLASS(args[0])) tableSetStr(&AS_CLASS(args[0])->methods, name, args[2]);
+    else if (IS_MODULE(args[0])) tableSetStr(&AS_MODULE(args[0])->globals, name, args[2]);
+    else return vm_raise(vm.attrError, "cannot set attributes on '%s'", valueTypeName(args[0]));
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_callable) {
+    UNUSED;
+    Value v = args[0];
+    RETURN(BOOL_VAL(IS_CLOSURE(v) || IS_NATIVE(v) || IS_BOUND_METHOD(v) || IS_CLASS(v)));
+}
+
+NATIVE(n_id) {
+    UNUSED;
+    if (IS_OBJ(args[0])) RETURN(INT_VAL((int64_t)(intptr_t)AS_OBJ(args[0])));
+    RETURN(INT_VAL((int64_t)hashValue(args[0])));
+}
+
+NATIVE(n_hash) {
+    UNUSED;
+    if (!isHashable(args[0])) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(args[0]));
+    RETURN(INT_VAL((int64_t)hashValue(args[0])));
+}
+
+NATIVE(n_exit) {
+    int64_t code = 0;
+    if (argc > 0 && IS_INT(args[0])) code = AS_INT(args[0]);
+    fflush(stdout);
+    exit((int)code);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_read_file) {
+    UNUSED;
+    ObjString* path;
+    if (!argString(args[0], "read_file", 1, &path)) return false;
+    size_t size;
+    char* data = platform_readFile(path->chars, &size);
+    if (!data) return vm_raise(vm.ioError, "cannot read file '%s'", path->chars);
+    ObjString* s = copyString(data, (int)size);
+    free(data);
+    RETURN(OBJ_VAL(s));
+}
+
+static bool writeHelper(int argc, Value* args, Value* result, bool append, const char* name) {
+    (void)argc;
+    ObjString* path;
+    if (!argString(args[0], name, 1, &path)) return false;
+    ObjString* s = vm_toString(args[1]);
+    if (!s) return false;
+    if (!platform_writeFile(path->chars, s->chars, s->length, append))
+        return vm_raise(vm.ioError, "cannot write file '%s'", path->chars);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_write_file) { return writeHelper(argc, args, result, false, "write_file"); }
+NATIVE(n_append_file) { return writeHelper(argc, args, result, true, "append_file"); }
+
+NATIVE(n_file_exists) {
+    UNUSED;
+    ObjString* path;
+    if (!argString(args[0], "file_exists", 1, &path)) return false;
+    RETURN(BOOL_VAL(platform_fileExists(path->chars)));
+}
+
+NATIVE(n_iter) {
+    UNUSED;
+    ObjList* l;
+    if (!vm_iterToList(args[0], &l)) return false;
+    RETURN(OBJ_VAL(newIterator(OBJ_VAL(l))));
+}
+
+NATIVE(n_globals) {
+    UNUSED;
+    ObjModule* m = AS_MODULE(OBJ_VAL(vm.frames[vm.frameCount - 1].closure->function->module));
+    ObjDict* d = newDict();
+    vm_pushRoot(OBJ_VAL(d));
+    tableAddAll(&m->globals, &d->table);
+    vm_popRoot();
+    RETURN(OBJ_VAL(d));
+}
+
+/* ---------------- Error class ---------------- */
+
+NATIVE(n_error_init) {
+    ObjInstance* self = AS_INSTANCE(args[0]);
+    Value msg = argc > 1 ? args[1] : OBJ_VAL(copyString("", 0));
+    if (!IS_STRING(msg)) {
+        ObjString* s = vm_toString(msg);
+        if (!s) return false;
+        msg = OBJ_VAL(s);
+    }
+    tableSetStr(&self->fields, cstr("message"), msg);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_error_str) {
+    UNUSED;
+    Value m;
+    if (tableGetStr(&AS_INSTANCE(args[0])->fields, cstr("message"), &m)) {
+        ObjString* s = vm_toString(m);
+        if (!s) return false;
+        RETURN(OBJ_VAL(s));
+    }
+    RETURN(OBJ_VAL(copyString("", 0)));
+}
+
+/* ------------------------------------------------------------------ */
+/* string methods                                                      */
+/* ------------------------------------------------------------------ */
+
+#define SELF_STR (AS_STRING(args[0]))
+
+static int mapCase(int cp, bool upper) {
+    if (upper) {
+        if (cp >= 'a' && cp <= 'z') return cp - 32;
+        if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7) return cp - 32;
+        if (cp == 0x131) return 'I';           /* ı -> I */
+        if (cp >= 0x100 && cp <= 0x17F && (cp & 1) && cp != 0x131 && cp != 0x138 && cp != 0x149) {
+            if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E)) return cp;
+            return cp - 1;
+        }
+        if (cp >= 0x139 && cp <= 0x148 && !(cp & 1)) return cp - 1;
+        if (cp >= 0x179 && cp <= 0x17E && !(cp & 1)) return cp - 1;
+        if (cp >= 0x3B1 && cp <= 0x3C9 && cp != 0x3C2) return cp - 32;
+        if (cp >= 0x430 && cp <= 0x44F) return cp - 32;
+        return cp;
+    }
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) return cp + 32;
+    if (cp == 0x130) return 'i';               /* İ -> i */
+    if (cp >= 0x100 && cp <= 0x17F && !(cp & 1) && cp != 0x130 && cp != 0x138) {
+        if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E)) return cp;
+        return cp + 1;
+    }
+    if (cp >= 0x139 && cp <= 0x148 && (cp & 1)) return cp + 1;
+    if (cp >= 0x179 && cp <= 0x17E && (cp & 1)) return cp + 1;
+    if (cp >= 0x391 && cp <= 0x3A9) return cp + 32;
+    if (cp >= 0x410 && cp <= 0x42F) return cp + 32;
+    return cp;
+}
+
+static ObjString* caseMap(ObjString* s, int mode) {
+    /* mode: 0 lower, 1 upper, 2 title, 3 capitalize */
+    StrBuf sb;
+    sb_init(&sb);
+    bool startWord = true;
+    bool first = true;
+    for (int i = 0; i < s->length;) {
+        int cp;
+        int n = utf8Decode(s->chars + i, s->length - i, &cp);
+        int out;
+        if (mode == 0) out = mapCase(cp, false);
+        else if (mode == 1) out = mapCase(cp, true);
+        else if (mode == 2) out = mapCase(cp, startWord);
+        else out = mapCase(cp, first);
+        char buf[4];
+        int m = utf8Encode(out, buf);
+        sb_append(&sb, buf, m);
+        bool alpha = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || cp >= 0xC0;
+        startWord = !alpha;
+        first = false;
+        i += n;
+    }
+    ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    return r;
+}
+
+NATIVE(s_upper) { UNUSED; RETURN(OBJ_VAL(caseMap(SELF_STR, 1))); }
+NATIVE(s_lower) { UNUSED; RETURN(OBJ_VAL(caseMap(SELF_STR, 0))); }
+NATIVE(s_title) { UNUSED; RETURN(OBJ_VAL(caseMap(SELF_STR, 2))); }
+NATIVE(s_capitalize) {
+    UNUSED;
+    ObjString* low = caseMap(SELF_STR, 0);
+    vm_pushRoot(OBJ_VAL(low));
+    ObjString* r = caseMap(low, 3);
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+static bool inChars(char c, const char* set, int setLen) {
+    if (set == NULL) return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    return memchr(set, c, setLen) != NULL;
+}
+
+static bool stripImpl(int argc, Value* args, Value* result, bool left, bool right) {
+    ObjString* s = SELF_STR;
+    const char* set = NULL;
+    int setLen = 0;
+    if (argc > 1 && IS_STRING(args[1])) { set = AS_CSTRING(args[1]); setLen = AS_STRING(args[1])->length; }
+    int a = 0, b = s->length;
+    if (left) while (a < b && inChars(s->chars[a], set, setLen)) a++;
+    if (right) while (b > a && inChars(s->chars[b - 1], set, setLen)) b--;
+    RETURN(OBJ_VAL(copyString(s->chars + a, b - a)));
+}
+
+NATIVE(s_strip) { return stripImpl(argc, args, result, true, true); }
+NATIVE(s_lstrip) { return stripImpl(argc, args, result, true, false); }
+NATIVE(s_rstrip) { return stripImpl(argc, args, result, false, true); }
+
+NATIVE(s_split) {
+    ObjString* s = SELF_STR;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    int64_t maxsplit = -1;
+    if (argc > 2 && !argInt(args[2], "split", 2, &maxsplit)) { vm_popRoot(); return false; }
+    if (argc < 2 || IS_NIL(args[1])) {
+        int i = 0;
+        int splits = 0;
+        while (i < s->length) {
+            while (i < s->length && inChars(s->chars[i], NULL, 0)) i++;
+            if (i >= s->length) break;
+            int start = i;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                int end = s->length;
+                while (end > start && inChars(s->chars[end - 1], NULL, 0)) end--;
+                listAppend(l, OBJ_VAL(copyString(s->chars + start, end - start)));
+                break;
+            }
+            while (i < s->length && !inChars(s->chars[i], NULL, 0)) i++;
+            listAppend(l, OBJ_VAL(copyString(s->chars + start, i - start)));
+            splits++;
+        }
+    } else {
+        ObjString* sep;
+        if (!argString(args[1], "split", 1, &sep)) { vm_popRoot(); return false; }
+        if (sep->length == 0) { vm_popRoot(); return vm_raise(vm.valueError, "empty separator"); }
+        int start = 0;
+        int splits = 0;
+        for (int i = 0; i + sep->length <= s->length;) {
+            if ((maxsplit < 0 || splits < maxsplit) && memcmp(s->chars + i, sep->chars, sep->length) == 0) {
+                listAppend(l, OBJ_VAL(copyString(s->chars + start, i - start)));
+                i += sep->length;
+                start = i;
+                splits++;
+            } else {
+                i++;
+            }
+        }
+        listAppend(l, OBJ_VAL(copyString(s->chars + start, s->length - start)));
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(s_splitlines) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    int start = 0;
+    for (int i = 0; i < s->length; i++) {
+        if (s->chars[i] == '\n' || s->chars[i] == '\r') {
+            listAppend(l, OBJ_VAL(copyString(s->chars + start, i - start)));
+            if (s->chars[i] == '\r' && i + 1 < s->length && s->chars[i + 1] == '\n') i++;
+            start = i + 1;
+        }
+    }
+    if (start < s->length) listAppend(l, OBJ_VAL(copyString(s->chars + start, s->length - start)));
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(s_join) {
+    UNUSED;
+    ObjString* sep = SELF_STR;
+    ObjList* l;
+    if (!vm_iterToList(args[1], &l)) return false;
+    vm_pushRoot(OBJ_VAL(l));
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < l->items.count; i++) {
+        if (i) sb_append(&sb, sep->chars, sep->length);
+        Value v = l->items.values[i];
+        if (!IS_STRING(v)) {
+            sb_free(&sb);
+            vm_popRoot();
+            return vm_raise(vm.typeError, "join() expected str items, found %s", valueTypeName(v));
+        }
+        sb_append(&sb, AS_CSTRING(v), AS_STRING(v)->length);
+    }
+    ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(s_replace) {
+    ObjString* s = SELF_STR;
+    ObjString *from, *to;
+    if (!argString(args[1], "replace", 1, &from) || !argString(args[2], "replace", 2, &to)) return false;
+    int64_t count = -1;
+    if (argc > 3 && !argInt(args[3], "replace", 3, &count)) return false;
+    if (from->length == 0) RETURN(OBJ_VAL(s));
+    StrBuf sb;
+    sb_init(&sb);
+    int i = 0;
+    int64_t done = 0;
+    while (i < s->length) {
+        if ((count < 0 || done < count) && i + from->length <= s->length && memcmp(s->chars + i, from->chars, from->length) == 0) {
+            sb_append(&sb, to->chars, to->length);
+            i += from->length;
+            done++;
+        } else {
+            sb_putc(&sb, s->chars[i++]);
+        }
+    }
+    ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(r));
+}
+
+static int findBytes(ObjString* h, ObjString* n, int from) {
+    for (int i = from; i + n->length <= h->length; i++)
+        if (memcmp(h->chars + i, n->chars, n->length) == 0) return i;
+    return -1;
+}
+
+NATIVE(s_find) {
+    UNUSED;
+    ObjString* sub;
+    if (!argString(args[1], "find", 1, &sub)) return false;
+    int pos = findBytes(SELF_STR, sub, 0);
+    if (pos < 0) RETURN(INT_VAL(-1));
+    RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
+}
+
+NATIVE(s_index) {
+    UNUSED;
+    ObjString* sub;
+    if (!argString(args[1], "index", 1, &sub)) return false;
+    int pos = findBytes(SELF_STR, sub, 0);
+    if (pos < 0) return vm_raise(vm.valueError, "substring not found");
+    RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
+}
+
+NATIVE(s_count) {
+    UNUSED;
+    ObjString* sub;
+    if (!argString(args[1], "count", 1, &sub)) return false;
+    if (sub->length == 0) RETURN(INT_VAL(SELF_STR->cpLength + 1));
+    int64_t c = 0;
+    int pos = 0;
+    while ((pos = findBytes(SELF_STR, sub, pos)) >= 0) { c++; pos += sub->length; }
+    RETURN(INT_VAL(c));
+}
+
+NATIVE(s_startswith) {
+    UNUSED;
+    ObjString* p;
+    if (!argString(args[1], "startswith", 1, &p)) return false;
+    ObjString* s = SELF_STR;
+    RETURN(BOOL_VAL(p->length <= s->length && memcmp(s->chars, p->chars, p->length) == 0));
+}
+
+NATIVE(s_endswith) {
+    UNUSED;
+    ObjString* p;
+    if (!argString(args[1], "endswith", 1, &p)) return false;
+    ObjString* s = SELF_STR;
+    RETURN(BOOL_VAL(p->length <= s->length && memcmp(s->chars + s->length - p->length, p->chars, p->length) == 0));
+}
+
+typedef int (*CharPred)(int);
+static bool allChars(ObjString* s, CharPred pred) {
+    if (s->length == 0) return false;
+    for (int i = 0; i < s->length; i++) {
+        unsigned char c = (unsigned char)s->chars[i];
+        if (c >= 0x80) {
+            if (pred == isalpha || pred == isalnum) continue;  /* treat non-ASCII letters as alpha */
+            return false;
+        }
+        if (!pred(c)) return false;
+    }
+    return true;
+}
+
+NATIVE(s_isdigit) { UNUSED; RETURN(BOOL_VAL(allChars(SELF_STR, isdigit))); }
+NATIVE(s_isalpha) { UNUSED; RETURN(BOOL_VAL(allChars(SELF_STR, isalpha))); }
+NATIVE(s_isalnum) { UNUSED; RETURN(BOOL_VAL(allChars(SELF_STR, isalnum))); }
+NATIVE(s_isspace) { UNUSED; RETURN(BOOL_VAL(allChars(SELF_STR, isspace))); }
+NATIVE(s_isupper) {
+    UNUSED;
+    ObjString* up = caseMap(SELF_STR, 1);
+    ObjString* low = caseMap(SELF_STR, 0);
+    RETURN(BOOL_VAL(up == SELF_STR && low != SELF_STR));
+}
+NATIVE(s_islower) {
+    UNUSED;
+    ObjString* up = caseMap(SELF_STR, 1);
+    ObjString* low = caseMap(SELF_STR, 0);
+    RETURN(BOOL_VAL(low == SELF_STR && up != SELF_STR));
+}
+
+static bool padImpl(int argc, Value* args, Value* result, int mode, const char* name) {
+    ObjString* s = SELF_STR;
+    int64_t width;
+    if (!argInt(args[1], name, 1, &width)) return false;
+    const char* fill = " ";
+    int fillLen = 1;
+    if (argc > 2) {
+        ObjString* f;
+        if (!argString(args[2], name, 2, &f)) return false;
+        if (f->cpLength != 1) return vm_raise(vm.typeError, "fill character must be exactly one character");
+        fill = f->chars;
+        fillLen = f->length;
+    }
+    int64_t pad = width - s->cpLength;
+    if (pad <= 0) RETURN(OBJ_VAL(s));
+    int64_t left = mode == 0 ? 0 : mode == 1 ? pad : pad / 2;
+    int64_t right = pad - left;
+    StrBuf sb;
+    sb_init(&sb);
+    for (int64_t i = 0; i < left; i++) sb_append(&sb, fill, fillLen);
+    sb_append(&sb, s->chars, s->length);
+    for (int64_t i = 0; i < right; i++) sb_append(&sb, fill, fillLen);
+    ObjString* r = copyString(sb.data, sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(s_ljust) { return padImpl(argc, args, result, 0, "ljust"); }
+NATIVE(s_rjust) { return padImpl(argc, args, result, 1, "rjust"); }
+NATIVE(s_center) { return padImpl(argc, args, result, 2, "center"); }
+
+NATIVE(s_zfill) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    int64_t width;
+    if (!argInt(args[1], "zfill", 1, &width)) return false;
+    int64_t pad = width - s->cpLength;
+    if (pad <= 0) RETURN(OBJ_VAL(s));
+    StrBuf sb;
+    sb_init(&sb);
+    int i = 0;
+    if (s->length > 0 && (s->chars[0] == '-' || s->chars[0] == '+')) { sb_putc(&sb, s->chars[0]); i = 1; }
+    for (int64_t k = 0; k < pad; k++) sb_putc(&sb, '0');
+    sb_append(&sb, s->chars + i, s->length - i);
+    ObjString* r = copyString(sb.data, sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(s_chars) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    for (int i = 0; i < s->length;) {
+        int cp;
+        int n = utf8Decode(s->chars + i, s->length - i, &cp);
+        listAppend(l, OBJ_VAL(copyString(s->chars + i, n)));
+        i += n;
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(s_format) {
+    /* "{} and {}".format(a, b)  /  "{0} {name}".format(x, name=y) */
+    ObjString* s = SELF_STR;
+    StrBuf sb;
+    sb_init(&sb);
+    int auto_idx = 1;
+    for (int i = 0; i < s->length; i++) {
+        char c = s->chars[i];
+        if (c == '{' && i + 1 < s->length && s->chars[i + 1] == '{') { sb_putc(&sb, '{'); i++; continue; }
+        if (c == '}' && i + 1 < s->length && s->chars[i + 1] == '}') { sb_putc(&sb, '}'); i++; continue; }
+        if (c != '{') { sb_putc(&sb, c); continue; }
+        int j = i + 1;
+        while (j < s->length && s->chars[j] != '}') j++;
+        if (j >= s->length) { sb_free(&sb); return vm_raise(vm.valueError, "unmatched '{' in format string"); }
+        char key[128];
+        int klen = j - i - 1;
+        if (klen > 127) klen = 127;
+        memcpy(key, s->chars + i + 1, klen);
+        key[klen] = '\0';
+        Value v;
+        if (klen == 0) {
+            if (auto_idx >= argc) { sb_free(&sb); return vm_raise(vm.indexError, "not enough arguments for format string"); }
+            v = args[auto_idx++];
+        } else if (isdigit((unsigned char)key[0])) {
+            int idx = atoi(key) + 1;
+            if (idx >= argc) { sb_free(&sb); return vm_raise(vm.indexError, "format index %d out of range", idx - 1); }
+            v = args[idx];
+        } else if (!getKwarg(key, &v)) {
+            sb_free(&sb);
+            return vm_raise(vm.keyError, "'%s'", key);
+        }
+        ObjString* str = vm_toString(v);
+        if (!str) { sb_free(&sb); return false; }
+        sb_append(&sb, str->chars, str->length);
+        i = j;
+    }
+    ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(r));
+}
+
+/* ------------------------------------------------------------------ */
+/* list methods                                                        */
+/* ------------------------------------------------------------------ */
+
+#define SELF_LIST (AS_LIST(args[0]))
+
+NATIVE(l_append) { UNUSED; writeValueArray(&SELF_LIST->items, args[1]); RETURN(NIL_VAL); }
+
+NATIVE(l_pop) {
+    ObjList* l = SELF_LIST;
+    if (l->items.count == 0) return vm_raise(vm.indexError, "pop from empty list");
+    int64_t i = l->items.count - 1;
+    if (argc > 1) {
+        if (!argInt(args[1], "pop", 1, &i)) return false;
+        if (i < 0) i += l->items.count;
+        if (i < 0 || i >= l->items.count) return vm_raise(vm.indexError, "pop index out of range");
+    }
+    Value v = l->items.values[i];
+    memmove(&l->items.values[i], &l->items.values[i + 1], sizeof(Value) * (l->items.count - i - 1));
+    l->items.count--;
+    RETURN(v);
+}
+
+NATIVE(l_insert) {
+    UNUSED;
+    ObjList* l = SELF_LIST;
+    int64_t i;
+    if (!argInt(args[1], "insert", 1, &i)) return false;
+    if (i < 0) i += l->items.count;
+    if (i < 0) i = 0;
+    if (i > l->items.count) i = l->items.count;
+    writeValueArray(&l->items, NIL_VAL);
+    memmove(&l->items.values[i + 1], &l->items.values[i], sizeof(Value) * (l->items.count - 1 - i));
+    l->items.values[i] = args[2];
+    RETURN(NIL_VAL);
+}
+
+NATIVE(l_index) {
+    UNUSED;
+    ObjList* l = SELF_LIST;
+    for (int i = 0; i < l->items.count; i++) {
+        bool eq;
+        if (!vm_equals(l->items.values[i], args[1], &eq)) return false;
+        if (eq) RETURN(INT_VAL(i));
+    }
+    return vm_raise(vm.valueError, "value not in list");
+}
+
+NATIVE(l_remove) {
+    UNUSED;
+    ObjList* l = SELF_LIST;
+    for (int i = 0; i < l->items.count; i++) {
+        bool eq;
+        if (!vm_equals(l->items.values[i], args[1], &eq)) return false;
+        if (eq) {
+            memmove(&l->items.values[i], &l->items.values[i + 1], sizeof(Value) * (l->items.count - i - 1));
+            l->items.count--;
+            RETURN(NIL_VAL);
+        }
+    }
+    return vm_raise(vm.valueError, "list.remove(x): x not in list");
+}
+
+NATIVE(l_count) {
+    UNUSED;
+    ObjList* l = SELF_LIST;
+    int64_t c = 0;
+    for (int i = 0; i < l->items.count; i++) {
+        bool eq;
+        if (!vm_equals(l->items.values[i], args[1], &eq)) return false;
+        if (eq) c++;
+    }
+    RETURN(INT_VAL(c));
+}
+
+NATIVE(l_extend) {
+    UNUSED;
+    ObjList* src;
+    if (!vm_iterToList(args[1], &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    int n = src->items.count;
+    for (int i = 0; i < n; i++) writeValueArray(&SELF_LIST->items, src->items.values[i]);
+    vm_popRoot();
+    RETURN(NIL_VAL);
+}
+
+NATIVE(l_clear) { UNUSED; SELF_LIST->items.count = 0; RETURN(NIL_VAL); }
+
+NATIVE(l_copy) {
+    UNUSED;
+    ObjList* r = newList();
+    vm_pushRoot(OBJ_VAL(r));
+    for (int i = 0; i < SELF_LIST->items.count; i++) listAppend(r, SELF_LIST->items.values[i]);
+    vm_popRoot();
+    RETURN(OBJ_VAL(r));
+}
+
+NATIVE(l_reverse) {
+    UNUSED;
+    ObjList* l = SELF_LIST;
+    for (int i = 0, j = l->items.count - 1; i < j; i++, j--) {
+        Value t = l->items.values[i];
+        l->items.values[i] = l->items.values[j];
+        l->items.values[j] = t;
+    }
+    RETURN(NIL_VAL);
+}
+
+NATIVE(l_sort) {
+    UNUSED;
+    Value key = NIL_VAL, rev = NIL_VAL;
+    getKwarg("key", &key);
+    getKwarg("reverse", &rev);
+    if (!sortList(SELF_LIST, key, !isFalsey(rev))) return false;
+    RETURN(NIL_VAL);
+}
+
+/* ------------------------------------------------------------------ */
+/* dict methods                                                        */
+/* ------------------------------------------------------------------ */
+
+#define SELF_DICT (AS_DICT(args[0]))
+
+NATIVE(d_keys) {
+    UNUSED;
+    Table* t = &SELF_DICT->table;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    for (int i = 0; i < t->entryCount; i++) if (t->entries[i].live) listAppend(l, t->entries[i].key);
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(d_values) {
+    UNUSED;
+    Table* t = &SELF_DICT->table;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    for (int i = 0; i < t->entryCount; i++) if (t->entries[i].live) listAppend(l, t->entries[i].value);
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(d_items) {
+    UNUSED;
+    Table* t = &SELF_DICT->table;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    for (int i = 0; i < t->entryCount; i++) {
+        if (!t->entries[i].live) continue;
+        ObjList* p = newList();
+        vm_pushRoot(OBJ_VAL(p));
+        listAppend(p, t->entries[i].key);
+        listAppend(p, t->entries[i].value);
+        listAppend(l, OBJ_VAL(p));
+        vm_popRoot();
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(d_get) {
+    Value v;
+    if (isHashable(args[1]) && tableGet(&SELF_DICT->table, args[1], &v)) RETURN(v);
+    RETURN(argc > 2 ? args[2] : NIL_VAL);
+}
+
+NATIVE(d_pop) {
+    Value v;
+    if (isHashable(args[1]) && tableGet(&SELF_DICT->table, args[1], &v)) {
+        tableDelete(&SELF_DICT->table, args[1]);
+        RETURN(v);
+    }
+    if (argc > 2) RETURN(args[2]);
+    ObjString* r = vm_repr(args[1]);
+    return vm_raise(vm.keyError, "%s", r ? r->chars : "?");
+}
+
+NATIVE(d_setdefault) {
+    Value v;
+    if (!isHashable(args[1])) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(args[1]));
+    if (tableGet(&SELF_DICT->table, args[1], &v)) RETURN(v);
+    Value def = argc > 2 ? args[2] : NIL_VAL;
+    tableSet(&SELF_DICT->table, args[1], def);
+    RETURN(def);
+}
+
+NATIVE(d_update) {
+    if (argc > 1) {
+        if (!IS_DICT(args[1])) return vm_raise(vm.typeError, "update() argument must be a dict");
+        tableAddAll(&AS_DICT(args[1])->table, &SELF_DICT->table);
+    }
+    if (vm.kwargs) tableAddAll(&vm.kwargs->table, &SELF_DICT->table);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(d_clear) { UNUSED; freeTable(&SELF_DICT->table); RETURN(NIL_VAL); }
+
+NATIVE(d_copy) {
+    UNUSED;
+    ObjDict* d = newDict();
+    vm_pushRoot(OBJ_VAL(d));
+    tableAddAll(&SELF_DICT->table, &d->table);
+    vm_popRoot();
+    RETURN(OBJ_VAL(d));
+}
+
+/* ------------------------------------------------------------------ */
+/* registration                                                        */
+/* ------------------------------------------------------------------ */
+
+static ObjClass* errorSub(const char* name, ObjClass* base) {
+    return defineNativeClass(&vm.builtins, name, base);
+}
+
+void initBuiltins(void) {
+    Table* b = &vm.builtins;
+    defineNative(b, "print", n_print, 0, -1);
+    defineNative(b, "input", n_input, 0, 1);
+    defineNative(b, "len", n_len, 1, 1);
+    defineNative(b, "str", n_str, 0, 1);
+    defineNative(b, "repr", n_repr, 1, 1);
+    defineNative(b, "int", n_int, 0, 2);
+    defineNative(b, "float", n_float, 0, 1);
+    defineNative(b, "bool", n_bool, 0, 1);
+    defineNative(b, "type", n_type, 1, 1);
+    defineNative(b, "range", n_range, 1, 3);
+    defineNative(b, "list", n_list, 0, 1);
+    defineNative(b, "dict", n_dict, 0, 1);
+    defineNative(b, "abs", n_abs, 1, 1);
+    defineNative(b, "min", n_min, 1, -1);
+    defineNative(b, "max", n_max, 1, -1);
+    defineNative(b, "sum", n_sum, 1, 2);
+    defineNative(b, "round", n_round, 1, 2);
+    defineNative(b, "sorted", n_sorted, 1, 1);
+    defineNative(b, "reversed", n_reversed, 1, 1);
+    defineNative(b, "enumerate", n_enumerate, 1, 2);
+    defineNative(b, "zip", n_zip, 0, -1);
+    defineNative(b, "map", n_map, 2, 2);
+    defineNative(b, "filter", n_filter, 2, 2);
+    defineNative(b, "any", n_any, 1, 1);
+    defineNative(b, "all", n_all, 1, 1);
+    defineNative(b, "chr", n_chr, 1, 1);
+    defineNative(b, "ord", n_ord, 1, 1);
+    defineNative(b, "hex", n_hex, 1, 1);
+    defineNative(b, "bin", n_bin, 1, 1);
+    defineNative(b, "oct", n_oct, 1, 1);
+    defineNative(b, "isinstance", n_isinstance, 2, 2);
+    defineNative(b, "hasattr", n_hasattr, 2, 2);
+    defineNative(b, "getattr", n_getattr, 2, 3);
+    defineNative(b, "setattr", n_setattr, 3, 3);
+    defineNative(b, "callable", n_callable, 1, 1);
+    defineNative(b, "id", n_id, 1, 1);
+    defineNative(b, "hash", n_hash, 1, 1);
+    defineNative(b, "exit", n_exit, 0, 1);
+    defineNative(b, "iter", n_iter, 1, 1);
+    defineNative(b, "globals", n_globals, 0, 0);
+    defineNative(b, "read_file", n_read_file, 1, 1);
+    defineNative(b, "write_file", n_write_file, 2, 2);
+    defineNative(b, "append_file", n_append_file, 2, 2);
+    defineNative(b, "file_exists", n_file_exists, 1, 1);
+
+    vm.errorClass = errorSub("Error", NULL);
+    defineNative(&vm.errorClass->methods, "__init__", n_error_init, 1, 2);
+    defineNative(&vm.errorClass->methods, "__str__", n_error_str, 1, 1);
+    defineValue(b, "Exception", OBJ_VAL(vm.errorClass));  /* Python alias */
+    vm.typeError = errorSub("TypeError", vm.errorClass);
+    vm.valueError = errorSub("ValueError", vm.errorClass);
+    vm.indexError = errorSub("IndexError", vm.errorClass);
+    vm.keyError = errorSub("KeyError", vm.errorClass);
+    vm.zeroDivError = errorSub("ZeroDivisionError", vm.errorClass);
+    vm.nameError = errorSub("NameError", vm.errorClass);
+    vm.attrError = errorSub("AttributeError", vm.errorClass);
+    vm.ioError = errorSub("IOError", vm.errorClass);
+    vm.importError = errorSub("ImportError", vm.errorClass);
+    vm.assertError = errorSub("AssertionError", vm.errorClass);
+    vm.recursionError = errorSub("RecursionError", vm.errorClass);
+    vm.stopIteration = errorSub("StopIteration", vm.errorClass);
+    defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
+
+    Table* s = &vm.stringMethods;
+    defineNative(s, "upper", s_upper, 1, 1);
+    defineNative(s, "lower", s_lower, 1, 1);
+    defineNative(s, "title", s_title, 1, 1);
+    defineNative(s, "capitalize", s_capitalize, 1, 1);
+    defineNative(s, "strip", s_strip, 1, 2);
+    defineNative(s, "lstrip", s_lstrip, 1, 2);
+    defineNative(s, "rstrip", s_rstrip, 1, 2);
+    defineNative(s, "split", s_split, 1, 3);
+    defineNative(s, "splitlines", s_splitlines, 1, 1);
+    defineNative(s, "join", s_join, 2, 2);
+    defineNative(s, "replace", s_replace, 3, 4);
+    defineNative(s, "find", s_find, 2, 2);
+    defineNative(s, "index", s_index, 2, 2);
+    defineNative(s, "count", s_count, 2, 2);
+    defineNative(s, "startswith", s_startswith, 2, 2);
+    defineNative(s, "endswith", s_endswith, 2, 2);
+    defineNative(s, "isdigit", s_isdigit, 1, 1);
+    defineNative(s, "isalpha", s_isalpha, 1, 1);
+    defineNative(s, "isalnum", s_isalnum, 1, 1);
+    defineNative(s, "isspace", s_isspace, 1, 1);
+    defineNative(s, "isupper", s_isupper, 1, 1);
+    defineNative(s, "islower", s_islower, 1, 1);
+    defineNative(s, "ljust", s_ljust, 2, 3);
+    defineNative(s, "rjust", s_rjust, 2, 3);
+    defineNative(s, "center", s_center, 2, 3);
+    defineNative(s, "zfill", s_zfill, 2, 2);
+    defineNative(s, "chars", s_chars, 1, 1);
+    defineNative(s, "format", s_format, 1, -1);
+
+    Table* l = &vm.listMethods;
+    defineNative(l, "append", l_append, 2, 2);
+    defineNative(l, "push", l_append, 2, 2);
+    defineNative(l, "pop", l_pop, 1, 2);
+    defineNative(l, "insert", l_insert, 3, 3);
+    defineNative(l, "index", l_index, 2, 2);
+    defineNative(l, "remove", l_remove, 2, 2);
+    defineNative(l, "count", l_count, 2, 2);
+    defineNative(l, "extend", l_extend, 2, 2);
+    defineNative(l, "clear", l_clear, 1, 1);
+    defineNative(l, "copy", l_copy, 1, 1);
+    defineNative(l, "reverse", l_reverse, 1, 1);
+    defineNative(l, "sort", l_sort, 1, 1);
+
+    Table* d = &vm.dictMethods;
+    defineNative(d, "keys", d_keys, 1, 1);
+    defineNative(d, "values", d_values, 1, 1);
+    defineNative(d, "items", d_items, 1, 1);
+    defineNative(d, "get", d_get, 2, 3);
+    defineNative(d, "pop", d_pop, 2, 3);
+    defineNative(d, "setdefault", d_setdefault, 2, 3);
+    defineNative(d, "update", d_update, 1, 2);
+    defineNative(d, "clear", d_clear, 1, 1);
+    defineNative(d, "copy", d_copy, 1, 1);
+}

@@ -1,0 +1,15 @@
+import yardimci
+from yardimci import alan, Nokta as N
+print(yardimci.alan(2), alan(1), N(1, 2).x, yardimci.PI)
+def sonsuz(n):
+    return sonsuz(n + 1)
+try:
+    sonsuz(0)
+except RecursionError as e:
+    print("recursion yakalandı:", e)
+assert 1 + 1 == 2
+try:
+    assert 1 == 2, "matematik bozuk"
+except AssertionError as e:
+    print("assert:", e)
+print(undefined_var)

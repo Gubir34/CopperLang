@@ -1,0 +1,7 @@
+PI = 3.14
+def alan(r):
+    return PI * r * r
+class Nokta:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y

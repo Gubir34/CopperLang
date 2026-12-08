@@ -1,0 +1,2215 @@
+#include <errno.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "compiler.h"
+#include "lexer.h"
+#include "memory.h"
+#include "object.h"
+
+/* ------------------------------------------------------------------ */
+/* Parser state                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Token* toks;
+    int count;
+    int pos;
+    const char* path;
+    jmp_buf onError;
+    bool repl;
+    int leftStart;      /* token index where the current left operand began */
+    int leftCode;       /* chunk offset where the current left operand began */
+} Parser;
+
+typedef enum {
+    PREC_NONE,
+    PREC_TERNARY,
+    PREC_OR,
+    PREC_AND,
+    PREC_NOT,
+    PREC_COMPARISON,
+    PREC_BOR,
+    PREC_BXOR,
+    PREC_BAND,
+    PREC_TERM,
+    PREC_FACTOR,
+    PREC_UNARY,
+    PREC_POWER,
+    PREC_CALL,
+    PREC_PRIMARY,
+} Precedence;
+
+typedef void (*ParseFn)(void);
+
+typedef struct {
+    ParseFn prefix;
+    ParseFn infix;
+    Precedence precedence;
+} ParseRule;
+
+typedef struct {
+    const char* name;
+    int length;
+    bool captured;
+} Local;
+
+typedef struct {
+    uint8_t index;
+    bool isLocal;
+} UpvalueDesc;
+
+typedef enum {
+    TYPE_SCRIPT,
+    TYPE_FUNCTION,
+    TYPE_METHOD,
+    TYPE_INIT,
+    TYPE_LAMBDA,
+} FunctionType;
+
+typedef struct Loop {
+    struct Loop* enclosing;
+    int start;
+    int breakJumps[256];
+    int breakCount;
+    int tryDepth;        /* compiler tryDepth when loop started */
+    int tempsAtBreak;    /* temps to pop on break */
+    int tempsAtContinue; /* temps to pop on continue */
+} Loop;
+
+typedef struct {
+    const char* name;
+    int length;
+} NameRef;
+
+typedef struct Compiler {
+    struct Compiler* enclosing;
+    ObjFunction* function;
+    FunctionType type;
+    Local locals[UINT8_COUNT];
+    int localCount;
+    UpvalueDesc upvalues[UINT8_COUNT];
+    NameRef globalNames[UINT8_COUNT];
+    int globalCount;
+    NameRef nonlocalNames[UINT8_COUNT];
+    int nonlocalCount;
+    Loop* loop;
+    int tryDepth;
+    int temps;           /* hidden values on the stack (iterators, match subjects, ...) */
+} Compiler;
+
+static Parser P;
+static Compiler* current = NULL;
+static ObjModule* compilingModule = NULL;
+
+/* heap blocks (f-string sources/token lists) freed after compile */
+typedef struct { char* src; TokenList toks; } SubSource;
+static SubSource* subSources = NULL;
+static int subCount = 0, subCap = 0;
+
+/* import names for `copper build` */
+static char** importNames = NULL;
+static int importCount = 0, importCap = 0;
+
+/* ------------------------------------------------------------------ */
+/* Errors / token helpers                                              */
+/* ------------------------------------------------------------------ */
+
+static Token* tok(int i) {
+    if (i >= P.count) i = P.count - 1;
+    return &P.toks[i];
+}
+#define CUR (tok(P.pos))
+#define PREV (tok(P.pos - 1))
+
+static void errorAt(Token* t, const char* msg) {
+    fprintf(stderr, "%s:%d: SyntaxError: ", P.path ? P.path : "<input>", t->line);
+    if (t->type == T_ERROR) {
+        fprintf(stderr, "%.*s\n", t->length, t->start);
+    } else if (t->type == T_EOF) {
+        fprintf(stderr, "%s (at end of file)\n", msg);
+    } else if (t->type == T_NEWLINE) {
+        fprintf(stderr, "%s (at end of line)\n", msg);
+    } else if (t->type == T_INDENT) {
+        fprintf(stderr, "%s (unexpected indent)\n", msg);
+    } else if (t->type == T_DEDENT) {
+        fprintf(stderr, "%s (unexpected dedent)\n", msg);
+    } else {
+        fprintf(stderr, "%s (near '%.*s')\n", msg, t->length, t->start);
+    }
+    longjmp(P.onError, 1);
+}
+
+static void error(const char* msg) { errorAt(PREV, msg); }
+static void errorAtCurrent(const char* msg) { errorAt(CUR, msg); }
+
+static void advance(void) {
+    if (CUR->type == T_ERROR) errorAtCurrent("");
+    if (P.pos < P.count - 1) P.pos++;
+    if (CUR->type == T_ERROR) errorAtCurrent("");
+}
+
+static bool check(TokenType t) { return CUR->type == t; }
+static bool checkAt(int k, TokenType t) { return tok(P.pos + k)->type == t; }
+
+static bool match(TokenType t) {
+    if (!check(t)) return false;
+    advance();
+    return true;
+}
+
+static void consume(TokenType t, const char* msg) {
+    if (check(t)) { advance(); return; }
+    errorAtCurrent(msg);
+}
+
+static bool tokEq(Token* t, const char* s) {
+    return t->length == (int)strlen(s) && memcmp(t->start, s, t->length) == 0;
+}
+
+static bool atStmtEnd(void) {
+    TokenType t = CUR->type;
+    return t == T_NEWLINE || t == T_SEMICOLON || t == T_EOF || t == T_DEDENT;
+}
+
+/* ------------------------------------------------------------------ */
+/* Emitting                                                            */
+/* ------------------------------------------------------------------ */
+
+static Chunk* chunk(void) { return &current->function->chunk; }
+
+static void emitByte(uint8_t b) { writeChunk(chunk(), b, PREV->line); }
+static void emitBytes(uint8_t a, uint8_t b) { emitByte(a); emitByte(b); }
+static void emitShort(uint16_t v) { emitByte((uint8_t)(v >> 8)); emitByte((uint8_t)(v & 0xff)); }
+
+static uint16_t makeConstant(Value v) {
+    int c = addConstant(chunk(), v);
+    if (c > 0xFFFE) error("too many constants in one function");
+    return (uint16_t)c;
+}
+
+static void emitConstant(Value v) {
+    uint16_t c = makeConstant(v);   /* add first: v may be an unrooted fresh object */
+    emitByte(OP_CONSTANT);
+    emitShort(c);
+}
+
+static uint16_t nameConstant(const char* s, int len) {
+    return makeConstant(OBJ_VAL(copyString(s, len)));
+}
+
+static uint16_t tokenConstant(Token* t) { return nameConstant(t->start, t->length); }
+
+static int emitJump(uint8_t op) {
+    emitByte(op);
+    emitByte(0xff);
+    emitByte(0xff);
+    return chunk()->count - 2;
+}
+
+static void patchJump(int offset) {
+    int jump = chunk()->count - offset - 2;
+    if (jump > 0xFFFF) error("too much code to jump over");
+    chunk()->code[offset] = (uint8_t)((jump >> 8) & 0xff);
+    chunk()->code[offset + 1] = (uint8_t)(jump & 0xff);
+}
+
+static void emitLoop(int start) {
+    emitByte(OP_LOOP);
+    int offset = chunk()->count - start + 2;
+    if (offset > 0xFFFF) error("loop body too large");
+    emitShort((uint16_t)offset);
+}
+
+static void emitReturn(void) {
+    if (current->type == TYPE_INIT) emitBytes(OP_GET_LOCAL, 0);
+    else emitByte(OP_NIL);
+    emitByte(OP_RETURN);
+}
+
+/* ------------------------------------------------------------------ */
+/* Compiler / scopes                                                   */
+/* ------------------------------------------------------------------ */
+
+static void initCompiler(Compiler* c, FunctionType type, const char* name, int nameLen) {
+    c->enclosing = current;
+    c->function = NULL;
+    c->type = type;
+    c->localCount = 0;
+    c->globalCount = 0;
+    c->nonlocalCount = 0;
+    c->loop = NULL;
+    c->tryDepth = 0;
+    c->temps = 0;
+    current = c;
+    c->function = newFunction(compilingModule);
+    c->function->name = copyString(name, nameLen);
+
+    Local* local = &c->locals[c->localCount++];
+    local->captured = false;
+    if (type == TYPE_METHOD || type == TYPE_INIT) {
+        local->name = "self";
+        local->length = 4;
+    } else {
+        local->name = "";
+        local->length = 0;
+    }
+}
+
+static ObjFunction* endCompiler(void) {
+    emitReturn();
+    ObjFunction* f = current->function;
+    current = current->enclosing;
+    return f;
+}
+
+static bool nameIn(NameRef* list, int count, const char* s, int len) {
+    for (int i = 0; i < count; i++)
+        if (list[i].length == len && memcmp(list[i].name, s, len) == 0) return true;
+    return false;
+}
+
+static int resolveLocal(Compiler* c, const char* s, int len) {
+    for (int i = c->localCount - 1; i >= 0; i--) {
+        Local* l = &c->locals[i];
+        if (l->length == len && len > 0 && memcmp(l->name, s, len) == 0) return i;
+    }
+    return -1;
+}
+
+static int addUpvalue(Compiler* c, uint8_t index, bool isLocal) {
+    int count = c->function->upvalueCount;
+    for (int i = 0; i < count; i++)
+        if (c->upvalues[i].index == index && c->upvalues[i].isLocal == isLocal) return i;
+    if (count == UINT8_COUNT) error("too many closure variables in function");
+    c->upvalues[count].isLocal = isLocal;
+    c->upvalues[count].index = index;
+    return c->function->upvalueCount++;
+}
+
+static int resolveUpvalue(Compiler* c, const char* s, int len) {
+    if (c->enclosing == NULL || c->enclosing->type == TYPE_SCRIPT) return -1;
+    Compiler* e = c->enclosing;
+    if (nameIn(e->globalNames, e->globalCount, s, len)) return -1;
+    int local = resolveLocal(e, s, len);
+    if (local != -1) {
+        e->locals[local].captured = true;
+        return addUpvalue(c, (uint8_t)local, true);
+    }
+    int up = resolveUpvalue(e, s, len);
+    if (up != -1) return addUpvalue(c, (uint8_t)up, false);
+    return -1;
+}
+
+static void addLocal(const char* s, int len) {
+    if (current->localCount == UINT8_COUNT) error("too many local variables in function");
+    Local* l = &current->locals[current->localCount++];
+    l->name = s;
+    l->length = len;
+    l->captured = false;
+}
+
+static void emitLoadName(const char* s, int len) {
+    if (current->type != TYPE_SCRIPT && !nameIn(current->globalNames, current->globalCount, s, len)) {
+        int arg = resolveLocal(current, s, len);
+        if (arg != -1) { emitBytes(OP_GET_LOCAL, (uint8_t)arg); return; }
+        arg = resolveUpvalue(current, s, len);
+        if (arg != -1) { emitBytes(OP_GET_UPVALUE, (uint8_t)arg); return; }
+    }
+    emitByte(OP_GET_GLOBAL);
+    emitShort(nameConstant(s, len));
+}
+
+static void emitStoreName(const char* s, int len) {
+    if (current->type != TYPE_SCRIPT && !nameIn(current->globalNames, current->globalCount, s, len)) {
+        int arg = resolveLocal(current, s, len);
+        if (arg != -1) { emitBytes(OP_SET_LOCAL, (uint8_t)arg); return; }
+        arg = resolveUpvalue(current, s, len);
+        if (arg != -1) { emitBytes(OP_SET_UPVALUE, (uint8_t)arg); return; }
+    }
+    emitByte(OP_SET_GLOBAL);
+    emitShort(nameConstant(s, len));
+}
+
+/* ------------------------------------------------------------------ */
+/* Pre-scan: find names assigned in a function body (Python scoping)   */
+/* ------------------------------------------------------------------ */
+
+static int skipDefBlock(int i) {
+    /* i points at 'def' or 'class'; returns index of the first token after its body */
+    int depth = 0;
+    int j = i;
+    while (j < P.count - 1) {
+        TokenType t = tok(j)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (t == T_COLON && depth == 0) break;
+        j++;
+    }
+    j++;
+    if (tok(j)->type == T_NEWLINE && tok(j + 1)->type == T_INDENT) {
+        j += 2;
+        int level = 1;
+        while (j < P.count - 1 && level > 0) {
+            if (tok(j)->type == T_INDENT) level++;
+            else if (tok(j)->type == T_DEDENT) level--;
+            j++;
+        }
+        return j;
+    }
+    while (j < P.count - 1 && tok(j)->type != T_NEWLINE) j++;
+    return j;
+}
+
+static int bodyEnd(int start) {
+    /* start = token after ':' */
+    if (tok(start)->type == T_NEWLINE && tok(start + 1)->type == T_INDENT) {
+        int j = start + 2, level = 1;
+        while (j < P.count - 1 && level > 0) {
+            if (tok(j)->type == T_INDENT) level++;
+            else if (tok(j)->type == T_DEDENT) level--;
+            j++;
+        }
+        return j;
+    }
+    int j = start;
+    while (j < P.count - 1 && tok(j)->type != T_NEWLINE) j++;
+    return j;
+}
+
+static bool isAugOp(TokenType t) {
+    return t == T_PLUSEQ || t == T_MINUSEQ || t == T_STAREQ || t == T_SLASHEQ ||
+           t == T_SLASHSLASHEQ || t == T_PERCENTEQ || t == T_STARSTAREQ;
+}
+
+static void prescanAdd(NameRef* cands, int* n, Token* t) {
+    if (nameIn(cands, *n, t->start, t->length)) return;
+    if (*n >= UINT8_COUNT) return;
+    cands[*n].name = t->start;
+    cands[*n].length = t->length;
+    (*n)++;
+}
+
+static void prescanBody(int start) {
+    int end = bodyEnd(start);
+    static NameRef cands[UINT8_COUNT];
+    int n = 0;
+    int depth = 0;
+    bool inFrom = false;
+    for (int i = start; i < end; i++) {
+        Token* t = tok(i);
+        switch (t->type) {
+            case T_LPAREN: case T_LBRACKET: case T_LBRACE: depth++; break;
+            case T_RPAREN: case T_RBRACKET: case T_RBRACE: depth--; break;
+            case T_NEWLINE: case T_SEMICOLON: inFrom = false; break;
+            case T_DEF: case T_CLASS:
+                if (tok(i + 1)->type == T_NAME) prescanAdd(cands, &n, tok(i + 1));
+                i = skipDefBlock(i) - 1;
+                break;
+            case T_GLOBAL: case T_NONLOCAL: {
+                bool g = t->type == T_GLOBAL;
+                int j = i + 1;
+                while (tok(j)->type == T_NAME) {
+                    Token* nt = tok(j);
+                    if (g) {
+                        if (current->globalCount < UINT8_COUNT) {
+                            current->globalNames[current->globalCount].name = nt->start;
+                            current->globalNames[current->globalCount++].length = nt->length;
+                        }
+                    } else if (current->nonlocalCount < UINT8_COUNT) {
+                        current->nonlocalNames[current->nonlocalCount].name = nt->start;
+                        current->nonlocalNames[current->nonlocalCount++].length = nt->length;
+                    }
+                    j++;
+                    if (tok(j)->type != T_COMMA) break;
+                    j++;
+                }
+                i = j - 1;
+                break;
+            }
+            case T_FOR: {
+                int j = i + 1;
+                while (j < end && tok(j)->type != T_IN) {
+                    if (tok(j)->type == T_NAME && tok(j - 1)->type != T_DOT) prescanAdd(cands, &n, tok(j));
+                    j++;
+                }
+                i = j;
+                break;
+            }
+            case T_AS:
+                if (tok(i + 1)->type == T_NAME) prescanAdd(cands, &n, tok(i + 1));
+                break;
+            case T_FROM: inFrom = true; break;
+            case T_IMPORT: {
+                int j = i + 1;
+                if (inFrom) {
+                    if (tok(j)->type == T_LPAREN) j++;
+                    while (tok(j)->type == T_NAME) {
+                        if (tok(j + 1)->type != T_AS) prescanAdd(cands, &n, tok(j));
+                        j++;
+                        if (tok(j)->type == T_AS) j += 2;
+                        if (tok(j)->type != T_COMMA) break;
+                        j++;
+                    }
+                } else {
+                    Token* last = NULL;
+                    while (tok(j)->type == T_NAME) {
+                        last = tok(j);
+                        if (tok(j + 1)->type != T_DOT) break;
+                        j += 2;
+                    }
+                    if (last && tok(j + 1)->type != T_AS) prescanAdd(cands, &n, last);
+                }
+                break;
+            }
+            case T_NAME: {
+                if (depth != 0 || tok(i - 1)->type == T_DOT) break;
+                TokenType nx = tok(i + 1)->type;
+                if (nx == T_EQ || isAugOp(nx)) {
+                    prescanAdd(cands, &n, t);
+                } else if (nx == T_COMMA) {
+                    /* tuple target? look for a top-level '=' later in the statement */
+                    int d = 0;
+                    for (int j = i + 1; j < end; j++) {
+                        TokenType tt = tok(j)->type;
+                        if (tt == T_LPAREN || tt == T_LBRACKET || tt == T_LBRACE) d++;
+                        else if (tt == T_RPAREN || tt == T_RBRACKET || tt == T_RBRACE) d--;
+                        else if (d == 0 && (tt == T_NEWLINE || tt == T_SEMICOLON || tt == T_COLON)) break;
+                        else if (d == 0 && tt == T_EQ) { prescanAdd(cands, &n, t); break; }
+                    }
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (nameIn(current->globalNames, current->globalCount, cands[i].name, cands[i].length)) continue;
+        if (nameIn(current->nonlocalNames, current->nonlocalCount, cands[i].name, cands[i].length)) continue;
+        if (resolveLocal(current, cands[i].name, cands[i].length) != -1) continue;
+        addLocal(cands[i].name, cands[i].length);
+        emitByte(OP_NIL);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Forward declarations                                                */
+/* ------------------------------------------------------------------ */
+
+static void expression(void);
+static void parsePrecedence(Precedence prec);
+static ParseRule* getRule(TokenType type);
+static void statement(void);
+static void block(void);
+static void compileStoreTarget(int start, int end);
+static void function(FunctionType type, Token* name);
+
+/* ------------------------------------------------------------------ */
+/* Literals                                                            */
+/* ------------------------------------------------------------------ */
+
+static int hexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Decodes escapes in [s, s+len) into a malloc'd buffer. */
+static char* decodeEscapes(const char* s, int len, bool raw, int* outLen) {
+    char* buf = (char*)malloc(len + 1);
+    int n = 0;
+    for (int i = 0; i < len; i++) {
+        char c = s[i];
+        if (c != '\\' || raw || i + 1 >= len) { buf[n++] = c; continue; }
+        char e = s[++i];
+        switch (e) {
+            case 'n': buf[n++] = '\n'; break;
+            case 't': buf[n++] = '\t'; break;
+            case 'r': buf[n++] = '\r'; break;
+            case '0': buf[n++] = '\0'; break;
+            case 'a': buf[n++] = '\a'; break;
+            case 'b': buf[n++] = '\b'; break;
+            case 'e': buf[n++] = '\x1b'; break;
+            case '\\': buf[n++] = '\\'; break;
+            case '\'': buf[n++] = '\''; break;
+            case '"': buf[n++] = '"'; break;
+            case '{': buf[n++] = '\\'; buf[n++] = '{'; break; /* kept for f-strings */
+            case '\n': break;
+            case 'x': {
+                int v = 0;
+                for (int k = 0; k < 2 && i + 1 < len && hexVal(s[i + 1]) >= 0; k++) v = v * 16 + hexVal(s[++i]);
+                n += utf8Encode(v, buf + n);
+                break;
+            }
+            case 'u': {
+                int v = 0;
+                if (i + 1 < len && s[i + 1] == '{') {
+                    i++;
+                    while (i + 1 < len && s[i + 1] != '}') v = v * 16 + hexVal(s[++i]);
+                    i++;
+                } else {
+                    for (int k = 0; k < 4 && i + 1 < len && hexVal(s[i + 1]) >= 0; k++) v = v * 16 + hexVal(s[++i]);
+                }
+                n += utf8Encode(v, buf + n);
+                break;
+            }
+            default:
+                buf[n++] = '\\';
+                buf[n++] = e;
+        }
+    }
+    buf[n] = '\0';
+    *outLen = n;
+    return buf;
+}
+
+static void stringBody(Token* t, const char** body, int* len, bool* raw, bool* fstr) {
+    const char* s = t->start;
+    int l = t->length;
+    *raw = false;
+    *fstr = false;
+    while (*s != '"' && *s != '\'') {
+        if (*s == 'r' || *s == 'R') *raw = true;
+        if (*s == 'f' || *s == 'F') *fstr = true;
+        s++;
+        l--;
+    }
+    int q = (l >= 6 && s[0] == s[1] && s[1] == s[2]) ? 3 : 1;
+    *body = s + q;
+    *len = l - 2 * q;
+}
+
+static void number(void) {
+    Token* t = PREV;
+    char buf[128];
+    int n = 0;
+    for (int i = 0; i < t->length && n < 127; i++)
+        if (t->start[i] != '_') buf[n++] = t->start[i];
+    buf[n] = '\0';
+    if (t->type == T_FLOAT) {
+        emitConstant(FLOAT_VAL(strtod(buf, NULL)));
+        return;
+    }
+    int base = 10;
+    const char* digits = buf;
+    if (n > 2 && buf[0] == '0') {
+        char b = buf[1] | 32;
+        if (b == 'x') base = 16;
+        else if (b == 'b') base = 2;
+        else if (b == 'o') base = 8;
+        if (base != 10) digits = buf + 2;
+    }
+    char* end;
+    errno = 0;
+    unsigned long long v = strtoull(digits, &end, base);
+    if (*end != '\0') error("invalid number literal");
+    if (v > (unsigned long long)INT64_MAX) emitConstant(FLOAT_VAL((double)v));
+    else emitConstant(INT_VAL((int64_t)v));
+}
+
+static void compileFString(Token* t);
+
+static void string(void) {
+    /* concatenate adjacent literals; any f-string turns the whole thing into BUILD_STRING */
+    int startPos = P.pos - 1;
+    bool anyF = false;
+    int k = startPos;
+    while (tok(k)->type == T_STRING || tok(k)->type == T_FSTRING) {
+        if (tok(k)->type == T_FSTRING) anyF = true;
+        k++;
+    }
+    if (!anyF) {
+        char* acc = NULL;
+        int accLen = 0;
+        for (int i = startPos; i < k; i++) {
+            const char* body; int len; bool raw, fs;
+            stringBody(tok(i), &body, &len, &raw, &fs);
+            int dlen;
+            char* d = decodeEscapes(body, len, raw, &dlen);
+            /* undo the f-string brace protection */
+            int w = 0;
+            for (int r = 0; r < dlen; r++) {
+                if (d[r] == '\\' && r + 1 < dlen && d[r + 1] == '{') continue;
+                d[w++] = d[r];
+            }
+            dlen = w;
+            acc = (char*)realloc(acc, accLen + dlen + 1);
+            memcpy(acc + accLen, d, dlen);
+            accLen += dlen;
+            free(d);
+        }
+        P.pos = k;
+        emitConstant(OBJ_VAL(copyString(acc ? acc : "", accLen)));
+        free(acc);
+        return;
+    }
+    int parts = 0;
+    for (int i = startPos; i < k; i++) {
+        P.pos = i + 1;
+        compileFString(tok(i));
+        parts++;
+    }
+    P.pos = k;
+    if (parts > 1) {
+        emitByte(OP_BUILD_STRING);
+        emitShort((uint16_t)parts);
+    }
+}
+
+static void compileSubExpression(const char* src, int len, int line) {
+    if (subCount + 1 > subCap) {
+        subCap = subCap < 8 ? 8 : subCap * 2;
+        subSources = (SubSource*)realloc(subSources, sizeof(SubSource) * subCap);
+    }
+    SubSource* ss = &subSources[subCount++];
+    ss->src = (char*)malloc(len + 1);
+    memcpy(ss->src, src, len);
+    ss->src[len] = '\0';
+    tokenize(ss->src, &ss->toks, line);
+
+    Token* savedToks = P.toks;
+    int savedCount = P.count, savedPos = P.pos;
+    P.toks = ss->toks.tokens;
+    P.count = ss->toks.count;
+    P.pos = 0;
+    if (CUR->type == T_ERROR) errorAtCurrent("");
+    /* skip a leading INDENT that appears when the expression starts with spaces */
+    while (check(T_INDENT)) advance();
+    expression();
+    while (check(T_NEWLINE) || check(T_DEDENT)) advance();
+    if (!check(T_EOF)) errorAtCurrent("invalid expression in f-string");
+    P.toks = savedToks;
+    P.count = savedCount;
+    P.pos = savedPos;
+}
+
+static void compileFString(Token* t) {
+    const char* body; int len; bool raw, fs;
+    stringBody(t, &body, &len, &raw, &fs);
+    if (!fs) {
+        int dlen;
+        char* d = decodeEscapes(body, len, raw, &dlen);
+        int w = 0;
+        for (int r = 0; r < dlen; r++) {
+            if (d[r] == '\\' && r + 1 < dlen && d[r + 1] == '{') continue;
+            d[w++] = d[r];
+        }
+        emitConstant(OBJ_VAL(copyString(d, w)));
+        free(d);
+        return;
+    }
+    int pieces = 0;
+    char* lit = (char*)malloc(len + 1);
+    int litLen = 0;
+    int i = 0;
+    while (i < len) {
+        char c = body[i];
+        if (c == '{' && i + 1 < len && body[i + 1] == '{') { lit[litLen++] = '{'; i += 2; continue; }
+        if (c == '}' && i + 1 < len && body[i + 1] == '}') { lit[litLen++] = '}'; i += 2; continue; }
+        if (c == '\\' && i + 1 < len && body[i + 1] == '{' && !raw) { lit[litLen++] = '{'; i += 2; continue; }
+        if (c == '{') {
+            int depth = 0, j = i + 1, specAt = -1;
+            char quote = 0;
+            while (j < len) {
+                char ch = body[j];
+                if (quote) { if (ch == quote) quote = 0; }
+                else if (ch == '\'' || ch == '"') quote = ch;
+                else if (ch == '(' || ch == '[' || ch == '{') depth++;
+                else if (ch == ')' || ch == ']' || ch == '}') {
+                    if (ch == '}' && depth == 0) break;
+                    depth--;
+                } else if (ch == ':' && depth == 0 && specAt < 0) specAt = j;
+                j++;
+            }
+            if (j >= len) error("unterminated '{' in f-string");
+            if (litLen > 0) {
+                int dlen;
+                char* d = decodeEscapes(lit, litLen, raw, &dlen);
+                emitConstant(OBJ_VAL(copyString(d, dlen)));
+                free(d);
+                pieces++;
+                litLen = 0;
+            }
+            int exprEnd = specAt >= 0 ? specAt : j;
+            bool reprFlag = false;
+            if (exprEnd - (i + 1) >= 2 && body[exprEnd - 2] == '!' && body[exprEnd - 1] == 'r') {
+                reprFlag = true;
+                exprEnd -= 2;
+            }
+            if (exprEnd <= i + 1) error("empty expression in f-string");
+            compileSubExpression(body + i + 1, exprEnd - (i + 1), t->line);
+            emitByte(OP_FORMAT);
+            if (reprFlag) emitShort(nameConstant("!r", 2));
+            else if (specAt >= 0) emitShort(nameConstant(body + specAt + 1, j - specAt - 1));
+            else emitShort(0xFFFF);
+            pieces++;
+            i = j + 1;
+            continue;
+        }
+        lit[litLen++] = c;
+        i++;
+    }
+    if (litLen > 0 || pieces == 0) {
+        int dlen;
+        char* d = decodeEscapes(lit, litLen, raw, &dlen);
+        emitConstant(OBJ_VAL(copyString(d, dlen)));
+        free(d);
+        pieces++;
+    }
+    free(lit);
+    if (pieces > 1) {
+        emitByte(OP_BUILD_STRING);
+        emitShort((uint16_t)pieces);
+    }
+}
+
+static void literal(void) {
+    switch (PREV->type) {
+        case T_TRUE: emitByte(OP_TRUE); break;
+        case T_FALSE: emitByte(OP_FALSE); break;
+        case T_NIL: emitByte(OP_NIL); break;
+        default: break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static void variable(void) {
+    Token* name = PREV;
+    if (tokEq(name, "super") && check(T_LPAREN) && checkAt(1, T_RPAREN) && checkAt(2, T_DOT)) {
+        if (current->type != TYPE_METHOD && current->type != TYPE_INIT &&
+            !(current->type == TYPE_LAMBDA && current->enclosing &&
+              (current->enclosing->type == TYPE_METHOD || current->enclosing->type == TYPE_INIT)))
+            error("'super()' can only be used inside a method");
+        advance(); advance(); advance();
+        consume(T_NAME, "expected method name after 'super().'");
+        Token* m = PREV;
+        emitLoadName("self", 4);
+        emitByte(OP_GET_SUPER);
+        emitShort(tokenConstant(m));
+        return;
+    }
+    emitLoadName(name->start, name->length);
+}
+
+static void unary(void) {
+    TokenType op = PREV->type;
+    parsePrecedence(op == T_NOT ? PREC_NOT : PREC_UNARY);
+    switch (op) {
+        case T_MINUS: emitByte(OP_NEG); break;
+        case T_PLUS: break;
+        case T_TILDE: emitByte(OP_BNOT); break;
+        case T_NOT: emitByte(OP_NOT); break;
+        default: break;
+    }
+}
+
+static bool isComparison(TokenType t) {
+    return t == T_EQEQ || t == T_NE || t == T_LT || t == T_LE || t == T_GT || t == T_GE ||
+           t == T_IN || t == T_IS || (t == T_NOT);
+}
+
+static void emitCompareOp(TokenType op, bool negate) {
+    switch (op) {
+        case T_EQEQ: emitByte(OP_EQ); break;
+        case T_NE: emitByte(OP_NE); break;
+        case T_LT: emitByte(OP_LT); break;
+        case T_LE: emitByte(OP_LE); break;
+        case T_GT: emitByte(OP_GT); break;
+        case T_GE: emitByte(OP_GE); break;
+        case T_IN: emitByte(OP_IN); break;
+        case T_IS: emitByte(OP_IS); break;
+        default: break;
+    }
+    if (negate) emitByte(OP_NOT);
+}
+
+/* reads the comparison operator whose first token is PREV; returns op and negate flag */
+static TokenType readCompareOp(bool* negate) {
+    TokenType op = PREV->type;
+    *negate = false;
+    if (op == T_NOT) {
+        consume(T_IN, "expected 'in' after 'not'");
+        op = T_IN;
+        *negate = true;
+    } else if (op == T_IS && match(T_NOT)) {
+        *negate = true;
+    }
+    return op;
+}
+
+static void comparison(void) {
+    bool negate;
+    TokenType op = readCompareOp(&negate);
+    parsePrecedence(PREC_COMPARISON + 1);
+    if (!isComparison(CUR->type) || (check(T_NOT) && !checkAt(1, T_IN))) {
+        emitCompareOp(op, negate);
+        return;
+    }
+    /* chained comparison: a < b < c  ==>  a < b and b < c (b evaluated once) */
+    int failJumps[64];
+    int nf = 0;
+    for (;;) {
+        /* stack: [a b] */
+        emitByte(OP_DUP);   /* a b b */
+        emitByte(OP_ROT3);  /* b b a */
+        emitByte(OP_SWAP);  /* b a b */
+        emitCompareOp(op, negate); /* b r */
+        if (nf < 64) failJumps[nf++] = emitJump(OP_JUMP_IF_FALSE);
+        emitByte(OP_POP);   /* b */
+        advance();
+        op = readCompareOp(&negate);
+        parsePrecedence(PREC_COMPARISON + 1);  /* b c */
+        if (!isComparison(CUR->type) || (check(T_NOT) && !checkAt(1, T_IN))) break;
+    }
+    emitCompareOp(op, negate);
+    int end = emitJump(OP_JUMP);
+    for (int i = 0; i < nf; i++) patchJump(failJumps[i]);
+    emitByte(OP_SWAP);
+    emitByte(OP_POP);
+    patchJump(end);
+}
+
+static void binary(void) {
+    TokenType op = PREV->type;
+    ParseRule* rule = getRule(op);
+    if (op == T_STARSTAR) parsePrecedence(PREC_UNARY);
+    else parsePrecedence((Precedence)(rule->precedence + 1));
+    switch (op) {
+        case T_PLUS: emitByte(OP_ADD); break;
+        case T_MINUS: emitByte(OP_SUB); break;
+        case T_STAR: emitByte(OP_MUL); break;
+        case T_SLASH: emitByte(OP_DIV); break;
+        case T_SLASHSLASH: emitByte(OP_FLOORDIV); break;
+        case T_PERCENT: emitByte(OP_MOD); break;
+        case T_STARSTAR: emitByte(OP_POW); break;
+        case T_AMP: emitByte(OP_BAND); break;
+        case T_PIPE: emitByte(OP_BOR); break;
+        case T_CARET: emitByte(OP_BXOR); break;
+        default: break;
+    }
+}
+
+static void and_(void) {
+    int end = emitJump(OP_JUMP_IF_FALSE);
+    emitByte(OP_POP);
+    parsePrecedence(PREC_AND + 1);
+    patchJump(end);
+}
+
+static void or_(void) {
+    int end = emitJump(OP_JUMP_IF_TRUE);
+    emitByte(OP_POP);
+    parsePrecedence(PREC_OR + 1);
+    patchJump(end);
+}
+
+static void ternary(void) {
+    /* left operand already compiled: discard it, compile condition first */
+    int leftStart = P.leftStart;
+    chunk()->count = P.leftCode;
+    parsePrecedence(PREC_OR);
+    int elseJump = emitJump(OP_POP_JUMP_IF_FALSE);
+    int afterCond = P.pos;
+    P.pos = leftStart;
+    parsePrecedence(PREC_OR);
+    P.pos = afterCond;
+    int endJump = emitJump(OP_JUMP);
+    patchJump(elseJump);
+    consume(T_ELSE, "expected 'else' in conditional expression");
+    parsePrecedence(PREC_TERNARY);
+    patchJump(endJump);
+}
+
+static bool hasKwArgs(void) {
+    /* CUR is first token after '(' */
+    int depth = 0;
+    for (int i = P.pos; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && t == T_NAME && tok(i + 1)->type == T_EQ) {
+            return true;
+        } else if (t == T_EOF) return false;
+    }
+    return false;
+}
+
+/* parses arguments up to ')'; returns positional+kw count; sets *kwList const index or -1 */
+static int argumentList(int* kwConst) {
+    int argc = 0;
+    ObjList* kwNames = NULL;
+    *kwConst = -1;
+    if (!check(T_RPAREN)) {
+        do {
+            if (check(T_RPAREN)) break;
+            if (check(T_NAME) && checkAt(1, T_EQ)) {
+                Token* name = CUR;
+                advance();
+                advance();
+                if (kwNames == NULL) {
+                    kwNames = newList();
+                    vm_pushRoot(OBJ_VAL(kwNames));
+                }
+                listAppend(kwNames, OBJ_VAL(copyString(name->start, name->length)));
+                expression();
+            } else {
+                if (kwNames != NULL) error("positional argument follows keyword argument");
+                int startPos = P.pos;
+                int codeStart = chunk()->count;
+                expression();
+                if (check(T_FOR)) {
+                    /* f(x for x in xs) -> list comprehension argument */
+                    (void)startPos; (void)codeStart;
+                    error("generator expressions need brackets: f([x for x in xs])");
+                }
+            }
+            if (argc == MAX_ARGS) error("too many arguments");
+            argc++;
+        } while (match(T_COMMA));
+    }
+    consume(T_RPAREN, "expected ')' after arguments");
+    if (kwNames != NULL) {
+        *kwConst = makeConstant(OBJ_VAL(kwNames));
+        vm_popRoot();
+    }
+    return argc;
+}
+
+static void call(void) {
+    int kw;
+    int argc = argumentList(&kw);
+    if (kw >= 0) {
+        emitBytes(OP_CALL_KW, (uint8_t)argc);
+        emitShort((uint16_t)kw);
+    } else {
+        emitBytes(OP_CALL, (uint8_t)argc);
+    }
+}
+
+static void dot(void) {
+    if (!check(T_NAME) && !(CUR->type >= T_AND && CUR->type <= T_WHILE)) errorAtCurrent("expected attribute name after '.'");
+    advance();
+    Token* name = PREV;
+    uint16_t nc = tokenConstant(name);
+    if (check(T_LPAREN)) {
+        advance();
+        if (!hasKwArgs()) {
+            int kw;
+            int argc = argumentList(&kw);
+            emitByte(OP_INVOKE);
+            emitShort(nc);
+            emitByte((uint8_t)argc);
+            return;
+        }
+        emitByte(OP_GET_ATTR);
+        emitShort(nc);
+        call();
+        return;
+    }
+    emitByte(OP_GET_ATTR);
+    emitShort(nc);
+}
+
+static void subscript(void) {
+    bool isSlice = false;
+    if (check(T_COLON)) emitByte(OP_NIL);
+    else expression();
+    if (match(T_COLON)) {
+        isSlice = true;
+        if (check(T_RBRACKET) || check(T_COLON)) emitByte(OP_NIL);
+        else expression();
+        if (match(T_COLON)) {
+            if (check(T_RBRACKET)) emitByte(OP_NIL);
+            else expression();
+        } else {
+            emitByte(OP_NIL);
+        }
+    }
+    consume(T_RBRACKET, "expected ']'");
+    emitByte(isSlice ? OP_SLICE : OP_GET_INDEX);
+}
+
+/* comprehension: elt region [eltStart, eltEnd) ; CUR is 'for' */
+static void compClauses(int eltStart, bool isDict, int depth) {
+    if (match(T_FOR)) {
+        int targetStart = P.pos;
+        int d = 0;
+        while (!(d == 0 && check(T_IN))) {
+            if (check(T_EOF)) errorAtCurrent("expected 'in' in comprehension");
+            TokenType t = CUR->type;
+            if (t == T_LPAREN || t == T_LBRACKET) d++;
+            if (t == T_RPAREN || t == T_RBRACKET) d--;
+            advance();
+        }
+        int targetEnd = P.pos;
+        advance(); /* in */
+        parsePrecedence(PREC_OR);
+        emitByte(OP_GET_ITER);
+        current->temps++;
+        int loopStart = chunk()->count;
+        int exitJump = emitJump(OP_FOR_ITER);
+        int after = P.pos;
+        compileStoreTarget(targetStart, targetEnd);
+        P.pos = after;
+        compClauses(eltStart, isDict, depth + 1);
+        emitLoop(loopStart);
+        patchJump(exitJump);
+        current->temps--;
+        return;
+    }
+    if (match(T_IF)) {
+        parsePrecedence(PREC_OR);
+        int skip = emitJump(OP_POP_JUMP_IF_FALSE);
+        compClauses(eltStart, isDict, depth);
+        patchJump(skip);
+        return;
+    }
+    int after = P.pos;
+    P.pos = eltStart;
+    if (isDict) {
+        expression();
+        consume(T_COLON, "expected ':'");
+        expression();
+        emitBytes(OP_DICT_SET, (uint8_t)depth);
+    } else {
+        expression();
+        emitBytes(OP_LIST_APPEND, (uint8_t)depth);
+    }
+    P.pos = after;
+}
+
+static void comprehension(int eltStart, int codeStart, bool isDict, TokenType closer) {
+    chunk()->count = codeStart;
+    emitByte(isDict ? OP_BUILD_DICT : OP_BUILD_LIST);
+    emitShort(0);
+    current->temps++;
+    compClauses(eltStart, isDict, 0);
+    current->temps--;
+    if (!check(closer)) errorAtCurrent("unexpected token in comprehension");
+    advance();
+}
+
+static void list(void) {
+    int codeStart = chunk()->count;
+    if (match(T_RBRACKET)) {
+        emitByte(OP_BUILD_LIST);
+        emitShort(0);
+        return;
+    }
+    int eltStart = P.pos;
+    expression();
+    if (check(T_FOR)) {
+        comprehension(eltStart, codeStart, false, T_RBRACKET);
+        return;
+    }
+    int count = 1;
+    while (match(T_COMMA)) {
+        if (check(T_RBRACKET)) break;
+        expression();
+        count++;
+    }
+    consume(T_RBRACKET, "expected ']' after list items");
+    emitByte(OP_BUILD_LIST);
+    emitShort((uint16_t)count);
+}
+
+static void dict(void) {
+    int codeStart = chunk()->count;
+    if (match(T_RBRACE)) {
+        emitByte(OP_BUILD_DICT);
+        emitShort(0);
+        return;
+    }
+    int eltStart = P.pos;
+    expression();
+    if (!match(T_COLON)) errorAtCurrent("expected ':' in dict literal (set literals are not supported)");
+    expression();
+    if (check(T_FOR)) {
+        comprehension(eltStart, codeStart, true, T_RBRACE);
+        return;
+    }
+    int count = 1;
+    while (match(T_COMMA)) {
+        if (check(T_RBRACE)) break;
+        expression();
+        consume(T_COLON, "expected ':' after dict key");
+        expression();
+        count++;
+    }
+    consume(T_RBRACE, "expected '}' after dict items");
+    emitByte(OP_BUILD_DICT);
+    emitShort((uint16_t)count);
+}
+
+static void grouping(void) {
+    int codeStart = chunk()->count;
+    if (match(T_RPAREN)) {
+        emitByte(OP_BUILD_LIST);
+        emitShort(0);
+        return;
+    }
+    int eltStart = P.pos;
+    expression();
+    if (check(T_FOR)) {
+        comprehension(eltStart, codeStart, false, T_RPAREN);
+        return;
+    }
+    if (match(T_RPAREN)) return;
+    int count = 1;
+    while (match(T_COMMA)) {
+        if (check(T_RPAREN)) break;
+        expression();
+        count++;
+    }
+    consume(T_RPAREN, "expected ')'");
+    emitByte(OP_BUILD_LIST);
+    emitShort((uint16_t)count);
+}
+
+/* skip an expression's tokens (used for default parameter values) */
+static void skipExpression(void) {
+    int depth = 0;
+    for (;;) {
+        TokenType t = CUR->type;
+        if (t == T_EOF) return;
+        if (depth == 0 && (t == T_COMMA || t == T_RPAREN || t == T_COLON || t == T_NEWLINE || t == T_FATARROW)) return;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        advance();
+    }
+}
+
+typedef struct {
+    int defaultPos[MAX_ARGS];
+    int numDefaults;
+} ParamInfo;
+
+static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
+    ObjFunction* f = current->function;
+    ObjString* names[MAX_ARGS + 1];
+    int count = 0;
+    bool sawSelf = !isMethod;
+    info->numDefaults = 0;
+    if (!check(closer)) {
+        do {
+            if (check(closer)) break;
+            if (match(T_STAR)) {
+                consume(T_NAME, "expected parameter name after '*'");
+                if (f->hasRest) error("only one *rest parameter allowed");
+                f->hasRest = true;
+                addLocal(PREV->start, PREV->length);
+                names[count++] = copyString(PREV->start, PREV->length);
+                vm_pushRoot(OBJ_VAL(names[count - 1]));
+                continue;
+            }
+            consume(T_NAME, "expected parameter name");
+            Token* name = PREV;
+            if (!sawSelf) {
+                /* first parameter of a method is the receiver (slot 0) */
+                current->locals[0].name = name->start;
+                current->locals[0].length = name->length;
+                sawSelf = true;
+                if (match(T_EQ)) error("'self' parameter cannot have a default");
+                continue;
+            }
+            if (f->hasRest) error("parameters after *rest are not supported");
+            if (resolveLocal(current, name->start, name->length) != -1) error("duplicate parameter name");
+            addLocal(name->start, name->length);
+            names[count++] = copyString(name->start, name->length);
+            vm_pushRoot(OBJ_VAL(names[count - 1]));
+            f->arity++;
+            if (match(T_COLON)) skipExpression(); /* type annotation (ignored) */
+            if (match(T_EQ)) {
+                info->defaultPos[info->numDefaults++] = P.pos;
+                skipExpression();
+            } else if (info->numDefaults > 0) {
+                error("non-default parameter follows default parameter");
+            }
+        } while (match(T_COMMA));
+    }
+    if (isMethod && !sawSelf) error("methods need a 'self' parameter");
+    f->numDefaults = info->numDefaults;
+    f->paramNames = ALLOCATE(ObjString*, count > 0 ? count : 1);
+    for (int i = 0; i < count; i++) f->paramNames[i] = names[i];
+    for (int i = 0; i < count; i++) vm_popRoot();
+}
+
+static void emitClosure(ObjFunction* f, Compiler* fc, ParamInfo* info) {
+    /* defaults are evaluated in the enclosing scope, at definition time */
+    int saved = P.pos;
+    for (int i = 0; i < info->numDefaults; i++) {
+        P.pos = info->defaultPos[i];
+        expression();
+    }
+    P.pos = saved;
+    emitByte(OP_CLOSURE);
+    emitShort(makeConstant(OBJ_VAL(f)));
+    emitByte((uint8_t)info->numDefaults);
+    for (int i = 0; i < f->upvalueCount; i++) {
+        emitByte(fc->upvalues[i].isLocal ? 1 : 0);
+        emitByte(fc->upvalues[i].index);
+    }
+}
+
+static void lambda(void) {
+    Compiler c;
+    initCompiler(&c, TYPE_LAMBDA, "<lambda>", 8);
+    vm_pushRoot(OBJ_VAL(c.function));
+    ParamInfo info;
+    consume(T_LPAREN, "expected '(' after 'fn'");
+    parameters(&info, T_RPAREN, false);
+    consume(T_RPAREN, "expected ')' after parameters");
+    consume(T_FATARROW, "expected '=>' after lambda parameters");
+    expression();
+    emitByte(OP_RETURN);
+    ObjFunction* f = current->function;
+    current = current->enclosing;
+    emitClosure(f, &c, &info);
+    vm_popRoot();
+}
+
+static ParseRule rules[T_EOF + 1];
+static bool rulesReady = false;
+
+static void initRules(void) {
+    for (int i = 0; i <= T_EOF; i++) rules[i] = (ParseRule){NULL, NULL, PREC_NONE};
+    rules[T_LPAREN] = (ParseRule){grouping, call, PREC_CALL};
+    rules[T_LBRACKET] = (ParseRule){list, subscript, PREC_CALL};
+    rules[T_LBRACE] = (ParseRule){dict, NULL, PREC_NONE};
+    rules[T_DOT] = (ParseRule){NULL, dot, PREC_CALL};
+    rules[T_MINUS] = (ParseRule){unary, binary, PREC_TERM};
+    rules[T_PLUS] = (ParseRule){unary, binary, PREC_TERM};
+    rules[T_TILDE] = (ParseRule){unary, NULL, PREC_NONE};
+    rules[T_STAR] = (ParseRule){NULL, binary, PREC_FACTOR};
+    rules[T_SLASH] = (ParseRule){NULL, binary, PREC_FACTOR};
+    rules[T_SLASHSLASH] = (ParseRule){NULL, binary, PREC_FACTOR};
+    rules[T_PERCENT] = (ParseRule){NULL, binary, PREC_FACTOR};
+    rules[T_STARSTAR] = (ParseRule){NULL, binary, PREC_POWER};
+    rules[T_AMP] = (ParseRule){NULL, binary, PREC_BAND};
+    rules[T_PIPE] = (ParseRule){NULL, binary, PREC_BOR};
+    rules[T_CARET] = (ParseRule){NULL, binary, PREC_BXOR};
+    rules[T_EQEQ] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_NE] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_LT] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_LE] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_GT] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_GE] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_IN] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_IS] = (ParseRule){NULL, comparison, PREC_COMPARISON};
+    rules[T_NOT] = (ParseRule){unary, comparison, PREC_COMPARISON};
+    rules[T_AND] = (ParseRule){NULL, and_, PREC_AND};
+    rules[T_OR] = (ParseRule){NULL, or_, PREC_OR};
+    rules[T_IF] = (ParseRule){NULL, ternary, PREC_TERNARY};
+    rules[T_NAME] = (ParseRule){variable, NULL, PREC_NONE};
+    rules[T_INT] = (ParseRule){number, NULL, PREC_NONE};
+    rules[T_FLOAT] = (ParseRule){number, NULL, PREC_NONE};
+    rules[T_STRING] = (ParseRule){string, NULL, PREC_NONE};
+    rules[T_FSTRING] = (ParseRule){string, NULL, PREC_NONE};
+    rules[T_TRUE] = (ParseRule){literal, NULL, PREC_NONE};
+    rules[T_FALSE] = (ParseRule){literal, NULL, PREC_NONE};
+    rules[T_NIL] = (ParseRule){literal, NULL, PREC_NONE};
+    rules[T_FN] = (ParseRule){lambda, NULL, PREC_NONE};
+    rulesReady = true;
+}
+
+static ParseRule* getRule(TokenType type) { return &rules[type]; }
+
+static void parsePrecedence(Precedence prec) {
+    int startPos = P.pos;
+    int codeStart = chunk()->count;
+    advance();
+    ParseFn prefix = getRule(PREV->type)->prefix;
+    if (prefix == NULL) {
+        P.pos--;
+        errorAtCurrent("expected an expression");
+    }
+    prefix();
+    while (prec <= getRule(CUR->type)->precedence) {
+        /* 'not' is only an infix operator as part of 'not in' */
+        if (check(T_NOT) && !checkAt(1, T_IN)) break;
+        advance();
+        P.leftStart = startPos;
+        P.leftCode = codeStart;
+        getRule(PREV->type)->infix();
+    }
+}
+
+static void expression(void) { parsePrecedence(PREC_TERNARY); }
+
+/* expression list: a, b, c -> list */
+static void exprList(void) {
+    expression();
+    if (!check(T_COMMA)) return;
+    int count = 1;
+    while (match(T_COMMA)) {
+        if (atStmtEnd() || check(T_EQ) || check(T_COLON)) break;
+        expression();
+        count++;
+    }
+    emitByte(OP_BUILD_LIST);
+    emitShort((uint16_t)count);
+}
+
+/* ------------------------------------------------------------------ */
+/* Assignment targets                                                  */
+/* ------------------------------------------------------------------ */
+
+static int findTopLevel(int start, int end, TokenType type) {
+    int depth = 0;
+    for (int i = start; i < end; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (depth == 0 && t == type) return i;
+    }
+    return -1;
+}
+
+static int matchingClose(int open) {
+    int depth = 0;
+    for (int i = open; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            depth--;
+            if (depth == 0) return i;
+        }
+    }
+    return -1;
+}
+
+/* value is on top of the stack; consumes it */
+static void storeSingle(int start, int end) {
+    if (end - start == 1 && tok(start)->type == T_NAME) {
+        Token* t = tok(start);
+        emitStoreName(t->start, t->length);
+        return;
+    }
+    /* find the last top-level postfix operator */
+    int depth = 0, last = -1;
+    for (int i = start; i < end; i++) {
+        TokenType t = tok(i)->type;
+        if (depth == 0 && (t == T_DOT || t == T_LBRACKET) && i > start) last = i;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+    }
+    if (last < 0) errorAt(tok(start), "cannot assign to this expression");
+    /* compile the object part by temporarily ending the token stream at `last` */
+    TokenType savedType = tok(last)->type;
+    tok(last)->type = T_EOF;
+    P.pos = start;
+    parsePrecedence(PREC_CALL);
+    if (P.pos != last) {
+        tok(last)->type = savedType;
+        errorAt(tok(start), "cannot assign to this expression");
+    }
+    tok(last)->type = savedType;
+    if (savedType == T_DOT) {
+        if (last + 2 != end || tok(last + 1)->type != T_NAME) errorAt(tok(last), "invalid assignment target");
+        emitByte(OP_SWAP);
+        emitByte(OP_SET_ATTR);
+        emitShort(tokenConstant(tok(last + 1)));
+    } else {
+        int close = matchingClose(last);
+        if (close + 1 != end) errorAt(tok(last), "invalid assignment target");
+        P.pos = last + 1;
+        expression();
+        if (P.pos != close) errorAt(tok(last), "slice assignment is not supported");
+        emitByte(OP_ROT3);
+        emitByte(OP_SET_INDEX);
+    }
+    P.pos = end;
+}
+
+static void compileStoreTarget(int start, int end) {
+    if (start >= end) errorAt(tok(start), "missing assignment target");
+    /* strip surrounding brackets if they wrap the whole target */
+    TokenType first = tok(start)->type;
+    if ((first == T_LPAREN || first == T_LBRACKET) && matchingClose(start) == end - 1) {
+        if (findTopLevel(start + 1, end - 1, T_COMMA) >= 0 || first == T_LBRACKET) {
+            start++;
+            end--;
+            goto tuple;
+        }
+    }
+    if (findTopLevel(start, end, T_COMMA) < 0) {
+        storeSingle(start, end);
+        return;
+    }
+tuple: {
+        int parts[MAX_ARGS + 1];
+        int n = 0;
+        parts[n++] = start;
+        int depth = 0;
+        for (int i = start; i < end; i++) {
+            TokenType t = tok(i)->type;
+            if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+            else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+            else if (depth == 0 && t == T_COMMA) {
+                if (n >= MAX_ARGS) errorAt(tok(i), "too many assignment targets");
+                parts[n++] = i + 1;
+            }
+        }
+        parts[n] = end + 1;
+        int count = n;
+        if (parts[n - 1] >= end) count--; /* trailing comma */
+        emitBytes(OP_UNPACK, (uint8_t)count);
+        for (int i = 0; i < count; i++) compileStoreTarget(parts[i], parts[i + 1] - 1);
+        P.pos = end;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static int simpleStmtEnd(int start) {
+    int depth = 0;
+    for (int i = start; i < P.count; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (t == T_EOF) return i;
+        else if (depth <= 0 && (t == T_NEWLINE || t == T_SEMICOLON || t == T_DEDENT)) return i;
+    }
+    return P.count - 1;
+}
+
+static void expressionOrAssignment(void) {
+    int start = P.pos;
+    int end = simpleStmtEnd(start);
+    int eqs[64];
+    int ne = 0;
+    int aug = -1;
+    int depth = 0;
+    for (int i = start; i < end; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (depth == 0 && t == T_EQ) { if (ne < 64) eqs[ne++] = i; }
+        else if (depth == 0 && isAugOp(t) && aug < 0 && ne == 0) aug = i;
+        else if (t == T_FN) {
+            /* lambda bodies cannot contain '=' at top level; skip to its '=>' */
+        }
+    }
+
+    if (aug >= 0) {
+        TokenType opTok = tok(aug)->type;
+        uint8_t op;
+        switch (opTok) {
+            case T_PLUSEQ: op = OP_ADD; break;
+            case T_MINUSEQ: op = OP_SUB; break;
+            case T_STAREQ: op = OP_MUL; break;
+            case T_SLASHEQ: op = OP_DIV; break;
+            case T_SLASHSLASHEQ: op = OP_FLOORDIV; break;
+            case T_PERCENTEQ: op = OP_MOD; break;
+            default: op = OP_POW; break;
+        }
+        if (aug - start == 1 && tok(start)->type == T_NAME) {
+            Token* n = tok(start);
+            emitLoadName(n->start, n->length);
+            P.pos = aug + 1;
+            exprList();
+            emitByte(op);
+            emitStoreName(n->start, n->length);
+            return;
+        }
+        int d = 0, last = -1;
+        for (int i = start; i < aug; i++) {
+            TokenType t = tok(i)->type;
+            if (d == 0 && (t == T_DOT || t == T_LBRACKET) && i > start) last = i;
+            if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) d++;
+            else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) d--;
+        }
+        if (last < 0) errorAt(tok(start), "invalid augmented assignment target");
+        TokenType saved = tok(last)->type;
+        tok(last)->type = T_EOF;
+        P.pos = start;
+        parsePrecedence(PREC_CALL);
+        tok(last)->type = saved;
+        if (P.pos != last) errorAt(tok(start), "invalid augmented assignment target");
+        if (saved == T_DOT) {
+            uint16_t nc = tokenConstant(tok(last + 1));
+            emitByte(OP_DUP);
+            emitByte(OP_GET_ATTR);
+            emitShort(nc);
+            P.pos = aug + 1;
+            exprList();
+            emitByte(op);
+            emitByte(OP_SET_ATTR);
+            emitShort(nc);
+        } else {
+            P.pos = last + 1;
+            expression();
+            consume(T_RBRACKET, "expected ']'");
+            emitByte(OP_DUP2);
+            emitByte(OP_GET_INDEX);
+            P.pos = aug + 1;
+            exprList();
+            emitByte(op);
+            emitByte(OP_SET_INDEX);
+        }
+        P.pos = end;
+        return;
+    }
+
+    if (ne > 0) {
+        P.pos = eqs[ne - 1] + 1;
+        if (P.pos >= end) errorAt(tok(eqs[ne - 1]), "expected a value after '='");
+        exprList();
+        if (P.pos != end) errorAtCurrent("unexpected token after assignment value");
+        int targetStart = start;
+        for (int i = 0; i < ne; i++) {
+            if (i < ne - 1) emitByte(OP_DUP);
+            compileStoreTarget(targetStart, eqs[i]);
+            targetStart = eqs[i] + 1;
+        }
+        P.pos = end;
+        return;
+    }
+
+    exprList();
+    if (P.repl && current->type == TYPE_SCRIPT) emitByte(OP_PRINT_EXPR);
+    else emitByte(OP_POP);
+}
+
+static void emitPopTemps(int n) {
+    for (int i = 0; i < n; i++) emitByte(OP_POP);
+}
+
+static void breakStatement(void) {
+    Loop* loop = current->loop;
+    if (loop == NULL) error("'break' outside loop");
+    for (int i = loop->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
+    emitPopTemps(current->temps - loop->tempsAtBreak);
+    if (loop->breakCount == 256) error("too many 'break' statements in loop");
+    loop->breakJumps[loop->breakCount++] = emitJump(OP_JUMP);
+}
+
+static void continueStatement(void) {
+    Loop* loop = current->loop;
+    if (loop == NULL) error("'continue' outside loop");
+    for (int i = loop->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
+    emitPopTemps(current->temps - loop->tempsAtContinue);
+    emitLoop(loop->start);
+}
+
+static void returnStatement(void) {
+    if (current->type == TYPE_SCRIPT) error("'return' outside function");
+    if (atStmtEnd()) {
+        emitReturn();
+        return;
+    }
+    if (current->type == TYPE_INIT) error("cannot return a value from __init__");
+    exprList();
+    emitByte(OP_RETURN);
+}
+
+static void recordImport(Token* first, int pos) {
+    /* rebuild dotted name from tokens starting at pos */
+    char buf[512];
+    int n = 0;
+    (void)first;
+    int i = pos;
+    for (;;) {
+        Token* t = tok(i);
+        if (t->type != T_NAME) break;
+        if (n + t->length + 1 >= (int)sizeof(buf)) break;
+        memcpy(buf + n, t->start, t->length);
+        n += t->length;
+        if (tok(i + 1)->type != T_DOT) break;
+        buf[n++] = '.';
+        i += 2;
+    }
+    buf[n] = '\0';
+    for (int k = 0; k < importCount; k++)
+        if (strcmp(importNames[k], buf) == 0) return;
+    if (importCount + 1 > importCap) {
+        importCap = importCap < 8 ? 8 : importCap * 2;
+        importNames = (char**)realloc(importNames, sizeof(char*) * importCap);
+    }
+    importNames[importCount] = (char*)malloc(n + 1);
+    memcpy(importNames[importCount], buf, n + 1);
+    importCount++;
+}
+
+static uint16_t dottedName(Token** lastPart) {
+    int start = P.pos;
+    consume(T_NAME, "expected module name");
+    const char* s = PREV->start;
+    *lastPart = PREV;
+    while (match(T_DOT)) {
+        consume(T_NAME, "expected name after '.'");
+        *lastPart = PREV;
+    }
+    recordImport(tok(start), start);
+    int len = (int)((*lastPart)->start + (*lastPart)->length - s);
+    /* normalise: strip whitespace between parts */
+    char buf[512];
+    int n = 0;
+    for (int i = 0; i < len && n < 511; i++)
+        if (s[i] != ' ' && s[i] != '\t') buf[n++] = s[i];
+    return nameConstant(buf, n);
+}
+
+static void importStatement(void) {
+    Token* last;
+    uint16_t mod = dottedName(&last);
+    emitByte(OP_IMPORT);
+    emitShort(mod);
+    if (match(T_AS)) {
+        consume(T_NAME, "expected name after 'as'");
+        last = PREV;
+    }
+    emitStoreName(last->start, last->length);
+}
+
+static void fromImportStatement(void) {
+    Token* last;
+    uint16_t mod = dottedName(&last);
+    consume(T_IMPORT, "expected 'import'");
+    emitByte(OP_IMPORT);
+    emitShort(mod);
+    if (match(T_STAR)) {
+        if (current->type != TYPE_SCRIPT) error("'from ... import *' only allowed at module level");
+        emitByte(OP_IMPORT_STAR);
+        return;
+    }
+    bool paren = match(T_LPAREN);
+    do {
+        if (paren && check(T_RPAREN)) break;
+        consume(T_NAME, "expected name to import");
+        Token* name = PREV;
+        emitByte(OP_IMPORT_FROM);
+        emitShort(tokenConstant(name));
+        if (match(T_AS)) {
+            consume(T_NAME, "expected name after 'as'");
+            name = PREV;
+        }
+        emitStoreName(name->start, name->length);
+    } while (match(T_COMMA));
+    if (paren) consume(T_RPAREN, "expected ')'");
+    emitByte(OP_POP);
+}
+
+static void raiseStatement(void) {
+    if (atStmtEnd()) emitByte(OP_NIL);   /* re-raise current exception */
+    else expression();
+    emitByte(OP_RAISE);
+}
+
+static void assertStatement(void) {
+    expression();
+    int ok = emitJump(OP_JUMP_IF_TRUE);
+    emitByte(OP_POP);
+    emitByte(OP_GET_GLOBAL);
+    emitShort(nameConstant("AssertionError", 14));
+    if (match(T_COMMA)) {
+        expression();
+        emitBytes(OP_CALL, 1);
+    } else {
+        emitBytes(OP_CALL, 0);
+    }
+    emitByte(OP_RAISE);
+    patchJump(ok);
+    emitByte(OP_POP);
+}
+
+static void delStatement(void) {
+    do {
+        int start = P.pos;
+        int end = start;
+        int depth = 0;
+        for (;;) {
+            TokenType t = tok(end)->type;
+            if (t == T_EOF) break;
+            if (depth == 0 && (t == T_COMMA || t == T_NEWLINE || t == T_SEMICOLON)) break;
+            if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+            if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+            end++;
+        }
+        if (end - start == 1 && tok(start)->type == T_NAME) {
+            emitByte(OP_NIL);
+            emitStoreName(tok(start)->start, tok(start)->length);
+            P.pos = end;
+        } else if (tok(end - 1)->type == T_RBRACKET) {
+            int open = -1, d = 0;
+            for (int i = end - 1; i >= start; i--) {
+                TokenType t = tok(i)->type;
+                if (t == T_RBRACKET || t == T_RPAREN || t == T_RBRACE) d++;
+                if (t == T_LBRACKET || t == T_LPAREN || t == T_LBRACE) {
+                    d--;
+                    if (d == 0) { open = i; break; }
+                }
+            }
+            if (open <= start) errorAt(tok(start), "invalid 'del' target");
+            TokenType saved = tok(open)->type;
+            tok(open)->type = T_EOF;
+            P.pos = start;
+            parsePrecedence(PREC_CALL);
+            tok(open)->type = saved;
+            P.pos = open + 1;
+            expression();
+            consume(T_RBRACKET, "expected ']'");
+            emitByte(OP_DEL_INDEX);
+        } else {
+            errorAt(tok(start), "can only delete names and items");
+        }
+    } while (match(T_COMMA));
+}
+
+static void simpleStatement(void) {
+    if (match(T_PASS)) return;
+    if (match(T_BREAK)) { breakStatement(); return; }
+    if (match(T_CONTINUE)) { continueStatement(); return; }
+    if (match(T_RETURN)) { returnStatement(); return; }
+    if (match(T_RAISE)) { raiseStatement(); return; }
+    if (match(T_IMPORT)) { importStatement(); return; }
+    if (match(T_FROM)) { fromImportStatement(); return; }
+    if (match(T_ASSERT)) { assertStatement(); return; }
+    if (match(T_DEL)) { delStatement(); return; }
+    if (match(T_GLOBAL) || match(T_NONLOCAL)) {
+        /* handled by the function pre-scan */
+        do { consume(T_NAME, "expected name"); } while (match(T_COMMA));
+        return;
+    }
+    expressionOrAssignment();
+}
+
+static void simpleStatements(void) {
+    simpleStatement();
+    while (match(T_SEMICOLON)) {
+        if (check(T_NEWLINE) || check(T_EOF)) break;
+        simpleStatement();
+    }
+    if (!match(T_NEWLINE) && !check(T_EOF) && !check(T_DEDENT)) errorAtCurrent("expected end of statement");
+}
+
+static void block(void) {
+    consume(T_COLON, "expected ':'");
+    if (match(T_NEWLINE)) {
+        if (!match(T_INDENT)) errorAtCurrent("expected an indented block");
+        while (!check(T_DEDENT) && !check(T_EOF)) {
+            if (match(T_NEWLINE)) continue;
+            statement();
+        }
+        match(T_DEDENT);
+        return;
+    }
+    simpleStatements();
+}
+
+static void ifStatement(void) {
+    expression();
+    int thenJump = emitJump(OP_POP_JUMP_IF_FALSE);
+    block();
+    int endJumps[256];
+    int ne = 0;
+    while (check(T_ELIF) || check(T_ELSE)) {
+        if (ne < 256) endJumps[ne++] = emitJump(OP_JUMP);
+        patchJump(thenJump);
+        thenJump = -1;
+        if (match(T_ELIF)) {
+            expression();
+            thenJump = emitJump(OP_POP_JUMP_IF_FALSE);
+            block();
+        } else {
+            advance();
+            block();
+            break;
+        }
+    }
+    if (thenJump >= 0) patchJump(thenJump);
+    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+}
+
+static void beginLoop(Loop* loop, int start) {
+    loop->enclosing = current->loop;
+    loop->start = start;
+    loop->breakCount = 0;
+    loop->tryDepth = current->tryDepth;
+    current->loop = loop;
+}
+
+
+static void whileStatement(void) {
+    int loopStart = chunk()->count;
+    expression();
+    int exitJump = emitJump(OP_POP_JUMP_IF_FALSE);
+    Loop loop;
+    beginLoop(&loop, loopStart);
+    loop.tempsAtBreak = current->temps;
+    loop.tempsAtContinue = current->temps;
+    block();
+    emitLoop(loopStart);
+    patchJump(exitJump);
+    current->loop = loop.enclosing;
+    if (match(T_ELSE)) block();
+    for (int i = 0; i < loop.breakCount; i++) patchJump(loop.breakJumps[i]);
+}
+
+static void forStatement(void) {
+    int targetStart = P.pos;
+    int depth = 0;
+    while (!(depth == 0 && check(T_IN))) {
+        if (check(T_EOF) || check(T_NEWLINE)) errorAtCurrent("expected 'in' in for loop");
+        TokenType t = CUR->type;
+        if (t == T_LPAREN || t == T_LBRACKET) depth++;
+        if (t == T_RPAREN || t == T_RBRACKET) depth--;
+        advance();
+    }
+    int targetEnd = P.pos;
+    advance();
+    exprList();
+    emitByte(OP_GET_ITER);
+    int tempsBefore = current->temps;
+    current->temps++;
+    int loopStart = chunk()->count;
+    int exitJump = emitJump(OP_FOR_ITER);
+    int after = P.pos;
+    compileStoreTarget(targetStart, targetEnd);
+    P.pos = after;
+
+    Loop loop;
+    beginLoop(&loop, loopStart);
+    loop.tempsAtBreak = tempsBefore;
+    loop.tempsAtContinue = current->temps;
+    block();
+    emitLoop(loopStart);
+    patchJump(exitJump);
+    current->temps--;
+    current->loop = loop.enclosing;
+    if (match(T_ELSE)) block();
+    for (int i = 0; i < loop.breakCount; i++) patchJump(loop.breakJumps[i]);
+}
+
+static void tryStatement(void) {
+    /* find out whether there is a finally clause at this level */
+    bool hasFinally = false;
+    {
+        int i = P.pos;
+        int end = bodyEnd(i + 1);
+        i = end;
+        for (;;) {
+            TokenType t = tok(i)->type;
+            if (t == T_EXCEPT || t == T_ELSE) {
+                int j = i;
+                int d = 0;
+                while (!(d == 0 && tok(j)->type == T_COLON)) {
+                    TokenType tt = tok(j)->type;
+                    if (tt == T_EOF) break;
+                    if (tt == T_LPAREN || tt == T_LBRACKET) d++;
+                    if (tt == T_RPAREN || tt == T_RBRACKET) d--;
+                    j++;
+                }
+                i = bodyEnd(j + 1);
+                continue;
+            }
+            if (t == T_FINALLY) hasFinally = true;
+            break;
+        }
+    }
+
+    int finTry = -1;
+    if (hasFinally) {
+        finTry = emitJump(OP_TRY);
+        current->tryDepth++;
+    }
+    int tryJump = emitJump(OP_TRY);
+    current->tryDepth++;
+    block();
+    emitByte(OP_END_TRY);
+    current->tryDepth--;
+
+    int hasExcept = check(T_EXCEPT);
+    int toElse = emitJump(OP_JUMP);
+    patchJump(tryJump);
+
+    int endJumps[64];
+    int ne = 0;
+    bool catchAll = false;
+    if (hasExcept) {
+        while (match(T_EXCEPT)) {
+            int next = -1;
+            if (!check(T_COLON) && !check(T_AS)) {
+                expression();
+                emitByte(OP_EXC_MATCH);
+                next = emitJump(OP_POP_JUMP_IF_FALSE);
+            } else {
+                catchAll = true;
+            }
+            if (match(T_AS)) {
+                consume(T_NAME, "expected name after 'as'");
+                Token* n = PREV;
+                emitByte(OP_DUP);
+                emitStoreName(n->start, n->length);
+            }
+            emitByte(OP_POP);
+            block();
+            if (ne < 64) endJumps[ne++] = emitJump(OP_JUMP);
+            if (next >= 0) patchJump(next);
+        }
+    }
+    if (!catchAll) emitByte(OP_RAISE);   /* no handler matched: re-raise */
+    patchJump(toElse);
+    if (match(T_ELSE)) block();
+    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+
+    if (hasFinally) {
+        consume(T_FINALLY, "expected 'finally'");
+        emitByte(OP_END_TRY);
+        current->tryDepth--;
+        int finStart = P.pos;
+        block();
+        int over = emitJump(OP_JUMP);
+        patchJump(finTry);
+        /* exceptional path: exception on stack, run finally then re-raise */
+        int after = P.pos;
+        P.pos = finStart;
+        current->temps++;
+        block();
+        current->temps--;
+        P.pos = after;
+        emitByte(OP_RAISE);
+        patchJump(over);
+    } else if (!hasExcept) {
+        errorAtCurrent("'try' needs 'except' or 'finally'");
+    }
+}
+
+static void matchStatement(void) {
+    exprList();
+    current->temps++;
+    consume(T_COLON, "expected ':' after match subject");
+    consume(T_NEWLINE, "expected newline after 'match ...:'");
+    if (!match(T_INDENT)) errorAtCurrent("expected indented 'case' blocks");
+    int endJumps[256];
+    int ne = 0;
+    while (!check(T_DEDENT) && !check(T_EOF)) {
+        if (match(T_NEWLINE)) continue;
+        consume(T_CASE, "expected 'case'");
+        int nextCase = -1;
+        if (check(T_NAME) && tokEq(CUR, "_") && (checkAt(1, T_COLON) || checkAt(1, T_IF))) {
+            advance();
+        } else {
+            int okJumps[64];
+            int nok = 0;
+            for (;;) {
+                emitByte(OP_DUP);
+                parsePrecedence(PREC_BOR + 1);
+                emitByte(OP_EQ);
+                if (match(T_COMMA) || match(T_PIPE)) {
+                    if (nok < 64) okJumps[nok++] = emitJump(OP_JUMP_IF_TRUE);
+                    emitByte(OP_POP);
+                    continue;
+                }
+                break;
+            }
+            for (int i = 0; i < nok; i++) patchJump(okJumps[i]);
+            nextCase = emitJump(OP_POP_JUMP_IF_FALSE);
+        }
+        int guardJump = -1;
+        if (match(T_IF)) {
+            expression();
+            guardJump = emitJump(OP_POP_JUMP_IF_FALSE);
+        }
+        block();
+        if (ne < 256) endJumps[ne++] = emitJump(OP_JUMP);
+        if (nextCase >= 0) patchJump(nextCase);
+        if (guardJump >= 0) patchJump(guardJump);
+    }
+    match(T_DEDENT);
+    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+    emitByte(OP_POP);
+    current->temps--;
+}
+
+static void function(FunctionType type, Token* name) {
+    Compiler c;
+    initCompiler(&c, type, name->start, name->length);
+    vm_pushRoot(OBJ_VAL(c.function));
+    ParamInfo info;
+    consume(T_LPAREN, "expected '(' after function name");
+    parameters(&info, T_RPAREN, type == TYPE_METHOD || type == TYPE_INIT);
+    consume(T_RPAREN, "expected ')' after parameters");
+    if (match(T_ARROW)) skipExpression();   /* return annotation (ignored) */
+    if (!check(T_COLON)) errorAtCurrent("expected ':' after function signature");
+    prescanBody(P.pos + 1);
+    block();
+    ObjFunction* f = endCompiler();
+    emitClosure(f, &c, &info);
+    vm_popRoot();
+}
+
+static int decorators(void) {
+    int n = 0;
+    while (match(T_AT)) {
+        expression();
+        consume(T_NEWLINE, "expected newline after decorator");
+        n++;
+    }
+    return n;
+}
+
+static void applyDecorators(int n) {
+    for (int i = 0; i < n; i++) emitBytes(OP_CALL, 1);
+}
+
+static void defStatement(int decoCount) {
+    consume(T_NAME, "expected function name");
+    Token* name = PREV;
+    function(TYPE_FUNCTION, name);
+    applyDecorators(decoCount);
+    emitStoreName(name->start, name->length);
+}
+
+static void classStatement(int decoCount) {
+    consume(T_NAME, "expected class name");
+    Token* name = PREV;
+    emitByte(OP_CLASS);
+    emitShort(tokenConstant(name));
+    if (match(T_LPAREN)) {
+        if (!check(T_RPAREN)) {
+            expression();
+            emitByte(OP_INHERIT);
+        }
+        consume(T_RPAREN, "expected ')' after base class");
+    }
+    consume(T_COLON, "expected ':' after class header");
+    current->temps++;
+    if (match(T_NEWLINE)) {
+        if (!match(T_INDENT)) errorAtCurrent("expected an indented class body");
+        while (!check(T_DEDENT) && !check(T_EOF)) {
+            if (match(T_NEWLINE)) continue;
+            int deco = decorators();
+            if (match(T_DEF)) {
+                consume(T_NAME, "expected method name");
+                Token* m = PREV;
+                bool isInit = tokEq(m, "__init__");
+                function(isInit ? TYPE_INIT : TYPE_METHOD, m);
+                applyDecorators(deco);
+                emitByte(OP_METHOD);
+                emitShort(tokenConstant(m));
+            } else if (deco > 0) {
+                errorAtCurrent("decorators in a class body must be followed by 'def'");
+            } else if (match(T_PASS)) {
+                consume(T_NEWLINE, "expected newline");
+            } else if (check(T_STRING) && (checkAt(1, T_NEWLINE))) {
+                advance(); advance(); /* docstring */
+            } else if (check(T_NAME) && checkAt(1, T_EQ)) {
+                Token* attr = CUR;
+                advance(); advance();
+                expression();
+                emitByte(OP_METHOD);
+                emitShort(tokenConstant(attr));
+                if (!match(T_NEWLINE) && !check(T_DEDENT)) errorAtCurrent("expected newline");
+            } else {
+                errorAtCurrent("class body may only contain methods, attributes and 'pass'");
+            }
+        }
+        match(T_DEDENT);
+    } else {
+        consume(T_PASS, "expected class body");
+        match(T_NEWLINE);
+    }
+    current->temps--;
+    applyDecorators(decoCount);
+    emitStoreName(name->start, name->length);
+}
+
+static void statement(void) {
+    switch (CUR->type) {
+        case T_IF: advance(); ifStatement(); return;
+        case T_WHILE: advance(); whileStatement(); return;
+        case T_FOR: advance(); forStatement(); return;
+        case T_TRY: advance(); tryStatement(); return;
+        case T_MATCH:
+            /* 'match' is a soft keyword: treat as statement only if followed by expression and ':' */
+            advance();
+            matchStatement();
+            return;
+        case T_DEF: advance(); defStatement(0); return;
+        case T_CLASS: advance(); classStatement(0); return;
+        case T_AT: {
+            int n = decorators();
+            if (match(T_DEF)) defStatement(n);
+            else if (match(T_CLASS)) classStatement(n);
+            else errorAtCurrent("expected 'def' or 'class' after decorator");
+            return;
+        }
+        case T_INDENT: errorAtCurrent("unexpected indentation"); return;
+        default: simpleStatements();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Entry                                                               */
+/* ------------------------------------------------------------------ */
+
+static void freeSubSources(void) {
+    for (int i = 0; i < subCount; i++) {
+        free(subSources[i].src);
+        freeTokens(&subSources[i].toks);
+    }
+    free(subSources);
+    subSources = NULL;
+    subCount = subCap = 0;
+}
+
+ObjFunction* compile(const char* source, const char* path, ObjModule* module, bool repl) {
+    if (!rulesReady) initRules();
+    TokenList list;
+    tokenize(source, &list, 1);
+
+    for (int i = 0; i < importCount; i++) free(importNames[i]);
+    importCount = 0;
+
+    P.toks = list.tokens;
+    P.count = list.count;
+    P.pos = 0;
+    P.path = path;
+    P.repl = repl;
+    compilingModule = module;
+
+    Compiler* saved = current;
+    current = NULL;
+    Compiler c;
+    int savedRoots = vm.tempRootCount;
+    if (setjmp(P.onError) != 0) {
+        vm.tempRootCount = savedRoots;
+        current = saved;
+        compilingModule = NULL;
+        freeSubSources();
+        freeTokens(&list);
+        return NULL;
+    }
+    initCompiler(&c, TYPE_SCRIPT, "<module>", 8);
+    if (CUR->type == T_ERROR) errorAtCurrent("");
+    while (!check(T_EOF)) {
+        if (match(T_NEWLINE)) continue;
+        statement();
+    }
+    ObjFunction* f = endCompiler();
+    current = saved;
+    compilingModule = NULL;
+    freeSubSources();
+    freeTokens(&list);
+    return f;
+}
+
+void markCompilerRoots(void) {
+    for (Compiler* c = current; c != NULL; c = c->enclosing) markObject((Obj*)c->function);
+    markObject((Obj*)compilingModule);
+}
+
+int compilerImportCount(void) { return importCount; }
+const char* compilerImportName(int i) { return importNames[i]; }

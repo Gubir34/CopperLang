@@ -1,0 +1,318 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "platform.h"
+
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+  #include <conio.h>
+  #include <direct.h>
+  #include <io.h>
+  #include <sys/stat.h>
+#else
+  #include <dirent.h>
+  #include <poll.h>
+  #include <sys/ioctl.h>
+  #include <sys/stat.h>
+  #include <sys/time.h>
+  #include <termios.h>
+  #include <unistd.h>
+  #ifdef __APPLE__
+    #include <mach-o/dyld.h>
+  #endif
+#endif
+
+char* platform_readFile(const char* path, size_t* outSize) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char* buf = (char*)malloc((size_t)size + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (outSize) *outSize = n;
+    return buf;
+}
+
+bool platform_writeFile(const char* path, const char* data, size_t size, bool append) {
+    FILE* f = fopen(path, append ? "ab" : "wb");
+    if (!f) return false;
+    size_t n = fwrite(data, 1, size, f);
+    fclose(f);
+    return n == size;
+}
+
+bool platform_fileExists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+bool platform_isDir(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+#ifdef _WIN32
+    return (st.st_mode & _S_IFDIR) != 0;
+#else
+    return S_ISDIR(st.st_mode);
+#endif
+}
+
+bool platform_listDir(const char* path, void (*cb)(const char*, void*), void* ud) {
+#ifdef _WIN32
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof pattern, "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) cb(fd.cFileName, ud);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return true;
+#else
+    DIR* d = opendir(path);
+    if (!d) return false;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) cb(e->d_name, ud);
+    }
+    closedir(d);
+    return true;
+#endif
+}
+
+bool platform_mkdir(const char* path) {
+#ifdef _WIN32
+    return _mkdir(path) == 0;
+#else
+    return mkdir(path, 0755) == 0;
+#endif
+}
+
+bool platform_remove(const char* path) {
+    if (platform_isDir(path)) {
+#ifdef _WIN32
+        return _rmdir(path) == 0;
+#else
+        return rmdir(path) == 0;
+#endif
+    }
+    return remove(path) == 0;
+}
+
+char* platform_exePath(void) {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return NULL;
+    char* r = (char*)malloc(n + 1);
+    memcpy(r, buf, n + 1);
+    return r;
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(NULL, &size);
+    char* buf = (char*)malloc(size + 1);
+    if (_NSGetExecutablePath(buf, &size) != 0) { free(buf); return NULL; }
+    char* real = realpath(buf, NULL);
+    free(buf);
+    return real;
+#elif defined(__linux__)
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return NULL;
+    buf[n] = '\0';
+    char* r = (char*)malloc(n + 1);
+    memcpy(r, buf, n + 1);
+    return r;
+#else
+    return NULL;
+#endif
+}
+
+char* platform_dirname(const char* path) {
+    const char* slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char* bs = strrchr(path, '\\');
+    if (!slash || (bs && bs > slash)) slash = bs;
+#endif
+    if (!slash) {
+        char* r = (char*)malloc(2);
+        strcpy(r, ".");
+        return r;
+    }
+    size_t n = (size_t)(slash - path);
+    if (n == 0) n = 1;
+    char* r = (char*)malloc(n + 1);
+    memcpy(r, path, n);
+    r[n] = '\0';
+    return r;
+}
+
+bool platform_makeExecutable(const char* path) {
+#ifdef _WIN32
+    (void)path;
+    return true;
+#else
+    return chmod(path, 0755) == 0;
+#endif
+}
+
+double platform_time(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long t = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (double)(t - 116444736000000000ULL) / 1e7;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + tv.tv_usec / 1e6;
+#endif
+}
+
+double platform_clock(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+#endif
+}
+
+void platform_sleep(double seconds) {
+    if (seconds <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)(seconds * 1000));
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)seconds;
+    ts.tv_nsec = (long)((seconds - (double)ts.tv_sec) * 1e9);
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* ---------------- terminal ---------------- */
+
+void platform_enableAnsi(void) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) SetConsoleMode(h, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+#endif
+}
+
+bool platform_termSize(int* cols, int* rows) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) { *cols = 80; *rows = 24; return false; }
+    *cols = info.srWindow.Right - info.srWindow.Left + 1;
+    *rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+    return true;
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        *cols = ws.ws_col;
+        *rows = ws.ws_row;
+        return true;
+    }
+    *cols = 80;
+    *rows = 24;
+    return false;
+#endif
+}
+
+#ifndef _WIN32
+static struct termios origTermios;
+static bool rawEnabled = false;
+#else
+static DWORD origInMode = 0;
+static bool rawEnabled = false;
+#endif
+
+void platform_rawMode(bool enable) {
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (enable && !rawEnabled) {
+        GetConsoleMode(in, &origInMode);
+        SetConsoleMode(in, (origInMode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) | 0x0200 /* VT input */);
+        rawEnabled = true;
+    } else if (!enable && rawEnabled) {
+        SetConsoleMode(in, origInMode);
+        rawEnabled = false;
+    }
+#else
+    if (enable && !rawEnabled) {
+        if (tcgetattr(STDIN_FILENO, &origTermios) != 0) return;
+        struct termios raw = origTermios;
+        raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+        raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+        raw.c_cflag |= CS8;
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+        rawEnabled = true;
+    } else if (!enable && rawEnabled) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &origTermios);
+        rawEnabled = false;
+    }
+#endif
+}
+
+int platform_readByte(int timeoutMs) {
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD wait = timeoutMs < 0 ? INFINITE : (DWORD)timeoutMs;
+    for (;;) {
+        if (WaitForSingleObject(in, wait) != WAIT_OBJECT_0) return -1;
+        char c;
+        DWORD n = 0;
+        INPUT_RECORD rec;
+        DWORD peeked = 0;
+        if (PeekConsoleInputA(in, &rec, 1, &peeked) && peeked > 0 && rec.EventType != KEY_EVENT) {
+            ReadConsoleInputA(in, &rec, 1, &peeked);  /* discard non-key events */
+            continue;
+        }
+        if (PeekConsoleInputA(in, &rec, 1, &peeked) && peeked > 0 && rec.EventType == KEY_EVENT && !rec.Event.KeyEvent.bKeyDown) {
+            ReadConsoleInputA(in, &rec, 1, &peeked);
+            continue;
+        }
+        if (!ReadFile(in, &c, 1, &n, NULL) || n == 0) return -1;
+        return (unsigned char)c;
+    }
+#else
+    struct pollfd p;
+    p.fd = STDIN_FILENO;
+    p.events = POLLIN;
+    int r = poll(&p, 1, timeoutMs);
+    if (r <= 0) return -1;
+    unsigned char c;
+    if (read(STDIN_FILENO, &c, 1) != 1) return -1;
+    return c;
+#endif
+}
+
+int platform_system(const char* cmd) {
+    fflush(stdout);
+    return system(cmd);
+}

@@ -1,0 +1,83 @@
+print("Merhaba, CopperLang!")
+x = 10
+y = 3
+print(x + y, x - y, x * y, x / y, x // y, x % y, x ** y)
+print(-7 // 2, -7 % 2, 2 ** 100)
+isim = "Dünya"
+print(f"Selam {isim}! uzunluk={len(isim)} {x * 2:>6} {3.14159:.2f}")
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+print([fib(i) for i in range(15)])
+
+def counter():
+    count = 0
+    def inc():
+        nonlocal count
+        count += 1
+        return count
+    return inc
+
+c = counter()
+c(); c()
+print("counter:", c())
+
+class Hayvan:
+    def __init__(self, ad, ses="..."):
+        self.ad = ad
+        self.ses = ses
+    def konuş(self):
+        return f"{self.ad} diyor ki: {self.ses}"
+    def __str__(self):
+        return f"<Hayvan {self.ad}>"
+
+class Kedi(Hayvan):
+    def __init__(self, ad):
+        super().__init__(ad, "miyav")
+    def konuş(self):
+        return super().konuş() + "!!"
+
+k = Kedi("Tekir")
+print(k.konuş())
+print(k, [k])
+
+d = {"a": 1, "b": 2}
+d["c"] = 3
+for key, val in d.items():
+    print(key, "=>", val)
+print(d, len(d), "a" in d)
+
+try:
+    print(1 / 0)
+except ZeroDivisionError as e:
+    print("yakalandı:", e)
+finally:
+    print("finally çalıştı")
+
+kare = fn(x) => x * x
+print(list(map(kare, [1, 2, 3])), sorted([3, 1, 2], reverse=true))
+a, b = 1, 2
+a, b = b, a
+print(a, b)
+print("abc"[::-1], [1,2,3,4,5][1:4], "çğüşö".upper())
+s = 0
+i = 0
+while true:
+    i += 1
+    if i % 2 == 0:
+        continue
+    if i > 10:
+        break
+    s += i
+print("toplam", s)
+print(1 < 2 < 3, 3 > 2 > 5, "x" if s > 5 else "y")
+match s:
+    case 1, 2:
+        print("küçük")
+    case 25:
+        print("yirmi beş")
+    case _:
+        print("başka")
