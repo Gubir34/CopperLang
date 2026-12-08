@@ -1,0 +1,4 @@
+* text=auto
+*.cppr text eol=lf
+*.out text eol=lf
+*.sh text eol=lf

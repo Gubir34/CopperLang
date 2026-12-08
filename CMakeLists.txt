@@ -48,6 +48,13 @@ endif()
 
 set(COPPER_GUI_PLUGIN OFF)
 if(COPPER_HAS_GUI)
+  # libui-ng is C++ on Windows and Objective-C on macOS; enable them here so the
+  # executable can be linked with them too
+  if(WIN32)
+    enable_language(CXX)
+  elseif(APPLE)
+    enable_language(OBJC)
+  endif()
   add_subdirectory(third_party/libui-ng)
   if(WIN32 OR APPLE)
     # the native toolkit is always present: link the gui module in
@@ -84,6 +91,14 @@ else()
 endif()
 if(MSVC)
   target_compile_options(copper PRIVATE /utf-8)
+endif()
+if(WIN32 AND COPPER_HAS_GUI)
+  # libui-ng is C++ on Windows: link with the C++ driver
+  set_target_properties(copper PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+if(MINGW)
+  # don't require shipping the MinGW runtime DLLs next to copper.exe
+  target_link_options(copper PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 if(WIN32)
   # Common Controls v6 manifest, required by libui-ng's static build

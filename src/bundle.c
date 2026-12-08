@@ -549,6 +549,17 @@ int build_command(int argc, char** argv, const char* exePath) {
     }
 
     char* outName = out ? NULL : defaultOutputName(src);
+#ifdef _WIN32
+    if (out) {   /* Windows only runs executables with an .exe extension */
+        size_t n = strlen(out);
+        if (n < 4 || _stricmp(out + n - 4, ".exe") != 0) {
+            outName = (char*)malloc(n + 5);
+            memcpy(outName, out, n);
+            memcpy(outName + n, ".exe", 5);
+            out = NULL;
+        }
+    }
+#endif
     const char* target = out ? out : outName;
     bool ok;
     if (native) {

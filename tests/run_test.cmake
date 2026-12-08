@@ -6,7 +6,9 @@ execute_process(COMMAND ${COPPER} ${TEST}
                 OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE code)
 set(actual "${out}${err}")
 string(REPLACE "${dir}/" "" actual "${actual}")
+string(REPLACE "\r\n" "\n" actual "${actual}")   # Windows text-mode stdout
 file(READ ${dir}/${name}.out expected)
+string(REPLACE "\r\n" "\n" expected "${expected}")
 if(NOT actual STREQUAL expected)
   file(WRITE ${dir}/${name}.actual "${actual}")
   message(FATAL_ERROR "output mismatch for ${name} (see ${name}.actual)")

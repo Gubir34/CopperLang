@@ -1,0 +1,25 @@
+# CI smoke test for the gui module: builds widgets, draws, closes itself.
+import gui
+
+win = gui.Window("CI smoke", 320, 240)
+label = gui.Label("hello")
+entry = gui.Entry(text="copper")
+draws = [0]
+def draw(p):
+    draws[0] += 1
+    p.clear("white")
+    p.circle(50, 50, 20, fill="copper")
+    p.text(10, 10, "ok", color="black")
+canvas = gui.Canvas(on_draw=draw)
+box = gui.VBox(label, entry)
+box.add(canvas, stretch=true)
+win.child = box
+
+def check():
+    label.text = entry.text + "!"
+    assert label.text == "copper!", label.text
+    print("gui ok, widgets work")
+    win.close()
+gui.later(1500, check)
+gui.run()
+print("loop ended")
