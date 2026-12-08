@@ -47,6 +47,9 @@ typedef struct {
     Table dictMethods;
     ObjString* initString;
     ObjString* mainString;
+    ObjString* fgetString;
+    ObjString* fsetString;
+    ObjClass* propertyClass;
     ObjUpvalue* openUpvalues;
 
     /* exceptions */
@@ -121,6 +124,10 @@ bool vm_equals(Value a, Value b, bool* out);
 
 void defineNative(Table* table, const char* name, NativeFn fn, int minArgs, int maxArgs);
 void defineValue(Table* table, const char* name, Value value);
+bool vm_isProperty(Value v);
+void vm_classSetMember(ObjClass* k, ObjString* name, Value value);
+/* defines a property on a native class; setter may be NULL (read-only) */
+void defineProperty(ObjClass* k, const char* name, NativeFn getter, NativeFn setter);
 ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super);
 
 /* modules */

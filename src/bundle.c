@@ -41,7 +41,7 @@ void serializeFunction(void* sbv, ObjFunction* f) {
     putStr(sb, f->name);
     putI32(sb, f->arity);
     putI32(sb, f->numDefaults);
-    putU8(sb, f->hasRest ? 1 : 0);
+    putU8(sb, (uint8_t)((f->hasRest ? 1 : 0) | (f->isMethod ? 2 : 0)));
     putI32(sb, f->upvalueCount);
     int np = f->arity + (f->hasRest ? 1 : 0);
     putI32(sb, np);
@@ -131,7 +131,9 @@ static ObjFunction* readFunction(Reader* r, ObjModule* module) {
     f->name = getStr(r);
     f->arity = getI32(r);
     f->numDefaults = getI32(r);
-    f->hasRest = getU8(r) != 0;
+    uint8_t flags = getU8(r);
+    f->hasRest = (flags & 1) != 0;
+    f->isMethod = (flags & 2) != 0;
     f->upvalueCount = getI32(r);
     int np = getI32(r);
     if (r->bad || np < 0 || np > MAX_ARGS + 1) { vm_pop(); r->bad = true; return NULL; }

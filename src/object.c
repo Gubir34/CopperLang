@@ -80,6 +80,7 @@ ObjFunction* newFunction(ObjModule* module) {
     f->arity = 0;
     f->numDefaults = 0;
     f->hasRest = false;
+    f->isMethod = false;
     f->upvalueCount = 0;
     f->name = NULL;
     f->paramNames = NULL;
@@ -126,6 +127,7 @@ ObjClass* newClass(ObjString* name) {
     vm_popRoot();
     k->name = name;
     k->superclass = NULL;
+    k->hasProperties = false;
     initTable(&k->methods);
     return k;
 }

@@ -251,6 +251,7 @@ static void initCompiler(Compiler* c, FunctionType type, const char* name, int n
     Local* local = &c->locals[c->localCount++];
     local->captured = false;
     if (type == TYPE_METHOD || type == TYPE_INIT) {
+        c->function->isMethod = true;
         local->name = "self";
         local->length = 4;
     } else {
@@ -780,6 +781,30 @@ static void literal(void) {
 /* Expressions                                                         */
 /* ------------------------------------------------------------------ */
 
+/* Class body namespace: names defined earlier in a class body are read from the class
+   object (which stays in a fixed stack slot while the body runs), like Python. */
+typedef struct {
+    Compiler* owner;
+    int slot;
+    Token** members;
+    int count;
+} ClassCtx;
+static ClassCtx classCtx = {NULL, 0, NULL, 0};
+
+static bool loadClassMember(Token* name) {
+    if (classCtx.owner != current) return false;
+    for (int i = classCtx.count - 1; i >= 0; i--) {
+        Token* m = classCtx.members[i];
+        if (m->length == name->length && memcmp(m->start, name->start, (size_t)name->length) == 0) {
+            emitBytes(OP_GET_LOCAL, (uint8_t)classCtx.slot);
+            emitByte(OP_GET_ATTR);
+            emitShort(tokenConstant(name));
+            return true;
+        }
+    }
+    return false;
+}
+
 static void variable(void) {
     Token* name = PREV;
     if (tokEq(name, "super") && check(T_LPAREN) && checkAt(1, T_RPAREN) && checkAt(2, T_DOT)) {
@@ -795,6 +820,7 @@ static void variable(void) {
         emitShort(tokenConstant(m));
         return;
     }
+    if (loadClassMember(name)) return;
     emitLoadName(name->start, name->length);
 }
 
@@ -2088,12 +2114,22 @@ static void classStatement(int decoCount) {
     current->temps++;
     if (match(T_NEWLINE)) {
         if (!match(T_INDENT)) errorAtCurrent("expected an indented class body");
+        Token* members[256];
+        int memberCount = 0;
+        ClassCtx savedCtx = classCtx;
+        int slot = current->localCount + current->temps - 1;
+        classCtx.owner = slot < 256 ? current : NULL;
+        classCtx.slot = slot;
+        classCtx.members = members;
+        classCtx.count = 0;
         while (!check(T_DEDENT) && !check(T_EOF)) {
             if (match(T_NEWLINE)) continue;
+            classCtx.count = memberCount;
             int deco = decorators();
             if (match(T_DEF)) {
                 consume(T_NAME, "expected method name");
                 Token* m = PREV;
+                if (memberCount < 256) members[memberCount++] = m;
                 bool isInit = tokEq(m, "__init__");
                 function(isInit ? TYPE_INIT : TYPE_METHOD, m);
                 applyDecorators(deco);
@@ -2107,6 +2143,7 @@ static void classStatement(int decoCount) {
                 advance(); advance(); /* docstring */
             } else if (check(T_NAME) && checkAt(1, T_EQ)) {
                 Token* attr = CUR;
+                if (memberCount < 256) members[memberCount++] = attr;
                 advance(); advance();
                 expression();
                 emitByte(OP_METHOD);
@@ -2116,6 +2153,7 @@ static void classStatement(int decoCount) {
                 errorAtCurrent("class body may only contain methods, attributes and 'pass'");
             }
         }
+        classCtx = savedCtx;
         match(T_DEDENT);
     } else {
         consume(T_PASS, "expected class body");
@@ -2184,7 +2222,10 @@ ObjFunction* compile(const char* source, const char* path, ObjModule* module, bo
     current = NULL;
     Compiler c;
     int savedRoots = vm.tempRootCount;
+    ClassCtx savedClassCtx = classCtx;
+    classCtx.owner = NULL;
     if (setjmp(P.onError) != 0) {
+        classCtx = savedClassCtx;
         vm.tempRootCount = savedRoots;
         current = saved;
         compilingModule = NULL;
@@ -2200,6 +2241,7 @@ ObjFunction* compile(const char* source, const char* path, ObjModule* module, bo
     }
     ObjFunction* f = endCompiler();
     current = saved;
+    classCtx = savedClassCtx;
     compilingModule = NULL;
     freeSubSources();
     freeTokens(&list);

@@ -1380,12 +1380,50 @@ NATIVE(d_copy) {
 /* registration                                                        */
 /* ------------------------------------------------------------------ */
 
+/* property(fget=nil, fset=nil): managed attributes, usable as a decorator */
+NATIVE(p_init) {
+    ObjInstance* self = AS_INSTANCE(args[0]);
+    Value fget = argc > 1 ? args[1] : NIL_VAL;
+    Value fset = argc > 2 ? args[2] : NIL_VAL;
+    Value v;
+    if (getKwarg("fget", &v)) fget = v;
+    if (getKwarg("fset", &v)) fset = v;
+    tableSetStr(&self->fields, vm.fgetString, fget);
+    tableSetStr(&self->fields, vm.fsetString, fset);
+    RETURN(NIL_VAL);
+}
+
+static bool copyProperty(Value self, Value fget, Value fset, Value* result) {
+    Value args[2] = {fget, fset};
+    return vm_call(OBJ_VAL(vm.propertyClass), 2, args, result);
+}
+
+static Value propField(Value self, ObjString* name) {
+    Value v = NIL_VAL;
+    tableGetStr(&AS_INSTANCE(self)->fields, name, &v);
+    return v;
+}
+
+NATIVE(p_setter) {
+    UNUSED;
+    return copyProperty(args[0], propField(args[0], vm.fgetString), args[1], result);
+}
+
+NATIVE(p_getter) {
+    UNUSED;
+    return copyProperty(args[0], args[1], propField(args[0], vm.fsetString), result);
+}
+
 static ObjClass* errorSub(const char* name, ObjClass* base) {
     return defineNativeClass(&vm.builtins, name, base);
 }
 
 void initBuiltins(void) {
     Table* b = &vm.builtins;
+    vm.propertyClass = defineNativeClass(b, "property", NULL);
+    defineNative(&vm.propertyClass->methods, "__init__", p_init, 1, 3);
+    defineNative(&vm.propertyClass->methods, "setter", p_setter, 2, 2);
+    defineNative(&vm.propertyClass->methods, "getter", p_getter, 2, 2);
     defineNative(b, "print", n_print, 0, -1);
     defineNative(b, "input", n_input, 0, 1);
     defineNative(b, "len", n_len, 1, 1);

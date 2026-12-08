@@ -1,0 +1,61 @@
+class Temp:
+    def __init__(self, c):
+        self._c = c
+    @property
+    def celsius(self):
+        return self._c
+    @celsius.setter
+    def celsius(self, v):
+        if v < -273.15:
+            raise ValueError("too cold")
+        self._c = v
+    @property
+    def fahrenheit(self):
+        return self._c * 9 / 5 + 32
+
+class Sub(Temp):
+    pass
+
+t = Temp(20)
+print(t.celsius, t.fahrenheit)
+t.celsius = 100
+print(t.celsius, t.fahrenheit)
+try:
+    t.fahrenheit = 3
+except AttributeError as e:
+    print("err:", e)
+try:
+    t.celsius = -500
+except ValueError as e:
+    print("err:", e)
+s = Sub(5)
+s.celsius = 7
+print(s.celsius, s.fahrenheit, type(Temp.celsius))
+class P:
+    def _get(self):
+        return 42
+    answer = property(_get)
+print(P().answer)
+x = "global"
+class A:
+    x = 1
+    y = x + 1
+    items = [x * i for i in range(3)]
+    def show(self):
+        return x
+print(A.y, A.items, A().show())
+
+def factory():
+    base = 10
+    for i in range(2):
+        class B:
+            k = base + i
+            j = k * 2
+        print(B.k, B.j)
+factory()
+
+class C:
+    def m(self):
+        return "m"
+    alias = m
+print(C().alias())

@@ -53,6 +53,7 @@ typedef struct {
     int arity;           /* number of named parameters (excluding *rest) */
     int numDefaults;     /* trailing params that have defaults */
     bool hasRest;        /* *args collects extra positionals */
+    bool isMethod;       /* defined in a class body: slot 0 is self */
     int upvalueCount;
     Chunk chunk;
     ObjString* name;
@@ -93,6 +94,7 @@ typedef struct ObjClass {
     ObjString* name;
     struct ObjClass* superclass;
     Table methods;   /* methods and class attributes */
+    bool hasProperties;  /* some method-table entry (here or inherited) is a property */
 } ObjClass;
 
 typedef void (*ForeignFree)(void* data);

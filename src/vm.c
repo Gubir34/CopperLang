@@ -281,7 +281,7 @@ static bool callValue(Value callee, int argc, ObjList* kwnames) {
         switch (OBJ_TYPE(callee)) {
             case OBJ_CLOSURE: {
                 ObjClosure* c = AS_CLOSURE(callee);
-                if (c->function->ownerClass != NULL) {
+                if (c->function->isMethod) {
                     /* unbound method call: Class.method(obj, ...) -> first arg becomes receiver */
                     int nkw = kwnames ? kwnames->items.count : 0;
                     if (argc - nkw < 1)
@@ -686,6 +686,12 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                 bool found;
                 Value m = classFindMethod(in->klass, name, &found);
                 if (found) {
+                    if (vm_isProperty(m)) {
+                        Value getter = NIL_VAL;
+                        tableGetStr(&AS_INSTANCE(m)->fields, vm.fgetString, &getter);
+                        if (IS_NIL(getter)) return vm_raise(vm.attrError, "property '%s' has no getter", name->chars);
+                        return vm_call(getter, 1, &obj, out);
+                    }
                     *out = bindIfMethod(obj, m);
                     return true;
                 }
@@ -739,13 +745,35 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
     return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", valueTypeName(obj), name->chars);
 }
 
+bool vm_isProperty(Value v) {
+    return IS_INSTANCE(v) && vm.propertyClass != NULL && AS_INSTANCE(v)->klass == vm.propertyClass;
+}
+
+void vm_classSetMember(ObjClass* k, ObjString* name, Value value) {
+    if (vm_isProperty(value)) k->hasProperties = true;
+    tableSetStr(&k->methods, name, value);
+}
+
 static bool setAttr(Value obj, ObjString* name, Value value) {
     if (IS_INSTANCE(obj)) {
-        tableSetStr(&AS_INSTANCE(obj)->fields, name, value);
+        ObjInstance* in = AS_INSTANCE(obj);
+        if (in->klass->hasProperties) {
+            bool found;
+            Value m = classFindMethod(in->klass, name, &found);
+            if (found && vm_isProperty(m)) {
+                Value setter = NIL_VAL;
+                tableGetStr(&AS_INSTANCE(m)->fields, vm.fsetString, &setter);
+                if (IS_NIL(setter)) return vm_raise(vm.attrError, "property '%s' is read-only", name->chars);
+                Value args[2] = {obj, value};
+                Value ignored;
+                return vm_call(setter, 2, args, &ignored);
+            }
+        }
+        tableSetStr(&in->fields, name, value);
         return true;
     }
     if (IS_CLASS(obj)) {
-        tableSetStr(&AS_CLASS(obj)->methods, name, value);
+        vm_classSetMember(AS_CLASS(obj), name, value);
         return true;
     }
     if (IS_MODULE(obj)) {
@@ -1851,6 +1879,7 @@ static bool run(int baseFrame) {
                     THROW();
                 }
                 AS_CLASS(peek(1))->superclass = AS_CLASS(super);
+                if (AS_CLASS(super)->hasProperties) AS_CLASS(peek(1))->hasProperties = true;
                 pop();
                 break;
             }
@@ -1860,7 +1889,16 @@ static bool run(int baseFrame) {
                 ObjClass* k = AS_CLASS(peek(1));
                 if (IS_CLOSURE(v) && AS_CLOSURE(v)->function->ownerClass == NULL)
                     AS_CLOSURE(v)->function->ownerClass = k;
-                tableSetStr(&k->methods, name, v);
+                if (vm_isProperty(v)) {
+                    /* let property accessors use super() */
+                    Table* pf = &AS_INSTANCE(v)->fields;
+                    Value acc;
+                    if (tableGetStr(pf, vm.fgetString, &acc) && IS_CLOSURE(acc) && AS_CLOSURE(acc)->function->ownerClass == NULL)
+                        AS_CLOSURE(acc)->function->ownerClass = k;
+                    if (tableGetStr(pf, vm.fsetString, &acc) && IS_CLOSURE(acc) && AS_CLOSURE(acc)->function->ownerClass == NULL)
+                        AS_CLOSURE(acc)->function->ownerClass = k;
+                }
+                vm_classSetMember(k, name, v);
                 pop();
                 break;
             }
@@ -2118,6 +2156,24 @@ void defineNative(Table* table, const char* name, NativeFn fn, int minArgs, int 
     pop();
 }
 
+void defineProperty(ObjClass* k, const char* name, NativeFn getter, NativeFn setter) {
+    ObjInstance* p = newInstance(vm.propertyClass);
+    push(OBJ_VAL(p));
+    push(OBJ_VAL(newNative(getter, name, 1, 1)));
+    tableSetStr(&p->fields, vm.fgetString, peek(0));
+    pop();
+    if (setter) {
+        push(OBJ_VAL(newNative(setter, name, 2, 2)));
+        tableSetStr(&p->fields, vm.fsetString, peek(0));
+        pop();
+    }
+    ObjString* n = cstr(name);
+    push(OBJ_VAL(n));
+    vm_classSetMember(k, n, OBJ_VAL(p));
+    pop();
+    pop();
+}
+
 void defineValue(Table* table, const char* name, Value value) {
     push(value);
     ObjString* n = cstr(name);
@@ -2132,6 +2188,7 @@ ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super) {
     push(OBJ_VAL(n));
     ObjClass* k = newClass(n);
     k->superclass = super;
+    if (super && super->hasProperties) k->hasProperties = true;
     push(OBJ_VAL(k));
     if (table) tableSetStr(table, n, OBJ_VAL(k));
     pop();
@@ -2157,6 +2214,8 @@ void initVM(int argc, char** argv) {
     vm.replMode = false;
     vm.initString = NULL;
     vm.mainString = NULL;
+    vm.fgetString = vm.fsetString = NULL;
+    vm.propertyClass = NULL;
     vm.errorClass = vm.typeError = vm.valueError = vm.indexError = vm.keyError = NULL;
     vm.zeroDivError = vm.nameError = vm.attrError = vm.ioError = vm.importError = NULL;
     vm.assertError = vm.recursionError = vm.stopIteration = NULL;
@@ -2171,6 +2230,8 @@ void initVM(int argc, char** argv) {
 
     vm.initString = cstr("__init__");
     vm.mainString = cstr("__main__");
+    vm.fgetString = cstr("fget");
+    vm.fsetString = cstr("fset");
 
     vm.argv = newList();
     for (int i = 0; i < argc; i++) listAppend(vm.argv, OBJ_VAL(cstr(argv[i])));
@@ -2188,6 +2249,8 @@ void freeVM(void) {
     freeTable(&vm.dictMethods);
     vm.initString = NULL;
     vm.mainString = NULL;
+    vm.fgetString = vm.fsetString = NULL;
+    vm.propertyClass = NULL;
     freeObjects();
     free(vm.stack);
     free(vm.mainDir);

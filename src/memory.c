@@ -175,6 +175,9 @@ static void markRoots(void) {
     markTable(&vm.dictMethods);
     markObject((Obj*)vm.initString);
     markObject((Obj*)vm.mainString);
+    markObject((Obj*)vm.fgetString);
+    markObject((Obj*)vm.fsetString);
+    markObject((Obj*)vm.propertyClass);
     markObject((Obj*)vm.argv);
     markObject((Obj*)vm.kwargs);
     markValue(vm.exception);
