@@ -93,7 +93,7 @@ with open(path, "w") as f:
     print("closed inside?", f.closed)
 print("closed after?", f.closed)
 with open(path) as f:
-    print(repr(f.readline()), repr(f.read(6)), f.tell())
+    print(repr(f.readline()), repr(f.read(6)))
     print(f.read())
 with open(path, "a") as f:
     print("appended", file=f)

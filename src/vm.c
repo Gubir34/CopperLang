@@ -761,6 +761,11 @@ static ObjString* formatSpec(Value v, ObjString* specStr) {
     return result;
 }
 
+ObjString* vm_format(Value v, ObjString* spec) {
+    if (spec == NULL || spec->length == 0) return vm_toString(v);
+    return formatSpec(v, spec);
+}
+
 /* ------------------------------------------------------------------ */
 /* Attributes                                                          */
 /* ------------------------------------------------------------------ */
@@ -768,6 +773,18 @@ static ObjString* formatSpec(Value v, ObjString* specStr) {
 static Value bindIfMethod(Value receiver, Value v) {
     if (IS_CLOSURE(v) || IS_NATIVE(v)) return OBJ_VAL(newBoundMethod(receiver, v));
     return v;
+}
+
+/* a class member wrapped by staticmethod() or classmethod(): returns the function to use when
+   the member is reached through klass (or an instance of it) */
+static bool unwrapClassMember(Value m, ObjClass* klass, Value* out) {
+    if (!IS_INSTANCE(m)) return false;
+    ObjClass* k = AS_INSTANCE(m)->klass;
+    if (k != vm.staticMethodClass && k != vm.classMethodClass) return false;
+    Value fn = NIL_VAL;
+    tableGetStr(&AS_INSTANCE(m)->fields, copyString("__func__", 8), &fn);
+    *out = k == vm.staticMethodClass ? fn : bindIfMethod(OBJ_VAL(klass), fn);
+    return true;
 }
 
 bool vm_getAttr(Value obj, ObjString* name, Value* out) {
@@ -785,6 +802,7 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                         if (IS_NIL(getter)) return vm_raise(vm.attrError, "property '%s' has no getter", name->chars);
                         return vm_call(getter, 1, &obj, out);
                     }
+                    if (unwrapClassMember(m, in->klass, out)) return true;
                     *out = bindIfMethod(obj, m);
                     return true;
                 }
@@ -798,7 +816,10 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                 ObjClass* k = AS_CLASS(obj);
                 bool found;
                 Value m = classFindMethod(k, name, &found);
-                if (found) { *out = m; return true; }
+                if (found) {
+                    if (!unwrapClassMember(m, k, out)) *out = m;
+                    return true;
+                }
                 if (strcmp(name->chars, "__name__") == 0) { *out = OBJ_VAL(k->name); return true; }
                 if (strcmp(name->chars, "__base__") == 0) {
                     *out = k->superclass ? OBJ_VAL(k->superclass) : NIL_VAL;
@@ -927,6 +948,8 @@ static const char* opSymbol(uint8_t op) {
         case OP_BAND: return "&";
         case OP_BOR: return "|";
         case OP_BXOR: return "^";
+        case OP_SHL: return "<<";
+        case OP_SHR: return ">>";
         case OP_LT: return "<";
         case OP_LE: return "<=";
         case OP_GT: return ">";
@@ -947,6 +970,8 @@ static const char* dunderFor(uint8_t op) {
         case OP_BAND: return "__and__";
         case OP_BOR: return "__or__";
         case OP_BXOR: return "__xor__";
+        case OP_SHL: return "__lshift__";
+        case OP_SHR: return "__rshift__";
         case OP_LT: return "__lt__";
         case OP_LE: return "__le__";
         case OP_GT: return "__gt__";
@@ -1065,6 +1090,20 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
             case OP_BAND: *out = INT_VAL(x & y); return true;
             case OP_BOR: *out = INT_VAL(x | y); return true;
             case OP_BXOR: *out = INT_VAL(x ^ y); return true;
+            case OP_SHL:
+                if (y < 0) return vm_raise(vm.valueError, "negative shift count");
+                if (x == 0) { *out = INT_VAL(0); return true; }
+                if (y >= 63 || x > (INT64_MAX >> y) || x < (INT64_MIN >> y)) {
+                    *out = FLOAT_VAL(ldexp((double)x, y > 2000 ? 2000 : (int)y));   /* too big: float */
+                    return true;
+                }
+                *out = INT_VAL((int64_t)((uint64_t)x << y));
+                return true;
+            case OP_SHR:
+                if (y < 0) return vm_raise(vm.valueError, "negative shift count");
+                if (y >= 63) { *out = INT_VAL(x < 0 ? -1 : 0); return true; }
+                *out = INT_VAL(x < 0 ? ~(~x >> y) : x >> y);   /* rounds down, like Python */
+                return true;
         }
     }
     if (IS_NUMBER(a) && IS_NUMBER(b)) {
@@ -1154,6 +1193,8 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
     return vm_raise(vm.typeError, "unsupported operand types for %s: '%s' and '%s'", opSymbol(op),
                     valueTypeName(a), valueTypeName(b));
 }
+
+bool vm_binaryOp(uint8_t op, Value a, Value b, Value* out) { return binaryOp(op, a, b, out); }
 
 bool vm_compare(Value a, Value b, int* out) {
     if (IS_NUMBER(a) && IS_NUMBER(b)) {
@@ -1504,6 +1545,63 @@ static bool sliceOp(Value obj, Value a, Value b, Value c, Value* out) {
         return true;
     }
     return vm_raise(vm.typeError, "'%s' object cannot be sliced", valueTypeName(obj));
+}
+
+/* xs[a:b:c] = iterable (lists only); a plain slice may change the length, an extended one may not */
+static bool setSlice(Value obj, Value a, Value b, Value c, Value value) {
+    if (!IS_LIST(obj)) return vm_raise(vm.typeError, "'%s' object does not support slice assignment", valueTypeName(obj));
+    ObjList* l = AS_LIST(obj);
+    int64_t start, stop, step;
+    if (!sliceIndices(a, b, c, l->items.count, &start, &stop, &step)) return false;
+    ObjList* src;
+    if (IS_SEQ(value)) src = AS_LIST(value);
+    else if (!vm_iterToList(value, &src)) return false;
+    vm_pushRoot(OBJ_VAL(src));
+    int n = src->items.count;
+    /* a copy: the source may be the list itself (xs[1:] = xs) */
+    Value* items = (Value*)malloc(sizeof(Value) * (size_t)(n > 0 ? n : 1));
+    memcpy(items, src->items.values, sizeof(Value) * (size_t)n);
+    if (step == 1) {
+        if (stop < start) stop = start;
+        int64_t total = start + n + (l->items.count - stop);
+        Value* nv = ALLOCATE(Value, total > 0 ? total : 1);   /* the values stay reachable through l and src */
+        memcpy(nv, l->items.values, sizeof(Value) * (size_t)start);
+        memcpy(nv + start, items, sizeof(Value) * (size_t)n);
+        memcpy(nv + start + n, l->items.values + stop, sizeof(Value) * (size_t)(l->items.count - stop));
+        FREE_ARRAY(Value, l->items.values, l->items.capacity);
+        l->items.values = nv;
+        l->items.capacity = (int)(total > 0 ? total : 1);
+        l->items.count = (int)total;
+    } else {
+        int64_t count = 0;
+        for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) count++;
+        if (count != n) {
+            free(items);
+            vm_popRoot();
+            return vm_raise(vm.valueError, "attempt to assign sequence of size %d to extended slice of size %lld", n,
+                            (long long)count);
+        }
+        int k = 0;
+        for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) l->items.values[i] = items[k++];
+    }
+    free(items);
+    vm_popRoot();
+    return true;
+}
+
+static bool delSlice(Value obj, Value a, Value b, Value c) {
+    if (!IS_LIST(obj)) return vm_raise(vm.typeError, "'%s' object does not support slice deletion", valueTypeName(obj));
+    ObjList* l = AS_LIST(obj);
+    int64_t start, stop, step;
+    if (!sliceIndices(a, b, c, l->items.count, &start, &stop, &step)) return false;
+    bool* gone = (bool*)calloc((size_t)(l->items.count > 0 ? l->items.count : 1), sizeof(bool));
+    for (int64_t i = start; step > 0 ? i < stop : i > stop; i += step) gone[i] = true;
+    int w = 0;
+    for (int i = 0; i < l->items.count; i++)
+        if (!gone[i]) l->items.values[w++] = l->items.values[i];
+    l->items.count = w;
+    free(gone);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1940,8 +2038,10 @@ static bool invokeOp(ObjString* name, int argc) {
             return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", in->klass->name->chars, name->chars);
         if (IS_CLOSURE(m)) return callClosure(AS_CLOSURE(m), argc, NULL);
         if (IS_NATIVE(m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
-        *slot = m;
-        return callValue(m, argc, NULL);
+        /* a property, static or class method, or another callable value */
+        if (!vm_getAttr(receiver, name, &v)) return false;
+        *slot = v;
+        return callValue(v, argc, NULL);
     }
     Table* methods = NULL;
     if (IS_OBJ(receiver)) {
@@ -2054,12 +2154,13 @@ static bool run(int baseFrame, bool step) {
             case OP_GET_SUPER: {
                 ObjString* name = READ_STRING();
                 ObjClass* owner = findOwnerClass();
-                if (owner == NULL || owner->superclass == NULL) {
+                if (owner == NULL) {
                     vm_raise(vm.typeError, "super(): no parent class");
                     THROW();
                 }
                 bool found;
-                Value m = classFindMethod(owner->superclass, name, &found);
+                /* every class derives from object */
+                Value m = classFindMethod(owner->superclass ? owner->superclass : vm.objectClass, name, &found);
                 if (!found) {
                     vm_raise(vm.attrError, "'super' object has no attribute '%s'", name->chars);
                     THROW();
@@ -2070,7 +2171,7 @@ static bool run(int baseFrame, bool step) {
             }
 
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_FLOORDIV:
-            case OP_MOD: case OP_POW: case OP_BAND: case OP_BOR: case OP_BXOR: {
+            case OP_MOD: case OP_POW: case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR: {
                 Value b = peek(0), a = peek(1);
                 if (IS_INT(a) && IS_INT(b)) {
                     int64_t r;
@@ -2491,6 +2592,16 @@ static bool run(int baseFrame, bool step) {
                 for (int i = before - 1; i >= 0; i--) push(l->items.values[i]);
                 vm_popRoot();
                 vm_popRoot();
+                break;
+            }
+            case OP_SET_SLICE: {
+                if (!setSlice(peek(3), peek(2), peek(1), peek(0), peek(4))) THROW();
+                vm.stackTop -= 5;
+                break;
+            }
+            case OP_DEL_SLICE: {
+                if (!delSlice(peek(3), peek(2), peek(1), peek(0))) THROW();
+                vm.stackTop -= 4;
                 break;
             }
             case OP_LIST_TO_TUPLE: {

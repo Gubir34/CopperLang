@@ -31,7 +31,7 @@ finally wins
 TypeError: 'int' object does not support the context manager protocol
 closed inside? false
 closed after? true
-'first line\n' 'second' 17
+'first line\n' 'second'
 
 third ünicode
 

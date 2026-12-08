@@ -86,7 +86,7 @@ typedef enum {
     OP_WITH_ENTER,      /* [manager] -> [exit value]: exit is bound __exit__, value is __enter__() */
     OP_WITH_EXIT_EXC,   /* [exit exc] -> [] if exit(type, exc, nil) is true, else re-raises exc */
     OP_SHL, OP_SHR,
-    OP_SET_SLICE,       /* [obj a b c value] -> [] */
+    OP_SET_SLICE,       /* [value obj a b c] -> [] */
     OP_DEL_SLICE,       /* [obj a b c] -> [] */
     OP_LIST_TO_TUPLE,   /* [list] -> [tuple] */
     OP_COUNT_

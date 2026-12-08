@@ -35,6 +35,7 @@ typedef enum {
     PREC_BOR,
     PREC_BXOR,
     PREC_BAND,
+    PREC_SHIFT,
     PREC_TERM,
     PREC_FACTOR,
     PREC_UNARY,
@@ -395,8 +396,9 @@ static int bodyEnd(int start) {
 }
 
 static bool isAugOp(TokenType t) {
-    return t == T_PLUSEQ || t == T_MINUSEQ || t == T_STAREQ || t == T_SLASHEQ ||
-           t == T_SLASHSLASHEQ || t == T_PERCENTEQ || t == T_STARSTAREQ;
+    return t == T_PLUSEQ || t == T_MINUSEQ || t == T_STAREQ || t == T_SLASHEQ || t == T_SLASHSLASHEQ ||
+           t == T_PERCENTEQ || t == T_STARSTAREQ || t == T_AMPEQ || t == T_PIPEEQ || t == T_CARETEQ ||
+           t == T_LSHIFTEQ || t == T_RSHIFTEQ;
 }
 
 static void prescanAdd(NameRef* cands, int* n, Token* t) {
@@ -493,9 +495,18 @@ static void prescanBody(int start) {
                 break;
             }
             case T_NAME: {
-                if (depth != 0 || tok(i - 1)->type == T_DOT) break;
+                if (tok(i - 1)->type == T_DOT) break;
                 TokenType nx = tok(i + 1)->type;
-                if (nx == T_EQ || isAugOp(nx)) {
+                if (nx == T_WALRUS) {
+                    prescanAdd(cands, &n, t);
+                    break;
+                }
+                if (depth != 0) break;
+                TokenType pv = tok(i - 1)->type;
+                bool stmtStart = i == start || pv == T_NEWLINE || pv == T_INDENT || pv == T_DEDENT || pv == T_SEMICOLON;
+                if (nx == T_COLON && stmtStart) {
+                    prescanAdd(cands, &n, t);   /* x: int = 0 (or a bare x: int) */
+                } else if (nx == T_EQ || isAugOp(nx)) {
                     prescanAdd(cands, &n, t);
                 } else if (nx == T_COMMA) {
                     /* tuple target? look for a top-level '=' later in the statement */
@@ -857,6 +868,14 @@ static void variable(void) {
         emitShort(tokenConstant(m));
         return;
     }
+    if (check(T_WALRUS)) {
+        /* (name := value) stores and yields the value */
+        advance();
+        expression();
+        emitByte(OP_DUP);
+        emitStoreName(name->start, name->length);
+        return;
+    }
     if (loadClassMember(name)) return;
     emitLoadName(name->start, name->length);
 }
@@ -955,6 +974,8 @@ static void binary(void) {
         case T_AMP: emitByte(OP_BAND); break;
         case T_PIPE: emitByte(OP_BOR); break;
         case T_CARET: emitByte(OP_BXOR); break;
+        case T_LSHIFT: emitByte(OP_SHL); break;
+        case T_RSHIFT: emitByte(OP_SHR); break;
         default: break;
     }
 }
@@ -1196,7 +1217,9 @@ static void indexExpr(void) {
     emitShort((uint16_t)count);
 }
 
-static void subscript(void) {
+/* what is inside [...] (CUR is the token after '['): an index, or start, stop and step of a slice
+   (nil for missing parts). Returns true for a slice. The ']' is consumed. */
+static bool indexOrSlice(void) {
     bool isSlice = false;
     if (check(T_COLON)) emitByte(OP_NIL);
     else indexExpr();
@@ -1212,7 +1235,11 @@ static void subscript(void) {
         }
     }
     consume(T_RBRACKET, "expected ']'");
-    emitByte(isSlice ? OP_SLICE : OP_GET_INDEX);
+    return isSlice;
+}
+
+static void subscript(void) {
+    emitByte(indexOrSlice() ? OP_SLICE : OP_GET_INDEX);
 }
 
 typedef enum { COMP_LIST, COMP_DICT, COMP_SET, COMP_GEN } CompKind;
@@ -1499,18 +1526,22 @@ static void grouping(void) {
     emitShort((uint16_t)count);
 }
 
-/* skip an expression's tokens (used for default parameter values) */
-static void skipExpression(void) {
+/* skip an expression's tokens (default parameter values, annotations: these also end at '=') */
+static void skipExpressionEx(bool stopAtEq) {
     int depth = 0;
     for (;;) {
         TokenType t = CUR->type;
         if (t == T_EOF) return;
-        if (depth == 0 && (t == T_COMMA || t == T_RPAREN || t == T_COLON || t == T_NEWLINE || t == T_FATARROW)) return;
+        if (depth == 0 && (t == T_COMMA || t == T_RPAREN || t == T_COLON || t == T_NEWLINE || t == T_FATARROW ||
+                           (stopAtEq && t == T_EQ)))
+            return;
         if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
         if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
         advance();
     }
 }
+
+static void skipExpression(void) { skipExpressionEx(false); }
 
 /* (a, b=1, *args, c, d=2, **kwargs); a bare * starts keyword-only parameters and / is ignored.
    Locals and paramNames follow the slot order: positional, *args, keyword-only, **kwargs. */
@@ -1550,7 +1581,7 @@ static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
             addLocal(name->start, name->length);
             names[count++] = copyString(name->start, name->length);
             vm_pushRoot(OBJ_VAL(names[count - 1]));
-            if (closer != T_COLON && match(T_COLON)) skipExpression(); /* type annotation (ignored; lambdas have none) */
+            if (closer != T_COLON && match(T_COLON)) skipExpressionEx(true); /* annotation (ignored; lambdas have none) */
             if (star || starstar) {
                 if (star) f->hasRest = true;
                 else f->hasKwargs = true;
@@ -1689,6 +1720,8 @@ static void initRules(void) {
     rules[T_AMP] = (ParseRule){NULL, binary, PREC_BAND};
     rules[T_PIPE] = (ParseRule){NULL, binary, PREC_BOR};
     rules[T_CARET] = (ParseRule){NULL, binary, PREC_BXOR};
+    rules[T_LSHIFT] = (ParseRule){NULL, binary, PREC_SHIFT};
+    rules[T_RSHIFT] = (ParseRule){NULL, binary, PREC_SHIFT};
     rules[T_EQEQ] = (ParseRule){NULL, comparison, PREC_COMPARISON};
     rules[T_NE] = (ParseRule){NULL, comparison, PREC_COMPARISON};
     rules[T_LT] = (ParseRule){NULL, comparison, PREC_COMPARISON};
@@ -1850,10 +1883,13 @@ static void storeSingle(int start, int end) {
         int close = matchingClose(last);
         if (close + 1 != end) errorAt(tok(last), "invalid assignment target");
         P.pos = last + 1;
-        indexExpr();
-        if (P.pos != close) errorAt(tok(last), "slice assignment is not supported");
-        emitByte(OP_ROT3);
-        emitByte(OP_SET_INDEX);
+        if (indexOrSlice()) {
+            emitByte(OP_SET_SLICE);   /* [value obj start stop step] */
+        } else {
+            emitByte(OP_ROT3);
+            emitByte(OP_SET_INDEX);
+        }
+        if (P.pos != close + 1) errorAt(tok(last), "invalid assignment target");
     }
     P.pos = end;
 }
@@ -1931,6 +1967,7 @@ static void expressionOrAssignment(void) {
     int eqs[64];
     int ne = 0;
     int aug = -1;
+    int annot = -1;
     int depth = 0;
     for (int i = start; i < end; i++) {
         TokenType t = tok(i)->type;
@@ -1938,7 +1975,22 @@ static void expressionOrAssignment(void) {
         else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
         else if (depth == 0 && t == T_EQ) { if (ne < 64) eqs[ne++] = i; }
         else if (depth == 0 && isAugOp(t) && aug < 0 && ne == 0) aug = i;
+        else if (depth == 0 && t == T_COLON && annot < 0 && ne == 0 && aug < 0) annot = i;
         else if (t == T_LAMBDA) i = skipLambdaParams(i);   /* 'lambda x=1: ...' defaults are not assignments */
+    }
+
+    if (annot >= 0) {
+        /* target: annotation [= value]; the annotation is not evaluated */
+        if (annot == start) errorAt(tok(annot), "expected a target before ':'");
+        if (ne > 1) errorAt(tok(eqs[1]), "an annotated assignment has a single target");
+        if (ne == 1) {
+            P.pos = eqs[0] + 1;
+            if (P.pos >= end) errorAt(tok(eqs[0]), "expected a value after '='");
+            exprList();
+            compileStoreTarget(start, annot);
+        }
+        P.pos = end;
+        return;
     }
 
     if (aug >= 0) {
@@ -1951,6 +2003,11 @@ static void expressionOrAssignment(void) {
             case T_SLASHEQ: op = OP_DIV; break;
             case T_SLASHSLASHEQ: op = OP_FLOORDIV; break;
             case T_PERCENTEQ: op = OP_MOD; break;
+            case T_AMPEQ: op = OP_BAND; break;
+            case T_PIPEEQ: op = OP_BOR; break;
+            case T_CARETEQ: op = OP_BXOR; break;
+            case T_LSHIFTEQ: op = OP_SHL; break;
+            case T_RSHIFTEQ: op = OP_SHR; break;
             default: op = OP_POW; break;
         }
         if (aug - start == 1 && tok(start)->type == T_NAME) {
@@ -2182,8 +2239,15 @@ static void fromImportStatement(void) {
 }
 
 static void raiseStatement(void) {
-    if (atStmtEnd()) emitByte(OP_NIL);   /* re-raise current exception */
-    else expression();
+    if (atStmtEnd()) {
+        emitByte(OP_NIL);   /* re-raise current exception */
+    } else {
+        expression();
+        if (match(T_FROM)) {   /* raise X from cause: the cause is evaluated but not kept */
+            expression();
+            emitByte(OP_POP);
+        }
+    }
     emitByte(OP_RAISE);
 }
 
@@ -2238,9 +2302,7 @@ static void delStatement(void) {
             parsePrecedence(PREC_CALL);
             tok(open)->type = saved;
             P.pos = open + 1;
-            indexExpr();
-            consume(T_RBRACKET, "expected ']'");
-            emitByte(OP_DEL_INDEX);
+            emitByte(indexOrSlice() ? OP_DEL_SLICE : OP_DEL_INDEX);
         } else {
             errorAt(tok(start), "can only delete names and items");
         }
@@ -2641,13 +2703,21 @@ static void classStatement(int decoCount) {
         while (!check(T_DEDENT) && !check(T_EOF)) {
             if (match(T_NEWLINE)) continue;
             classCtx.count = memberCount;
+            /* @staticmethod: compiled as a plain function, without the self slot */
+            bool isStatic = false;
+            for (int i = P.pos; tok(i)->type == T_AT; ) {
+                if (tok(i + 1)->type == T_NAME && tokEq(tok(i + 1), "staticmethod") && tok(i + 2)->type == T_NEWLINE)
+                    isStatic = true;
+                while (tok(i)->type != T_NEWLINE && tok(i)->type != T_EOF) i++;
+                i++;
+            }
             int deco = decorators();
             if (match(T_DEF)) {
                 consume(T_NAME, "expected method name");
                 Token* m = PREV;
                 if (memberCount < 256) members[memberCount++] = m;
                 bool isInit = tokEq(m, "__init__");
-                function(isInit ? TYPE_INIT : TYPE_METHOD, m);
+                function(isStatic ? TYPE_FUNCTION : isInit ? TYPE_INIT : TYPE_METHOD, m);
                 applyDecorators(deco);
                 emitByte(OP_METHOD);
                 emitShort(tokenConstant(m));
@@ -2657,6 +2727,24 @@ static void classStatement(int decoCount) {
                 consume(T_NEWLINE, "expected newline");
             } else if (check(T_STRING) && (checkAt(1, T_NEWLINE))) {
                 advance(); advance(); /* docstring */
+            } else if (check(T_NAME) && checkAt(1, T_COLON)) {
+                /* annotated attribute: name: annotation [= value] */
+                Token* attr = CUR;
+                advance();
+                int depth = 0;
+                while (!check(T_EOF) && !(depth == 0 && (check(T_EQ) || check(T_NEWLINE)))) {
+                    TokenType t = CUR->type;
+                    if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+                    if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+                    advance();
+                }
+                if (match(T_EQ)) {
+                    if (memberCount < 256) members[memberCount++] = attr;
+                    expression();
+                    emitByte(OP_METHOD);
+                    emitShort(tokenConstant(attr));
+                }
+                if (!match(T_NEWLINE) && !check(T_DEDENT)) errorAtCurrent("expected newline");
             } else if (check(T_NAME) && checkAt(1, T_EQ)) {
                 Token* attr = CUR;
                 if (memberCount < 256) members[memberCount++] = attr;

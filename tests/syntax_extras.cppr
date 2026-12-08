@@ -1,0 +1,105 @@
+print(1 << 10, 1024 >> 3, -5 >> 1, -1 << 4, 5 & 3 | 8, 1 << 70, 3 + 1 << 2)
+x = 6
+x <<= 2; print(x)
+x >>= 1; print(x)
+x &= 7; print(x)
+x |= 16; print(x)
+x ^= 1; print(x)
+try:
+    1 << -1
+except ValueError as e:
+    print("ValueError:", e)
+data = [3, 8, 1]
+if (n := len(data)) > 2:
+    print("long list", n)
+total = 0
+items = iter([1, 2, 3])
+while (item := next(items, nil)) is not nil:
+    total += item
+print("total", total, item)
+print([y for v in range(5) if (y := v * v) > 4], y)
+def scoped():
+    if (k := 10) > 5:
+        return k
+    return 0
+print(scoped())
+count: int = 5
+name: str
+print(count)
+def annotated(a: int, b: str = "x") -> str:
+    local: list = [a]
+    return str(local) + b
+print(annotated(1))
+class Point:
+    x: int = 0
+    y: int = 0
+    label: str
+    def __init__(self, x: int, y: int):
+        self.x = x
+        self.y = y
+print(Point.x, Point(3, 4).x)
+try:
+    try:
+        {}["missing"]
+    except KeyError as err:
+        raise ValueError("converted") from err
+except ValueError as e:
+    print("raised from:", e)
+xs = [0, 1, 2, 3, 4, 5]
+xs[1:3] = ["a", "b", "c"]
+print(xs)
+xs[::2] = [9, 9, 9, 9]
+print(xs)
+del xs[1:3]
+print(xs)
+del xs[::2]
+print(xs)
+ys = [1, 2, 3]
+ys[:] = ys + ys
+print(ys)
+ys[len(ys):] = [7]
+print(ys)
+try:
+    ys[::2] = [1]
+except ValueError as e:
+    print("ValueError:", e)
+class Temp:
+    unit = "C"
+    def __init__(self, deg):
+        self.deg = deg
+    @staticmethod
+    def convert(c):
+        return c * 9 / 5 + 32
+    @classmethod
+    def freezing(cls):
+        return cls(0)
+    @classmethod
+    def describe(cls, extra=""):
+        return cls.__name__ + " in " + cls.unit + extra
+class Kelvin(Temp):
+    unit = "K"
+print(Temp.convert(100), Temp(5).convert(10), Temp.freezing().deg, type(Kelvin.freezing()))
+print(Temp.describe(), Kelvin.describe("!"), Kelvin(1).describe())
+class Base(object):
+    def __init__(self):
+        super().__init__()
+        self.ready = True
+class Plain:
+    def __init__(self):
+        super().__init__()
+        self.ok = 1
+print(Base().ready, Plain().ok, isinstance(5, object), isinstance(Base(), object), issubclass(Base, object))
+print(divmod(17, 5), divmod(-7, 2), divmod(7.5, 2), pow(2, 10), pow(2, 10, 1000), pow(3, -1), pow(7, 3, -5))
+print(issubclass(Kelvin, Temp), issubclass(Temp, Kelvin), issubclass(Kelvin, (int, Temp)))
+p = Point(1, 2)
+delattr(p, "y")
+print(vars(p), hasattr(p, "y"))
+print([n for n in dir(p) if not n.startswith("_")], "upper" in dir("s"))
+print(format(3.14159, ".2f"), format(42, "08b"), format("hi", ">5"), format(7))
+s = "key=value=more"
+print(s.partition("="), s.rpartition("="), s.partition("#"), s.rpartition("#"))
+print(s.rfind("="), s.rindex("e"), s.rsplit("=", 1), "a b  c ".rsplit(), "a b c".rsplit(None, 1))
+print("TestCase".removeprefix("Test"), "file.txt".removesuffix(".txt"), "Hello World".swapcase(), "ABC".casefold())
+print("photo.png".endswith((".jpg", ".png")), "abc".startswith(("x", "a")), "42".isnumeric())
+d = {"a": 1, "b": 2}
+print(d.popitem(), d)

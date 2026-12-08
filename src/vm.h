@@ -95,6 +95,9 @@ typedef struct {
     ObjString* fgetString;
     ObjString* fsetString;
     ObjClass* propertyClass;
+    ObjClass* staticMethodClass;
+    ObjClass* classMethodClass;
+    ObjClass* objectClass;
     ObjUpvalue* openUpvalues;
 
     /* exceptions */
@@ -171,6 +174,8 @@ int vm_iterNext(Value iterator, Value* out);
 int vm_resumeGenerator(ObjGenerator* g, Value sent, Value* out);
 void vm_closeGenerator(ObjGenerator* g);
 bool vm_compare(Value a, Value b, int* out);  /* -1, 0, 1 */
+bool vm_binaryOp(uint8_t op, Value a, Value b, Value* out);   /* op: OP_ADD ... OP_SHR */
+ObjString* vm_format(Value v, ObjString* spec);              /* format(v, spec); NULL on exception */
 bool vm_equals(Value a, Value b, bool* out);
 
 void defineNative(Table* table, const char* name, NativeFn fn, int minArgs, int maxArgs);

@@ -212,6 +212,9 @@ static void markRoots(void) {
     markObject((Obj*)vm.fgetString);
     markObject((Obj*)vm.fsetString);
     markObject((Obj*)vm.propertyClass);
+    markObject((Obj*)vm.staticMethodClass);
+    markObject((Obj*)vm.classMethodClass);
+    markObject((Obj*)vm.objectClass);
     markObject((Obj*)vm.argv);
     markObject((Obj*)vm.kwargs);
     markValue(vm.exception);

@@ -610,6 +610,10 @@ NATIVE(n_bin) { UNUSED; return intToBase(args[0], 2, "0b", result); }
 NATIVE(n_oct) { UNUSED; return intToBase(args[0], 8, "0o", result); }
 
 static bool isInstanceOf(Value v, Value t, bool* out) {
+    if (IS_CLASS(t) && AS_CLASS(t) == vm.objectClass) {   /* everything is an object */
+        *out = true;
+        return true;
+    }
     if (IS_CLASS(t)) {
         *out = IS_INSTANCE(v) && classIsSubclass(AS_INSTANCE(v)->klass, AS_CLASS(t));
         return true;
@@ -1028,21 +1032,7 @@ NATIVE(s_count) {
     RETURN(INT_VAL(c));
 }
 
-NATIVE(s_startswith) {
-    UNUSED;
-    ObjString* p;
-    if (!argString(args[1], "startswith", 1, &p)) return false;
-    ObjString* s = SELF_STR;
-    RETURN(BOOL_VAL(p->length <= s->length && memcmp(s->chars, p->chars, p->length) == 0));
-}
 
-NATIVE(s_endswith) {
-    UNUSED;
-    ObjString* p;
-    if (!argString(args[1], "endswith", 1, &p)) return false;
-    ObjString* s = SELF_STR;
-    RETURN(BOOL_VAL(p->length <= s->length && memcmp(s->chars + s->length - p->length, p->chars, p->length) == 0));
-}
 
 typedef int (*CharPred)(int);
 static bool allChars(ObjString* s, CharPred pred) {
@@ -1426,6 +1416,361 @@ static ObjClass* errorSub(const char* name, ObjClass* base) {
     return defineNativeClass(&vm.builtins, name, base);
 }
 
+/* ------------------------------------------------------------------ */
+/* more str methods                                                    */
+/* ------------------------------------------------------------------ */
+
+static int rfindBytes(ObjString* h, ObjString* n) {
+    for (int i = h->length - n->length; i >= 0; i--)
+        if (memcmp(h->chars + i, n->chars, n->length) == 0) return i;
+    return -1;
+}
+
+NATIVE(s_rfind) {
+    UNUSED;
+    ObjString* sub;
+    if (!argString(args[1], "rfind", 1, &sub)) return false;
+    int pos = rfindBytes(SELF_STR, sub);
+    RETURN(INT_VAL(pos < 0 ? -1 : utf8Count(SELF_STR->chars, pos)));
+}
+
+NATIVE(s_rindex) {
+    UNUSED;
+    ObjString* sub;
+    if (!argString(args[1], "rindex", 1, &sub)) return false;
+    int pos = rfindBytes(SELF_STR, sub);
+    if (pos < 0) return vm_raise(vm.valueError, "substring not found");
+    RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
+}
+
+static bool partitionImpl(Value* args, Value* result, bool fromRight) {
+    ObjString* s = SELF_STR;
+    ObjString* sep;
+    if (!argString(args[1], fromRight ? "rpartition" : "partition", 1, &sep)) return false;
+    if (sep->length == 0) return vm_raise(vm.valueError, "empty separator");
+    int pos = fromRight ? rfindBytes(s, sep) : findBytes(s, sep, 0);
+    Value parts[3];
+    ObjString* empty = copyString("", 0);
+    if (pos < 0) {
+        parts[0] = fromRight ? OBJ_VAL(empty) : OBJ_VAL(s);
+        parts[1] = OBJ_VAL(empty);
+        parts[2] = fromRight ? OBJ_VAL(s) : OBJ_VAL(empty);
+        RETURN(OBJ_VAL(newTuple(3, parts)));
+    }
+    ObjString* before = copyString(s->chars, pos);
+    vm_pushRoot(OBJ_VAL(before));
+    ObjString* after = copyString(s->chars + pos + sep->length, s->length - pos - sep->length);
+    vm_pushRoot(OBJ_VAL(after));
+    parts[0] = OBJ_VAL(before);
+    parts[1] = OBJ_VAL(sep);
+    parts[2] = OBJ_VAL(after);
+    ObjTuple* t = newTuple(3, parts);
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(t));
+}
+
+NATIVE(s_partition) { UNUSED; return partitionImpl(args, result, false); }
+NATIVE(s_rpartition) { UNUSED; return partitionImpl(args, result, true); }
+
+/* rsplit(sep=nil, maxsplit=-1): like split, but the splits are counted from the right */
+NATIVE(s_rsplit) {
+    int64_t maxsplit = -1;
+    if (argc > 2 && !argInt(args[2], "rsplit", 2, &maxsplit)) return false;
+    Value mv;
+    if (getKwarg("maxsplit", &mv) && !argInt(mv, "rsplit", 2, &maxsplit)) return false;
+    ObjString* s = SELF_STR;
+    ObjString* sep = NULL;
+    Value sv = argc > 1 ? args[1] : NIL_VAL;
+    getKwarg("sep", &sv);
+    if (!IS_NIL(sv)) {
+        if (!argString(sv, "rsplit", 1, &sep)) return false;
+        if (sep->length == 0) return vm_raise(vm.valueError, "empty separator");
+    }
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    int end = s->length, splits = 0;
+    if (sep == NULL) {
+        int i = s->length;
+        while (i > 0) {
+            while (i > 0 && inChars(s->chars[i - 1], NULL, 0)) i--;
+            if (i == 0) break;
+            end = i;
+            if (maxsplit >= 0 && splits >= maxsplit) {
+                int start = 0;
+                while (start < end && inChars(s->chars[start], NULL, 0)) start++;
+                listAppend(l, OBJ_VAL(copyString(s->chars + start, end - start)));
+                break;
+            }
+            while (i > 0 && !inChars(s->chars[i - 1], NULL, 0)) i--;
+            listAppend(l, OBJ_VAL(copyString(s->chars + i, end - i)));
+            splits++;
+        }
+    } else {
+        for (int i = s->length - sep->length; i >= 0;) {
+            if ((maxsplit < 0 || splits < maxsplit) && memcmp(s->chars + i, sep->chars, sep->length) == 0) {
+                listAppend(l, OBJ_VAL(copyString(s->chars + i + sep->length, end - i - sep->length)));
+                end = i;
+                i -= sep->length;
+                splits++;
+            } else {
+                i--;
+            }
+        }
+        listAppend(l, OBJ_VAL(copyString(s->chars, end)));
+    }
+    /* collected right to left */
+    for (int i = 0, j = l->items.count - 1; i < j; i++, j--) {
+        Value t = l->items.values[i];
+        l->items.values[i] = l->items.values[j];
+        l->items.values[j] = t;
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
+}
+
+NATIVE(s_removeprefix) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    ObjString* p;
+    if (!argString(args[1], "removeprefix", 1, &p)) return false;
+    if (p->length <= s->length && memcmp(s->chars, p->chars, p->length) == 0)
+        RETURN(OBJ_VAL(copyString(s->chars + p->length, s->length - p->length)));
+    RETURN(args[0]);
+}
+
+NATIVE(s_removesuffix) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    ObjString* p;
+    if (!argString(args[1], "removesuffix", 1, &p)) return false;
+    if (p->length > 0 && p->length <= s->length && memcmp(s->chars + s->length - p->length, p->chars, p->length) == 0)
+        RETURN(OBJ_VAL(copyString(s->chars, s->length - p->length)));
+    RETURN(args[0]);
+}
+
+NATIVE(s_swapcase) {
+    UNUSED;
+    ObjString* s = SELF_STR;
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < s->length;) {
+        int cp;
+        int n = utf8Decode(s->chars + i, s->length - i, &cp);
+        int up = mapCase(cp, true);
+        int out = up != cp ? up : mapCase(cp, false);
+        char buf[4];
+        sb_append(&sb, buf, utf8Encode(out, buf));
+        i += n;
+    }
+    ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(r));
+}
+
+/* startswith/endswith with a tuple of candidates */
+static bool affixMatch(ObjString* s, Value cand, bool end, const char* fname, bool* out) {
+    if (IS_SEQ(cand)) {
+        ObjList* l = AS_LIST(cand);
+        *out = false;
+        for (int i = 0; i < l->items.count && !*out; i++)
+            if (!affixMatch(s, l->items.values[i], end, fname, out)) return false;
+        return true;
+    }
+    ObjString* p;
+    if (!argString(cand, fname, 1, &p)) return false;
+    *out = p->length <= s->length &&
+           memcmp(end ? s->chars + s->length - p->length : s->chars, p->chars, p->length) == 0;
+    return true;
+}
+
+NATIVE(s_startswith2) {
+    UNUSED;
+    bool r;
+    if (!affixMatch(SELF_STR, args[1], false, "startswith", &r)) return false;
+    RETURN(BOOL_VAL(r));
+}
+
+NATIVE(s_endswith2) {
+    UNUSED;
+    bool r;
+    if (!affixMatch(SELF_STR, args[1], true, "endswith", &r)) return false;
+    RETURN(BOOL_VAL(r));
+}
+
+NATIVE(d_popitem) {
+    UNUSED;
+    Table* t = &SELF_DICT->table;
+    for (int i = t->entryCount - 1; i >= 0; i--) {
+        if (!t->entries[i].live) continue;
+        Value pair[2] = {t->entries[i].key, t->entries[i].value};
+        ObjTuple* r = newTuple(2, pair);   /* the dict still holds both */
+        tableDelete(t, pair[0]);
+        RETURN(OBJ_VAL(r));
+    }
+    return vm_raise(vm.keyError, "popitem(): dictionary is empty");
+}
+
+/* ------------------------------------------------------------------ */
+/* staticmethod, classmethod, object and more builtins                 */
+/* ------------------------------------------------------------------ */
+
+NATIVE(wrap_init) {   /* staticmethod(f), classmethod(f) */
+    UNUSED;
+    tableSetStr(&AS_INSTANCE(args[0])->fields, cstr("__func__"), args[1]);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(object_init) { UNUSED; RETURN(NIL_VAL); }
+
+NATIVE(n_divmod) {
+    UNUSED;
+    Value q, r;
+    if (!vm_binaryOp(OP_FLOORDIV, args[0], args[1], &q)) return false;
+    vm_pushRoot(q);
+    bool ok = vm_binaryOp(OP_MOD, args[0], args[1], &r);
+    if (!ok) { vm_popRoot(); return false; }
+    vm_pushRoot(r);
+    Value items[2] = {q, r};
+    ObjTuple* t = newTuple(2, items);
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(t));
+}
+
+static uint64_t mulMod(uint64_t a, uint64_t b, uint64_t m) {
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)((unsigned __int128)a * b % m);
+#else
+    uint64_t r = 0;
+    a %= m;
+    while (b) {   /* double and add, without overflow */
+        if (b & 1) r = r >= m - a ? r - (m - a) : r + a;
+        b >>= 1;
+        a = a >= m - a ? a - (m - a) : a + a;
+    }
+    return r;
+#endif
+}
+
+/* pow(base, exp[, mod]) */
+NATIVE(n_pow) {
+    if (argc < 3 || IS_NIL(args[2])) return vm_binaryOp(OP_POW, args[0], args[1], result);
+    if (!IS_INT(args[0]) || !IS_INT(args[1]) || !IS_INT(args[2]))
+        return vm_raise(vm.typeError, "pow() 3rd argument not allowed unless all arguments are integers");
+    int64_t base = AS_INT(args[0]), exp = AS_INT(args[1]), mod = AS_INT(args[2]);
+    if (mod == 0) return vm_raise(vm.valueError, "pow() 3rd argument cannot be 0");
+    if (exp < 0) return vm_raise(vm.valueError, "pow() 2nd argument cannot be negative when 3rd argument specified");
+    uint64_t m = mod < 0 ? (uint64_t)0 - (uint64_t)mod : (uint64_t)mod;
+    int64_t bm = base % (int64_t)(m > INT64_MAX ? INT64_MAX : m);
+    uint64_t b = bm < 0 ? (uint64_t)(bm + (int64_t)m) : (uint64_t)bm;
+    uint64_t r = 1 % m;
+    for (uint64_t e = (uint64_t)exp; e; e >>= 1) {
+        if (e & 1) r = mulMod(r, b, m);
+        b = mulMod(b, b, m);
+    }
+    int64_t out = (int64_t)r;
+    if (mod < 0 && out != 0) out += mod;   /* takes the sign of mod, like Python */
+    RETURN(INT_VAL(out));
+}
+
+static bool isSubclassOf(Value c, Value t, bool* out) {
+    if (IS_SEQ(t)) {
+        ObjList* l = AS_LIST(t);
+        *out = false;
+        for (int i = 0; i < l->items.count && !*out; i++)
+            if (!isSubclassOf(c, l->items.values[i], out)) return false;
+        return true;
+    }
+    if (IS_NATIVE(t)) {   /* int, str, ...: no class derives from them */
+        *out = false;
+        return true;
+    }
+    if (!IS_CLASS(t)) return vm_raise(vm.typeError, "issubclass() arg 2 must be a class or tuple of classes");
+    *out = AS_CLASS(t) == vm.objectClass || classIsSubclass(AS_CLASS(c), AS_CLASS(t));
+    return true;
+}
+
+NATIVE(n_issubclass) {
+    UNUSED;
+    if (!IS_CLASS(args[0])) return vm_raise(vm.typeError, "issubclass() arg 1 must be a class");
+    bool r;
+    if (!isSubclassOf(args[0], args[1], &r)) return false;
+    RETURN(BOOL_VAL(r));
+}
+
+NATIVE(n_delattr) {
+    UNUSED;
+    ObjString* name;
+    if (!argString(args[1], "delattr", 2, &name)) return false;
+    if (IS_INSTANCE(args[0]) && tableDelete(&AS_INSTANCE(args[0])->fields, OBJ_VAL(name))) RETURN(NIL_VAL);
+    if (IS_MODULE(args[0]) && tableDelete(&AS_MODULE(args[0])->globals, OBJ_VAL(name))) RETURN(NIL_VAL);
+    return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", valueTypeName(args[0]), name->chars);
+}
+
+static void addKeys(ObjDict* seen, Table* t) {
+    for (int i = 0; i < t->entryCount; i++)
+        if (t->entries[i].live && IS_STRING(t->entries[i].key)) tableSet(&seen->table, t->entries[i].key, NIL_VAL);
+}
+
+/* dir(obj): sorted attribute names */
+NATIVE(n_dir) {
+    UNUSED;
+    Value v = args[0];
+    ObjDict* seen = newDict();
+    vm_pushRoot(OBJ_VAL(seen));
+    ObjClass* k = NULL;
+    if (IS_INSTANCE(v)) {
+        addKeys(seen, &AS_INSTANCE(v)->fields);
+        k = AS_INSTANCE(v)->klass;
+    } else if (IS_CLASS(v)) {
+        k = AS_CLASS(v);
+    } else if (IS_MODULE(v)) {
+        addKeys(seen, &AS_MODULE(v)->globals);
+    } else if (IS_OBJ(v)) {
+        switch (OBJ_TYPE(v)) {
+            case OBJ_STRING: addKeys(seen, &vm.stringMethods); break;
+            case OBJ_LIST: addKeys(seen, &vm.listMethods); break;
+            case OBJ_DICT: addKeys(seen, &vm.dictMethods); break;
+            case OBJ_TUPLE: addKeys(seen, &vm.tupleMethods); break;
+            case OBJ_SET: addKeys(seen, &vm.setMethods); break;
+            case OBJ_GENERATOR: addKeys(seen, &vm.generatorMethods); break;
+            default: break;
+        }
+    }
+    for (; k != NULL; k = k->superclass) addKeys(seen, &k->methods);
+    ObjList* names = newList();
+    vm_pushRoot(OBJ_VAL(names));
+    for (int i = 0; i < seen->table.entryCount; i++)
+        if (seen->table.entries[i].live) listAppend(names, seen->table.entries[i].key);
+    bool ok = sortList(names, NIL_VAL, false);
+    vm_popRoot();
+    vm_popRoot();
+    if (!ok) return false;
+    RETURN(OBJ_VAL(names));
+}
+
+/* vars(obj): a dict of its attributes */
+NATIVE(n_vars) {
+    UNUSED;
+    ObjDict* d = newDict();
+    vm_pushRoot(OBJ_VAL(d));
+    if (IS_INSTANCE(args[0])) tableAddAll(&AS_INSTANCE(args[0])->fields, &d->table);
+    else if (IS_MODULE(args[0])) tableAddAll(&AS_MODULE(args[0])->globals, &d->table);
+    else if (IS_CLASS(args[0])) tableAddAll(&AS_CLASS(args[0])->methods, &d->table);
+    else { vm_popRoot(); return vm_raise(vm.typeError, "vars() argument must have attributes"); }
+    vm_popRoot();
+    RETURN(OBJ_VAL(d));
+}
+
+NATIVE(n_format) {
+    ObjString* spec = NULL;
+    if (argc > 1 && !argString(args[1], "format", 2, &spec)) return false;
+    ObjString* s = vm_format(args[0], spec);
+    if (!s) return false;
+    RETURN(OBJ_VAL(s));
+}
+
 void initBuiltins(void) {
     Table* b = &vm.builtins;
     vm.propertyClass = defineNativeClass(b, "property", NULL);
@@ -1496,6 +1841,19 @@ void initBuiltins(void) {
     defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
     initCollections();
     initFileIO();
+    vm.staticMethodClass = defineNativeClass(b, "staticmethod", NULL);
+    defineNative(&vm.staticMethodClass->methods, "__init__", wrap_init, 2, 2);
+    vm.classMethodClass = defineNativeClass(b, "classmethod", NULL);
+    defineNative(&vm.classMethodClass->methods, "__init__", wrap_init, 2, 2);
+    vm.objectClass = defineNativeClass(b, "object", NULL);
+    defineNative(&vm.objectClass->methods, "__init__", object_init, 1, 1);
+    defineNative(b, "divmod", n_divmod, 2, 2);
+    defineNative(b, "pow", n_pow, 2, 3);
+    defineNative(b, "issubclass", n_issubclass, 2, 2);
+    defineNative(b, "delattr", n_delattr, 2, 2);
+    defineNative(b, "dir", n_dir, 1, 1);
+    defineNative(b, "vars", n_vars, 1, 1);
+    defineNative(b, "format", n_format, 1, 2);
 
     Table* s = &vm.stringMethods;
     defineNative(s, "upper", s_upper, 1, 1);
@@ -1512,8 +1870,19 @@ void initBuiltins(void) {
     defineNative(s, "find", s_find, 2, 2);
     defineNative(s, "index", s_index, 2, 2);
     defineNative(s, "count", s_count, 2, 2);
-    defineNative(s, "startswith", s_startswith, 2, 2);
-    defineNative(s, "endswith", s_endswith, 2, 2);
+    defineNative(s, "startswith", s_startswith2, 2, 2);
+    defineNative(s, "endswith", s_endswith2, 2, 2);
+    defineNative(s, "rfind", s_rfind, 2, 2);
+    defineNative(s, "rindex", s_rindex, 2, 2);
+    defineNative(s, "partition", s_partition, 2, 2);
+    defineNative(s, "rpartition", s_rpartition, 2, 2);
+    defineNative(s, "rsplit", s_rsplit, 1, 3);
+    defineNative(s, "removeprefix", s_removeprefix, 2, 2);
+    defineNative(s, "removesuffix", s_removesuffix, 2, 2);
+    defineNative(s, "swapcase", s_swapcase, 1, 1);
+    defineNative(s, "casefold", s_lower, 1, 1);
+    defineNative(s, "isnumeric", s_isdigit, 1, 1);
+    defineNative(s, "isdecimal", s_isdigit, 1, 1);
     defineNative(s, "isdigit", s_isdigit, 1, 1);
     defineNative(s, "isalpha", s_isalpha, 1, 1);
     defineNative(s, "isalnum", s_isalnum, 1, 1);
@@ -1551,4 +1920,5 @@ void initBuiltins(void) {
     defineNative(d, "update", d_update, 1, 2);
     defineNative(d, "clear", d_clear, 1, 1);
     defineNative(d, "copy", d_copy, 1, 1);
+    defineNative(d, "popitem", d_popitem, 1, 1);
 }

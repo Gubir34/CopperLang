@@ -88,19 +88,37 @@ gains less than code inside functions: as in Python, hot loops belong in functio
 ## The language
 
 CopperLang follows Python closely: indentation blocks, dynamic typing, `def`/`class`,
-`if/elif/else`, `while`/`for ... else`, `try/except/else/finally`, list/dict
-comprehensions, slicing, f-strings with format specs, tuple
-unpacking, `*args` and keyword arguments, default parameters, decorators, closures with
-`nonlocal`/`global`, `match/case`, `assert`, `del`, `lambda x: x * 2` (also written `fn(x) => x * 2`), `f(*args)` spreading.
+`if/elif/else`, `while`/`for ... else`, `try/except/else/finally`, `with` (context managers),
+list/dict/set comprehensions, generators (`yield`, `yield from`, generator expressions),
+slicing (also `xs[1:3] = ...` and `del xs[::2]`), f-strings with format specs, tuples, sets,
+unpacking (`a, *rest = xs`, `[*a, *b]`, `{**a, **b}`), default, keyword-only (`def f(a, *, key)`)
+and `*args`/`**kwargs` parameters, `f(*args, **kwargs)`, decorators, closures with
+`nonlocal`/`global`, `match/case`, `assert`, `del`, `:=`, type annotations (accepted, not
+checked), `lambda x: x * 2` (also written `fn(x) => x * 2`).
 
-Classes support inheritance, `super()`, `@property` with setters and operator overloading
-through dunder methods (`__add__`, `__eq__`, `__lt__`, `__len__`, `__getitem__`,
-`__iter__`/`__next__`, `__call__`, `__str__`, ...).
+```python
+def read_words(path):
+    with open(path) as f:
+        for line in f:
+            yield from line.split()
+
+counts = {}
+for w in read_words("notes.txt"):
+    counts[w] = counts.get(w, 0) + 1
+top = sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+print(top, {len(w) for w in counts}, sum(n for _, n in top))
+```
+
+Classes support inheritance, `super()`, `@property` with setters, `@staticmethod`,
+`@classmethod` and operator overloading through dunder methods (`__add__`, `__eq__`,
+`__lt__`, `__len__`, `__getitem__`, `__iter__`/`__next__`, `__call__`, `__str__`,
+`__enter__`/`__exit__`, ...).
 
 `True/False/None` and `true/false/nil` are both accepted.
 
 Differences from Python worth knowing: integers are 64-bit (overflow turns into float),
-tuples are lists, there are no set literals or generator expressions yet.
+sets keep insertion order, `map`/`filter`/`zip`/`enumerate` return lists, and there is no
+`async`.
 
 ### Standard modules
 
@@ -114,9 +132,10 @@ tuples are lists, there are no set literals or generator expressions yet.
 | `tui`    | terminal UI (below) |
 | `gui`    | native desktop widgets (below) |
 
-Built-in functions include `print`, `input`, `len`, `range`, `enumerate`, `zip`, `map`,
-`filter`, `sorted`, `min`/`max`, `sum`, `isinstance`, `getattr`/`setattr`, `read_file`,
-`write_file` and more.
+Built-in functions include `print`, `input`, `open`, `len`, `range`, `enumerate`, `zip`,
+`map`, `filter`, `sorted`, `reversed`, `min`/`max`, `sum`, `any`/`all`, `next`, `iter`,
+`tuple`, `set`, `divmod`, `pow`, `format`, `isinstance`/`issubclass`, `getattr`/`setattr`,
+`dir`, `vars`, `read_file`, `write_file` and more.
 
 Modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` from the script's
 directory, the current directory or `COPPER_PATH`; `import pkg.mod` loads `pkg/mod.cppr`.
