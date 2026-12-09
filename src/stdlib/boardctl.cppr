@@ -1,0 +1,273 @@
+# boardctl: works with a board running the CopperLang firmware (ports/esp32) over its serial
+# port, through the board's REPL: list, copy and remove files in /fs, run a program, type at
+# the REPL.
+#
+#     copper board ls --port /dev/ttyUSB0
+#     copper board put main.cppr --port /dev/ttyUSB0      # runs at every boot
+#     copper board run blink.cppr --port /dev/ttyUSB0     # runs now, its output shown here
+#     copper board repl --port /dev/ttyUSB0
+#
+# From CopperLang: with boardctl.Board("/dev/ttyUSB0") as b: print(b.ls())
+
+import json as _json
+import os as _os
+import serial as _serial
+import sys as _sys
+import time as _time
+
+PROMPT = ">>> "
+MORE = "... "
+
+
+class BoardError(Exception):
+    pass
+
+
+class Board:
+    """A connection to the REPL of a board running CopperLang."""
+
+    def __init__(self, port=nil, baudrate=115200, timeout=10):
+        if port is nil:
+            port = _serial.find()
+            if port is nil:
+                raise BoardError("no serial port found: give the port (--port)")
+        self.port = port
+        self.timeout = timeout
+        self.serial = _serial.Serial(port, baudrate, timeout=0.05)
+        self._counter = 0
+        self.last_prompt = PROMPT
+        self.interrupt()
+
+    def close(self):
+        self.serial.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        self.close()
+        return false
+
+    def _read_until(self, endings, timeout=nil, echo=nil):
+        """What the board sends until it ends with one of endings (raises BoardError on timeout)."""
+        end = _time.monotonic() + (timeout if timeout is not nil else self.timeout)
+        data = []
+        text = ""
+        while _time.monotonic() < end:
+            chunk = self.serial.read(4096)
+            if not chunk:
+                continue
+            piece = str(chunk, "utf-8", "replace").replace("\r", "")
+            data.append(piece)
+            if echo is not nil:
+                echo(piece)
+            text = "".join(data)
+            for e in endings:
+                if text.endswith(e):
+                    return text
+        raise BoardError("the board did not answer (is the CopperLang firmware running on " + self.port + "?)")
+
+    def interrupt(self):
+        """Stops whatever runs and waits for the REPL prompt."""
+        self.serial.reset_input_buffer()
+        for attempt in range(3):
+            self.serial.write([3])
+            self.serial.write("\r")
+            try:
+                self._read_until([PROMPT], timeout=3)
+                return
+            except BoardError:
+                pass
+        raise BoardError("no CopperLang prompt on " + self.port)
+
+    def send_line(self, line, timeout=nil, echo=nil):
+        """Types one line; returns what the board printed before the next prompt (without the echo)."""
+        self.serial.write(line + "\r")
+        text = self._read_until([PROMPT, MORE], timeout, echo)
+        first = text.find("\n")
+        out = text[first + 1:] if first >= 0 else ""
+        for e in [PROMPT, MORE]:
+            if out.endswith(e):
+                out = out[:-len(e)]
+                self.last_prompt = e
+        return out
+
+    def eval(self, expression):
+        """The value of an expression on the board (it must survive a trip through JSON)."""
+        out = self.send_line("print(__import__('json').dumps(" + expression + "))")
+        lines = [l for l in out.split("\n") if l.strip()]
+        if not lines:
+            raise BoardError("no answer to " + expression)
+        if lines[-1].startswith("Traceback") or len(lines) > 1 and lines[0].startswith("Traceback"):
+            raise BoardError("\n".join(lines))
+        try:
+            return _json.loads(lines[-1])
+        except ValueError:
+            raise BoardError("\n".join(lines))
+
+    def ls(self, folder="/fs"):
+        return sorted(self.eval("__import__('os').listdir(" + _json.dumps(folder) + ")"))
+
+    def put(self, path, name=nil):
+        """Copies a file to the board's /fs (under name, else its own name); returns the board path."""
+        content = read_file(path)
+        target = name if name is not nil else _os.path.basename(path)
+        if not target.startswith("/"):
+            target = "/fs/" + target
+        self.send_line("_f = open(" + _json.dumps(target) + ", 'w')")
+        piece = []
+        size = 0
+        for ch in content:
+            encoded = len(_json.dumps(ch)) - 2
+            if size + encoded > 300:
+                self._write_piece("".join(piece))
+                piece = []
+                size = 0
+            piece.append(ch)
+            size += encoded
+        if piece:
+            self._write_piece("".join(piece))
+        self.send_line("_f.close()")
+        written = self.eval("len(read_file(" + _json.dumps(target) + "))")
+        if written != len(content):
+            raise BoardError("copying " + path + " failed (" + str(written) + " of " + str(len(content)) + " characters)")
+        return target
+
+    def _write_piece(self, text):
+        out = self.send_line("_f.write(" + _json.dumps(text) + ")")
+        if "Error" in out:
+            raise BoardError(out.strip())
+
+    def get(self, name):
+        if not name.startswith("/"):
+            name = "/fs/" + name
+        return self.eval("read_file(" + _json.dumps(name) + ")")
+
+    def rm(self, name):
+        if not name.startswith("/"):
+            name = "/fs/" + name
+        self.eval("__import__('os').remove(" + _json.dumps(name) + ") or 0")
+
+    def run(self, path, echo=nil, timeout=3600):
+        """Runs a program on the board (copied to /fs first), showing its output as it comes."""
+        self._counter += 1
+        # the copies of runs that were cut short
+        self.send_line("for _n in __import__('os').listdir('/fs'):\r    if _n.startswith('_run_'):\r" +
+                       "        __import__('os').remove('/fs/' + _n)\r")
+        module = "_run_" + str(int(_time.time() * 1000) % 1000000) + "_" + str(self._counter)
+        target = self.put(path, module + ".cppr")
+        state = {"started": false, "held": ""}
+
+        def show(piece):
+            # leave out the echo of the command and the prompt that follows the program
+            if not state["started"]:
+                nl = piece.find("\n")
+                if nl < 0:
+                    return
+                piece = piece[nl + 1:]
+                state["started"] = true
+            text = state["held"] + piece
+            keep = len(PROMPT)
+            state["held"] = text[-keep:] if len(text) > keep else text
+            if len(text) > keep and echo is not nil:
+                echo(text[:-keep])
+
+        out = self.send_line("_ = __import__(" + _json.dumps(module) + ")", timeout, show)
+        self.send_line("__import__('os').remove(" + _json.dumps(target) + ")")
+        return out
+
+    def reboot(self):
+        """A soft reboot (as Ctrl-D at the prompt)."""
+        self.serial.write([4])
+        self._read_until([PROMPT], timeout=30)
+
+
+def _print_piece(text):
+    _sys.stdout.write(text)
+    _sys.stdout.flush()
+
+
+_USAGE = """usage: copper board COMMAND [args] [--port PORT] [--baud 115200]
+  ls                 list the files in /fs
+  put FILE [NAME]    copy a file to /fs (main.cppr runs at every boot)
+  get NAME [FILE]    copy a file from /fs (to stdout without FILE)
+  rm NAME            remove a file from /fs
+  run FILE           run a program on the board, with its output here
+  repl               type at the board's REPL (Ctrl-D quits)
+  reboot             restart the board's CopperLang
+"""
+
+
+def main(argv=nil):
+    argv = list(argv if argv is not nil else _sys.argv[1:])
+    if argv and argv[0] == "board":
+        argv = argv[1:]
+    port = nil
+    baud = 115200
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--port" and i + 1 < len(argv):
+            port = argv[i + 1]
+            i += 2
+        elif argv[i] == "--baud" and i + 1 < len(argv):
+            baud = int(argv[i + 1])
+            i += 2
+        elif argv[i] in ("-h", "--help"):
+            print(_USAGE, end="")
+            return 0
+        else:
+            rest.append(argv[i])
+            i += 1
+    if not rest:
+        print(_USAGE, end="", file=_sys.stderr)
+        _sys.exit(64)
+    command = rest[0]
+    args = rest[1:]
+    try:
+        with Board(port, baud) as b:
+            if command == "ls":
+                for name in b.ls():
+                    print(name)
+            elif command == "put" and args:
+                print(b.put(args[0], args[1] if len(args) > 1 else nil))
+            elif command == "get" and args:
+                text = b.get(args[0])
+                if len(args) > 1:
+                    write_file(args[1], text)
+                else:
+                    print(text, end="")
+            elif command == "rm" and args:
+                b.rm(args[0])
+            elif command == "run" and args:
+                try:
+                    b.run(args[0], echo=_print_piece)
+                except KeyboardInterrupt:
+                    b.interrupt()
+                    print()
+            elif command == "reboot":
+                b.reboot()
+            elif command == "repl":
+                print("connected to " + b.port + " (Ctrl-D quits)")
+                while true:
+                    try:
+                        line = input(b.last_prompt)
+                    except KeyboardInterrupt:
+                        b.interrupt()
+                        continue
+                    if line is nil:
+                        break
+                    out = b.send_line(line)
+                    print(out, end="")
+                    while b.serial.in_waiting:
+                        print(str(b.serial.read(4096), "utf-8", "replace").replace("\r", ""), end="")
+            else:
+                print(_USAGE, end="", file=_sys.stderr)
+                _sys.exit(64)
+    except BoardError as e:
+        print("copper board: " + str(e), file=_sys.stderr)
+        _sys.exit(1)
+    except OSError as e:
+        print("copper board: " + str(e), file=_sys.stderr)
+        _sys.exit(1)
+    return 0

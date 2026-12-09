@@ -47,6 +47,7 @@ copper script.cppr [args...]   # run a script
 copper check script.cppr       # syntax check only
 copper build script.cppr       # standalone executable (see below)
 copper build --target avr sketch.cppr   # firmware for a microcontroller (see Microcontrollers)
+copper board run app.cppr --port COM3   # run on a board with the CopperLang firmware
 copper install user/repo       # install a package (see Packages)
 ```
 
@@ -145,7 +146,7 @@ follow their Python namesakes:
 | time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
 | binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
-| boards | `board` (Arduino-style API, simulated on a PC), `mcu` (the compiler; see Microcontrollers) |
+| boards | `board` (Arduino-style API, simulated on a PC), `mcu` (the compiler), `boardctl` (`copper board`; see Microcontrollers) |
 | network | `http` (requests-style client), `web` (Flask-style server), `socket`, `select` (see Web APIs) |
 | AI | `llm` (Claude and OpenAI-compatible models, tools, streaming), `tensor`, `nn` (see the sections below) |
 | other | `uuid`, `logging` |
@@ -435,6 +436,41 @@ copper build --target esp32 light.cppr                             # an ESP-IDF 
 * A neural network trained with `nn` runs on the board through `nn.to_c(model)` (see tensor
   and nn).
 
+### The full CopperLang on an ESP32
+
+`ports/esp32` builds the whole virtual machine, with the standard library, `tensor` and `nn`,
+into an ESP32 firmware: a REPL on the serial console, files in flash, the `board` API on the
+real pins and a `machine` module in the style of MicroPython. On boards with PSRAM
+(ESP32-WROVER) programs get about 4 MB; without it, about 100 KB.
+
+```sh
+cd ports/esp32 && idf.py set-target esp32 && idf.py build flash monitor   # ESP-IDF 5
+esptool.py --chip esp32 write_flash 0 copper-esp32.bin                    # or the CI artifact
+```
+
+```text
+CopperLang 0.1.0 on an esp32 (2 cores), 4216 KB free (with PSRAM), files in /fs - Ctrl-D reboots
+>>> from machine import Pin, PWM
+>>> led = Pin(2, Pin.OUT)
+>>> led.on()
+>>> import tensor as T, nn          # train a small network on the board itself
+```
+
+* The REPL edits lines, takes multi-line blocks, stops a running program with Ctrl-C
+  (`KeyboardInterrupt`) and reboots with Ctrl-D. `/fs` is a FAT file system in flash:
+  `/fs/main.cppr` runs at boot, and `import` finds modules saved there.
+  `idf.py -DCOPPER_MAIN=app.cppr build` builds a program into the firmware instead.
+* `machine`: `Pin(n, Pin.OUT)` with `on`, `off`, `toggle`, `value`; `ADC(pin).read()`;
+  `PWM(pin, freq, duty)`; `sleep_ms`, `ticks_ms`, `freq`, `reset`, `deepsleep`, `unique_id`,
+  `mem_free`, `stack_free`. The `board` functions work as in the simulation.
+* `copper board` works with such a board from a PC over its USB serial port:
+
+```sh
+copper board put main.cppr --port /dev/ttyUSB0     # copy to /fs (main.cppr runs at boot)
+copper board run blink.cppr --port /dev/ttyUSB0    # run now, with the output here
+copper board ls --port /dev/ttyUSB0                # also: get, rm, repl, reboot
+```
+
 ## ffi: C libraries
 
 `ffi` calls functions in shared libraries (`.so`, `.dll`, `.dylib`) directly, with no
@@ -623,6 +659,7 @@ src/            lexer, compiler, VM, GC, builtins, bundler, native code generato
 src/modules/    native modules (math, time, random, os, json, re, hashlib, subprocess, ffi,
                 python, ...), tui, gui
 src/stdlib/     standard library modules written in CopperLang (embedded at build time)
+ports/esp32/    the virtual machine as an ESP32 firmware (ESP-IDF project)
 third_party/    libui-ng (MIT)
 tests/          *.cppr scripts with expected *.out output (run by ctest)
 examples/       demo programs
@@ -632,7 +669,8 @@ examples/       demo programs
 
 * Done: interpreter, REPL, standard library, packages, ffi, the python bridge, tui, gui,
   web APIs, serial ports, `llm`, `tensor` and `nn`, `copper build` (bytecode bundles, and
-  native code through the system C compiler or LLVM), and firmware for AVR and ESP32 boards.
+  native code through the system C compiler or LLVM), firmware for AVR and ESP32 boards, and
+  the full virtual machine on the ESP32.
 * Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License

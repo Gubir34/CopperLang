@@ -20,6 +20,8 @@ static void usage(void) {
         "  copper run <file.cppr> [args]  run a program\n"
         "  copper build <file.cppr> [-o out] [--native | --llvm | --vm]\n"
         "  copper build --target avr|esp32|host <sketch.cppr>\n"
+        "  copper board ls|put|get|rm|run|repl --port PORT\n"
+        "                                 work with a board running the CopperLang firmware\n"
         "                                 compile a sketch for a microcontroller (see build --target x --help)\n"
         "                                 build a standalone executable (native code\n"
         "                                 when a C compiler is installed; see build --help)\n"
@@ -168,6 +170,13 @@ int main(int argc, char** argv) {
         usage();
     } else if (argc >= 2 && (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
         printf("CopperLang %s (%s)\n", COPPER_VERSION, COPPER_OS);
+    } else if (argc >= 2 && strcmp(argv[1], "board") == 0) {
+        /* talking to a board that runs the CopperLang firmware (boardctl) */
+        initVM(argc - 1, argv + 1);
+        registerStdlib();
+        InterpretResult r = interpret("import boardctl\nboardctl.main()\n", "<copper>");
+        code = r == INTERPRET_OK ? 0 : 70;
+        freeVM();
     } else if (argc >= 2 && strcmp(argv[1], "build") == 0 && hasOption(argc, argv, "--target")) {
         /* microcontroller builds are CopperLang code in the standard library (mcu) */
         initVM(argc - 1, argv + 1);
