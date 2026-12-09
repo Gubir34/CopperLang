@@ -337,10 +337,8 @@ def cmd_update(args, cwd, out, glob=false):
         if entry is nil:
             raise PackageError(name + " is not installed")
         spec = entry["source"]
-        if entry.get("ref") and (spec.startswith("http") or spec.startswith("git") or os.path.isdir(spec)) and entry["resolved"] not in ("path", "tar"):
-            spec = "git+" + spec + "@" + entry["ref"] if not spec.startswith("git+") else spec + "@" + entry["ref"]
-        elif entry["resolved"] not in ("path", "tar"):
-            spec = "git+" + spec
+        if entry.get("resolved") not in ("path", "tar"):   # git: its branch or tag (or default branch) again
+            spec = "git+" + spec + ("@" + entry["ref"] if entry.get("ref") else "")
         inst.install(spec, root)
         lock[name] = inst.lock[name]
     _write_json(lock_path, {"packages": {k: lock[k] for k in sorted(lock.keys())}})

@@ -59,5 +59,6 @@ else:
     print(run("install", "-g", "../helper"), run("list", "-g"), run("remove", "-g", "helper"), run("list", "-g"))
     print(_packages.parse_spec("user/repo@v2")["source"], _packages.parse_spec("user/repo@v2")["ref"],
           _packages.parse_spec("git@github.com:u/r.git")["name"], _packages.parse_spec("https://x.org/a/b.tar.gz")["kind"])
-    os.chdir(root)
+    os.chdir(tempfile.gettempdir())   # Windows cannot delete the working directory
     shutil.rmtree(root, ignore_errors=true)
+    print(os.path.exists(root))
