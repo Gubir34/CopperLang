@@ -1,0 +1,127 @@
+# uuid: UUID objects; time-based (1), name-based (3, 5) and random (4) UUIDs.
+# Random bits come from os.urandom, so random.seed() does not repeat them.
+import os as _os
+
+RESERVED_NCS = "reserved for NCS compatibility"
+RFC_4122 = "specified in RFC 4122"
+RESERVED_MICROSOFT = "reserved for Microsoft compatibility"
+RESERVED_FUTURE = "reserved for future definition"
+
+_HEX = "0123456789abcdef"
+
+
+class UUID:
+    def __init__(self, hex=nil, bytes=nil, int=nil):
+        if hex is not nil:
+            h = hex.strip().lower().replace("urn:", "").replace("uuid:", "")
+            h = h.replace("-", "").replace("{", "").replace("}", "")
+            if len(h) != 32 or any(c not in _HEX for c in h):
+                raise ValueError("badly formed hexadecimal UUID string")
+        elif bytes is not nil:
+            if len(bytes) != 16:
+                raise ValueError("bytes is not a 16-byte sequence")
+            h = "".join(format(b, "02x") for b in bytes)
+        elif int is not nil:
+            if int < 0:
+                raise ValueError("int is out of range (need a 128-bit value)")
+            h = format(int, "032x")
+        else:
+            raise TypeError("one of the hex, bytes or int arguments must be given")
+        self.hex = h
+
+    @property
+    def bytes(self):
+        return [int(self.hex[i:i + 2], 16) for i in range(0, 32, 2)]
+
+    @property
+    def variant(self):
+        v = int(self.hex[16], 16)
+        if v < 8:
+            return RESERVED_NCS
+        if v < 12:
+            return RFC_4122
+        if v < 14:
+            return RESERVED_MICROSOFT
+        return RESERVED_FUTURE
+
+    @property
+    def version(self):
+        return int(self.hex[12], 16) if self.variant == RFC_4122 else nil
+
+    @property
+    def urn(self):
+        return "urn:uuid:" + str(self)
+
+    def __str__(self):
+        h = self.hex
+        return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+
+    def __repr__(self):
+        return "UUID('" + str(self) + "')"
+
+    def __hash__(self):
+        return hash(self.hex)
+
+    def __eq__(self, other):
+        return isinstance(other, UUID) and self.hex == other.hex
+
+    def __lt__(self, other):
+        return self.hex < other.hex
+
+    def __le__(self, other):
+        return self.hex <= other.hex
+
+    def __gt__(self, other):
+        return self.hex > other.hex
+
+    def __ge__(self, other):
+        return self.hex >= other.hex
+
+
+def _stamp(digest, version):
+    h = digest[:32]
+    return UUID(h[:12] + str(version) + h[13:16] + "89ab"[int(h[16], 16) & 3] + h[17:])
+
+
+def _name_bytes(name):
+    return name.encode() if isinstance(name, str) else list(name)
+
+
+def uuid1(node=nil, clock_seq=nil):
+    import time
+    t = time.time_ns() // 100 + 0x01b21dd213814000   # 100 ns steps since 1582-10-15
+    if clock_seq is nil:
+        r = _os.urandom(2)
+        clock_seq = ((r[0] << 8) | r[1]) & 0x3fff
+    if node is nil:
+        node = 0
+        for b in _os.urandom(6):
+            node = (node << 8) | b
+        node |= 0x010000000000   # multicast bit: not a real MAC address
+    h = format(t & 0xffffffff, "08x") + format((t >> 32) & 0xffff, "04x")
+    h += format(((t >> 48) & 0x0fff) | 0x1000, "04x")
+    h += format(((clock_seq >> 8) & 0x3f) | 0x80, "02x") + format(clock_seq & 0xff, "02x")
+    return UUID(h + format(node, "012x"))
+
+
+def uuid3(namespace, name):
+    import hashlib
+    return _stamp(hashlib.md5(namespace.bytes + _name_bytes(name)).hexdigest(), 3)
+
+
+def uuid4():
+    b = _os.urandom(16)
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    return UUID(bytes=b)
+
+
+def uuid5(namespace, name):
+    import hashlib
+    return _stamp(hashlib.sha1(namespace.bytes + _name_bytes(name)).hexdigest(), 5)
+
+
+NAMESPACE_DNS = UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+NAMESPACE_URL = UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+NAMESPACE_OID = UUID("6ba7b812-9dad-11d1-80b4-00c04fd430c8")
+NAMESPACE_X500 = UUID("6ba7b814-9dad-11d1-80b4-00c04fd430c8")

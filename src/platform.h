@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef _WIN32
   #define PATH_SEP '\\'
@@ -27,6 +28,8 @@ char* platform_dirname(const char* path);
 bool platform_makeExecutable(const char* path);
 
 double platform_time(void);      /* wall clock, seconds since epoch */
+int64_t platform_timeNs(void);   /* wall clock, nanoseconds since epoch */
+bool platform_random(unsigned char* buf, size_t n);  /* n bytes from the OS CSPRNG */
 double platform_clock(void);     /* monotonic seconds */
 void platform_sleep(double seconds);
 

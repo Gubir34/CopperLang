@@ -1,0 +1,22 @@
+CompletedProcess 0 hello
+3 out err
+['a', 'b']
+CalledProcessError: 1 Command 'exit 1' returned non-zero exit status 1.
+TimeoutExpired: 0.3
+OSError raised
+true hi
+bar
+true nil
+true true list 9223372036854775807
+true c.txt /a/b ('x/y.tar', '.gz') ('.bashrc', '')
+true false true ('/a', 'b') true
+1 true d true true
+d41d8cd98f00b204e9800998ecf8427e a9993e364706816aba3e25717850c26c9cd0d89d
+2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+ddaf35a193617abacc417349ae204131 23097d223405d822 cb00753f45a35e8b
+true sha256 32 32
+cabe45dcc9ae5b66ba86600cca6b8ba8 11f6ad8ec52a2984abaafd7c3b516503785c2072 8edb27ff51c385e9
+aGVsbG8gd29ybGQ= hello world xJ/DvMWf ğüş
+w7_Dvg== 6869 hi
+direct
+to stderr

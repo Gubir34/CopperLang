@@ -1,0 +1,228 @@
+# http: a small HTTP client (requests style), using the curl program
+
+import json as _json
+import subprocess as _sp
+
+class HTTPError(Exception):
+    def __init__(self, message, response=nil):
+        super().__init__(message)
+        self.response = response
+
+class ConnectionError(Exception):
+    pass
+
+def _utf8(c):
+    cp = ord(c)
+    if cp < 128:
+        return [cp]
+    if cp < 2048:
+        return [192 | (cp >> 6), 128 | (cp & 63)]
+    if cp < 65536:
+        return [224 | (cp >> 12), 128 | ((cp >> 6) & 63), 128 | (cp & 63)]
+    return [240 | (cp >> 18), 128 | ((cp >> 12) & 63), 128 | ((cp >> 6) & 63), 128 | (cp & 63)]
+
+_SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~"
+
+def quote(s, safe="/"):
+    """percent-encodes s (as UTF-8) except unreserved characters and those in safe"""
+    out = []
+    for c in str(s):
+        if c in _SAFE or c in safe:
+            out.append(c)
+        else:
+            for b in _utf8(c):
+                out.append("%" + format(b, "02X"))
+    return "".join(out)
+
+def quote_plus(s, safe=""):
+    return quote(s, safe + " ").replace(" ", "+")
+
+_HEX = "0123456789abcdefABCDEF"
+
+def unquote(s):
+    """decodes %XX escapes (UTF-8)"""
+    out = []
+    pending = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "%" and i + 2 < n and s[i + 1] in _HEX and s[i + 2] in _HEX:
+            pending.append(int(s[i + 1:i + 3], 16))
+            i += 3
+            continue
+        if pending:
+            out.append(_decode(pending))
+            pending = []
+        out.append(s[i])
+        i += 1
+    if pending:
+        out.append(_decode(pending))
+    return "".join(out)
+
+def unquote_plus(s):
+    return unquote(s.replace("+", " "))
+
+def _decode(bs):
+    """UTF-8 bytes to a string; broken sequences become U+FFFD"""
+    out = ""
+    i = 0
+    n = len(bs)
+    while i < n:
+        b = bs[i]
+        size = 1 if b < 128 else 2 if b >= 192 and b < 224 else 3 if b >= 224 and b < 240 else 4 if b >= 240 and b < 248 else 0
+        if size == 0 or i + size > n:
+            out += "\ufffd"
+            i += 1
+            continue
+        if size == 1:
+            cp = b
+        elif size == 2:
+            cp = ((b & 31) << 6) | (bs[i + 1] & 63)
+        elif size == 3:
+            cp = ((b & 15) << 12) | ((bs[i + 1] & 63) << 6) | (bs[i + 2] & 63)
+        else:
+            cp = ((b & 7) << 18) | ((bs[i + 1] & 63) << 12) | ((bs[i + 2] & 63) << 6) | (bs[i + 3] & 63)
+        out += chr(cp)
+        i += size
+    return out
+
+def urlencode(params):
+    items = params.items() if hasattr(params, "items") else params
+    return "&".join([quote_plus(str(k)) + "=" + quote_plus(str(v)) for k, v in items])
+
+def urlparse(url):
+    """(scheme, netloc, path, query, fragment) as a dict"""
+    scheme = ""
+    rest = url
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+    fragment = ""
+    if "#" in rest:
+        rest, fragment = rest.split("#", 1)
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    netloc = rest
+    path = ""
+    if "/" in rest:
+        i = rest.index("/")
+        netloc = rest[:i]
+        path = rest[i:]
+    return {"scheme": scheme, "netloc": netloc, "path": path, "query": query, "fragment": fragment}
+
+def parse_qs(query):
+    result = {}
+    for part in query.split("&"):
+        if part == "":
+            continue
+        k, _, v = part.partition("=")
+        result.setdefault(unquote_plus(k), []).append(unquote_plus(v))
+    return result
+
+class Response:
+    def __init__(self, status_code, reason, headers, text, url):
+        self.status_code = status_code
+        self.reason = reason
+        self.headers = headers
+        self.text = text
+        self.content = text
+        self.url = url
+    @property
+    def ok(self):
+        return self.status_code < 400
+    def json(self):
+        return _json.loads(self.text)
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise HTTPError(str(self.status_code) + " " + self.reason + " for url: " + self.url, self)
+    def __repr__(self):
+        return "<Response [" + str(self.status_code) + "]>"
+
+def _curl():
+    exe = _sp.which("curl")
+    if exe == nil:
+        raise ConnectionError("the http module needs the curl program (it comes with Windows 10+, macOS and most Linux systems)")
+    return exe
+
+def request(method, url, params=nil, data=nil, json=nil, headers=nil, timeout=30, allow_redirects=true):
+    if params:
+        url += ("&" if "?" in url else "?") + urlencode(params)
+    hdrs = dict(headers) if headers else {}
+    body = nil
+    if json != nil:
+        body = _json.dumps(json)
+        hdrs.setdefault("Content-Type", "application/json")
+    elif data != nil:
+        if isinstance(data, dict):
+            body = urlencode(data)
+            hdrs.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        else:
+            body = str(data)
+    args = [_curl(), "-sS", "-i", "-X", method.upper(), "--max-time", str(timeout)]
+    if allow_redirects:
+        args.append("-L")
+    for k, v in hdrs.items():
+        args.extend(["-H", str(k) + ": " + str(v)])
+    if body != nil:
+        args.extend(["--data-binary", "@-"])
+    elif method.upper() == "HEAD":
+        args = [a for a in args if a != "-X" and a != "HEAD"] + ["-I"]
+    args.append(url)
+    p = _sp.run(args, input=body, capture_output=true)
+    if p.returncode != 0:
+        raise ConnectionError(p.stderr.strip() or ("curl failed with exit status " + str(p.returncode)))
+    return _parse(p.stdout, url)
+
+def _parse(out, url):
+    status, reason, headers = 0, "", {}
+    rest = out
+    while rest.startswith("HTTP/"):
+        sep = rest.find("\r\n\r\n")
+        size = 4
+        if sep < 0:
+            sep = rest.find("\n\n")
+            size = 2
+        if sep < 0:
+            sep = len(rest)
+            size = 0
+        block = rest[:sep]
+        rest = rest[sep + size:]
+        lines = block.replace("\r\n", "\n").split("\n")
+        first = lines[0].split(" ", 2)
+        status = int(first[1]) if len(first) > 1 else 0
+        reason = first[2] if len(first) > 2 else ""
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+                if k.strip().lower() == "location":
+                    url = v.strip()
+        if not ((100 <= status < 200 or 300 <= status < 400) and rest.startswith("HTTP/")):
+            break
+    return Response(status, reason, headers, rest, url)
+
+def get(url, **kwargs):
+    return request("GET", url, **kwargs)
+
+def post(url, **kwargs):
+    return request("POST", url, **kwargs)
+
+def put(url, **kwargs):
+    return request("PUT", url, **kwargs)
+
+def patch(url, **kwargs):
+    return request("PATCH", url, **kwargs)
+
+def delete(url, **kwargs):
+    return request("DELETE", url, **kwargs)
+
+def head(url, **kwargs):
+    return request("HEAD", url, **kwargs)
+
+def download(url, path, timeout=300):
+    """saves the body of url to path"""
+    p = _sp.run([_curl(), "-sS", "-L", "--fail", "--max-time", str(timeout), "-o", str(path), url], capture_output=true)
+    if p.returncode != 0:
+        raise ConnectionError(p.stderr.strip() or ("download failed: " + url))
+    return str(path)

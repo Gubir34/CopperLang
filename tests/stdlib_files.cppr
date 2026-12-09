@@ -1,0 +1,57 @@
+import os, shutil, glob, fnmatch, csv, tempfile
+from pathlib import Path
+
+root = tempfile.mkdtemp(prefix="copper_files_")
+base = Path(root)
+def rel(p):
+    return Path(str(p)).relative_to(base).as_posix()
+
+(base / "sub").mkdir(parents=True)
+f = base / "sub" / "notes.tar.gz"
+f.write_text("hello\nworld\n")
+print(f.name, f.stem, f.suffix, f.suffixes, f.parent.name, f.exists(), f.is_file(), (base / "sub").is_dir(), f.read_text().splitlines())
+print((Path("a/b") / "c").as_posix(), Path("a/b.txt").with_suffix(".md").as_posix(), Path("a/b.txt").with_name("z.py").as_posix(), rel(f))
+(base / "a.txt").touch()
+(base / "b.py").write_text("x")
+print(sorted([p.name for p in base.iterdir()]), sorted([rel(p) for p in base.glob("*.txt")]), sorted([p.name for p in base.rglob("*.gz")]))
+print(sorted([os.path.basename(p) for p in glob.glob(os.path.join(root, "*"))]), len(glob.glob(os.path.join(root, "**", "*"), recursive=True)))
+print(fnmatch.fnmatch("data.csv", "*.csv"), fnmatch.fnmatch("x.py", "*.[ch]"), fnmatch.filter(["a.c", "b.h", "c.py"], "*.[ch]"))
+
+shutil.copytree(str(base / "sub"), str(base / "copy"))
+shutil.move(str(base / "b.py"), str(base / "moved.py"))
+shutil.copyfile(str(base / "moved.py"), str(base / "dup.py"))
+print(sorted(os.listdir(root)), (base / "copy" / "notes.tar.gz").read_text() == "hello\nworld\n", read_file(str(base / "dup.py")))
+
+for d, dirs, files in os.walk(root):
+    print(rel(d) if d != root else ".", sorted(dirs), sorted(files))
+st = os.stat(str(f))
+print(st.st_size, st["st_size"], st[6], len(st), type(st.st_mtime), os.path.getsize(str(f)), f.stat().st_size)
+
+with open(str(base / "t.csv"), "w") as fh:
+    w = csv.writer(fh)
+    w.writerow(["name", "note"])
+    w.writerow(["Ali", 'says "hi", ok'])
+    w.writerow(["Ayşe", "multi\nline"])
+with open(str(base / "t.csv")) as fh:
+    print(list(csv.reader(fh)))
+with open(str(base / "t.csv")) as fh:
+    print([row["name"] for row in csv.DictReader(fh)])
+with open(str(base / "d.csv"), "w") as fh:
+    dw = csv.DictWriter(fh, ["a", "b"])
+    dw.writeheader()
+    dw.writerows([{"a": 1, "b": 2}, {"a": 3}])
+print(repr(read_file(str(base / "d.csv"))), list(csv.reader(["x;y", "1;2"], delimiter=";")))
+
+with tempfile.TemporaryDirectory(prefix="inner_") as td:
+    write_file(os.path.join(td, "x.txt"), "x")
+    print(os.path.basename(td).startswith("inner_"), os.listdir(td))
+print(os.path.exists(td))
+with tempfile.NamedTemporaryFile(suffix=".log", dir=root) as tf:
+    tf.write("one\ntwo\n")
+    tf.seek(0)
+    print(tf.read().split(), tf.name.endswith(".log"), os.path.dirname(tf.name) == root)
+    name = tf.name
+print(os.path.exists(name))
+
+shutil.rmtree(root)
+print(os.path.exists(root))

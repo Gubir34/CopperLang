@@ -1,0 +1,56 @@
+# copy: shallow and deep copies
+
+class Error(Exception):
+    pass
+
+def copy(x):
+    if isinstance(x, list):
+        return list(x)
+    if isinstance(x, dict):
+        return dict(x)
+    if isinstance(x, set):
+        return set(x)
+    if hasattr(x, "__copy__"):
+        return x.__copy__()
+    if type(x) in ("int", "float", "str", "bool", "nil", "tuple", "function", "builtin", "class", "module", "range"):
+        return x
+    new = object.__new__(x.__class__)
+    for k, v in vars(x).items():
+        object.__setattr__(new, k, v)
+    return new
+
+def deepcopy(x, memo=nil):
+    if memo == nil:
+        memo = {}
+    key = id(x)
+    if key in memo:
+        return memo[key]
+    if isinstance(x, list):
+        result = []
+        memo[key] = result
+        for item in x:
+            result.append(deepcopy(item, memo))
+        return result
+    if isinstance(x, dict):
+        result = {}
+        memo[key] = result
+        for k, v in x.items():
+            result[deepcopy(k, memo)] = deepcopy(v, memo)
+        return result
+    if isinstance(x, tuple):
+        result = tuple([deepcopy(item, memo) for item in x])
+        memo[key] = result
+        return result
+    if isinstance(x, set):
+        result = set([deepcopy(item, memo) for item in x])
+        memo[key] = result
+        return result
+    if hasattr(x, "__deepcopy__"):
+        return x.__deepcopy__(memo)
+    if type(x) in ("int", "float", "str", "bool", "nil", "function", "builtin", "class", "module", "range"):
+        return x
+    new = object.__new__(x.__class__)
+    memo[key] = new
+    for k, v in vars(x).items():
+        object.__setattr__(new, k, deepcopy(v, memo))
+    return new

@@ -8,7 +8,12 @@
 #define M_E 2.71828182845904523536
 #endif
 
-void registerStdlib(void);   /* math, time, random, os, json */
+void registerStdlib(void);   /* math, time, random, os, json and the ones below */
+void registerRe(void);       /* re */
+void registerHashing(void);  /* hashlib, base64 */
+void registerSystem(void);   /* subprocess, sys */
+#include "../object.h"
+void systemExtendOs(ObjModule* os);   /* os.path, getcwd, environ ... (system.c) */
 void registerTui(void);      /* tui */
 void registerGui(void);      /* gui (raises ImportError when built without libui) */
 

@@ -217,6 +217,8 @@ static ObjModule* initMath(void) {
 
 NATIVE(t_time) { UNUSED; RETURN(FLOAT_VAL(platform_time())); }
 NATIVE(t_clock) { UNUSED; RETURN(FLOAT_VAL(platform_clock())); }
+NATIVE(t_time_ns) { UNUSED; RETURN(INT_VAL(platform_timeNs())); }
+NATIVE(t_monotonic_ns) { UNUSED; RETURN(INT_VAL((int64_t)(platform_clock() * 1e9))); }
 
 NATIVE(t_sleep) {
     UNUSED;
@@ -235,6 +237,52 @@ NATIVE(t_strftime) {
     char buf[512];
     size_t n = strftime(buf, sizeof buf, fmt->chars, tm);
     RETURN(OBJ_VAL(copyString(buf, (int)n)));
+}
+
+/* (year, month, day, hour, minute, second, weekday (0 = Monday), yearday, isdst) */
+static Value tmTuple(struct tm* tm) {
+    Value items[9] = {INT_VAL(tm->tm_year + 1900), INT_VAL(tm->tm_mon + 1), INT_VAL(tm->tm_mday),
+                      INT_VAL(tm->tm_hour), INT_VAL(tm->tm_min), INT_VAL(tm->tm_sec),
+                      INT_VAL((tm->tm_wday + 6) % 7), INT_VAL(tm->tm_yday + 1), INT_VAL(tm->tm_isdst > 0)};
+    return OBJ_VAL(newTuple(9, items));
+}
+
+NATIVE(t_localtime) {
+    time_t t = argc > 0 && IS_NUMBER(args[0]) ? (time_t)floor(AS_NUMBER(args[0])) : time(NULL);
+    struct tm* tm = localtime(&t);
+    if (!tm) return vm_raise(vm.valueError, "timestamp out of range");
+    RETURN(tmTuple(tm));
+}
+
+NATIVE(t_gmtime) {
+    time_t t = argc > 0 && IS_NUMBER(args[0]) ? (time_t)floor(AS_NUMBER(args[0])) : time(NULL);
+    struct tm* tm = gmtime(&t);
+    if (!tm) return vm_raise(vm.valueError, "timestamp out of range");
+    RETURN(tmTuple(tm));
+}
+
+/* mktime((year, month, day, hour, minute, second, ...)): local time -> timestamp */
+NATIVE(t_mktime) {
+    UNUSED;
+    if (!IS_SEQ(args[0]) || AS_LIST(args[0])->items.count < 6) return vm_raise(vm.typeError, "mktime() needs a time tuple");
+    Value* v = AS_LIST(args[0])->items.values;
+    struct tm tm;
+    memset(&tm, 0, sizeof tm);
+    int64_t f[6];
+    for (int i = 0; i < 6; i++) {
+        if (!IS_INT(v[i])) return vm_raise(vm.typeError, "mktime() needs integers");
+        f[i] = AS_INT(v[i]);
+    }
+    tm.tm_year = (int)f[0] - 1900;
+    tm.tm_mon = (int)f[1] - 1;
+    tm.tm_mday = (int)f[2];
+    tm.tm_hour = (int)f[3];
+    tm.tm_min = (int)f[4];
+    tm.tm_sec = (int)f[5];
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
+    if (t == (time_t)-1) return vm_raise(vm.valueError, "mktime argument out of range");
+    RETURN(FLOAT_VAL((double)t));
 }
 
 NATIVE(t_date) {
@@ -263,6 +311,12 @@ static ObjModule* initTime(void) {
     defineNative(&m->globals, "sleep", t_sleep, 1, 1);
     defineNative(&m->globals, "strftime", t_strftime, 1, 2);
     defineNative(&m->globals, "date", t_date, 0, 1);
+    defineNative(&m->globals, "localtime", t_localtime, 0, 1);
+    defineNative(&m->globals, "gmtime", t_gmtime, 0, 1);
+    defineNative(&m->globals, "mktime", t_mktime, 1, 1);
+    defineNative(&m->globals, "monotonic", t_clock, 0, 0);
+    defineNative(&m->globals, "time_ns", t_time_ns, 0, 0);
+    defineNative(&m->globals, "monotonic_ns", t_monotonic_ns, 0, 0);
     vm_pop();
     return m;
 }
@@ -413,9 +467,13 @@ NATIVE(o_listdir) {
     ObjList* l = newList();
     vm_pushRoot(OBJ_VAL(l));
     bool ok = platform_listDir(path, listCb, l);
+    if (!ok) {
+        vm_popRoot();
+        return vm_raise(vm.ioError, "cannot list directory '%s'", path);
+    }
+    ok = sortList(l, NIL_VAL, false);
     vm_popRoot();
-    if (!ok) return vm_raise(vm.ioError, "cannot list directory '%s'", path);
-    sortList(l, NIL_VAL, false);
+    if (!ok) return false;
     RETURN(OBJ_VAL(l));
 }
 
@@ -477,88 +535,244 @@ static ObjModule* initOs(void) {
     defineValue(&m->globals, "name", OBJ_VAL(cstr(COPPER_OS)));
     defineValue(&m->globals, "sep", OBJ_VAL(copyString(PATH_SEP == '/' ? "/" : "\\", 1)));
     defineValue(&m->globals, "args", OBJ_VAL(vm.argv));
+    defineNative(&m->globals, "unlink", o_remove, 1, 1);
+    systemExtendOs(m);
     vm_pop();
     return m;
 }
 
 /* ================================ json ================================ */
 
-static bool jsonEncode(StrBuf* sb, Value v, int indent, int level) {
-    if (level > 200) return vm_raise(vm.valueError, "json: nesting too deep");
-    if (IS_NIL(v)) { sb_puts(sb, "null"); return true; }
-    if (IS_BOOL(v) || IS_INT(v)) {
-        ObjString* s = vm_toString(v);
-        sb_append(sb, s->chars, s->length);
-        return true;
+/* json.dumps options; the defaults are Python's, except ensure_ascii (off: text stays readable) */
+typedef struct {
+    bool pretty;            /* indent given: every item on its own line */
+    const char* indent;
+    int indentLen;
+    const char* itemSep;
+    int itemSepLen;
+    const char* keySep;
+    int keySepLen;
+    bool sortKeys;
+    bool ensureAscii;
+    bool allowNan;
+    bool skipKeys;
+    Value defaultFn;        /* nil, or called with values json cannot encode */
+} JsonOpts;
+
+static void jsonNewline(StrBuf* sb, const JsonOpts* o, int level) {
+    sb_putc(sb, '\n');
+    for (int k = 0; k < level; k++) sb_append(sb, o->indent, o->indentLen);
+}
+
+static void jsonString(StrBuf* sb, ObjString* s, bool ensureAscii) {
+    sb_putc(sb, '"');
+    for (int i = 0; i < s->length;) {
+        unsigned char c = (unsigned char)s->chars[i];
+        const char* esc = NULL;
+        switch (c) {
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            default: break;
+        }
+        if (esc) {
+            sb_puts(sb, esc);
+            i++;
+        } else if (c < 0x20) {
+            sb_printf(sb, "\\u%04x", c);
+            i++;
+        } else if (c < 0x80 || !ensureAscii) {
+            sb_putc(sb, (char)c);
+            i++;
+        } else {
+            int cp;
+            int n = utf8Decode(s->chars + i, s->length - i, &cp);
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                sb_printf(sb, "\\u%04x\\u%04x", 0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+            } else {
+                sb_printf(sb, "\\u%04x", cp);
+            }
+            i += n;
+        }
     }
+    sb_putc(sb, '"');
+}
+
+/* a dict key as JSON wants it; *out stays NULL for a key skipkeys drops */
+static bool jsonKey(Value k, const JsonOpts* o, ObjString** out) {
+    *out = NULL;
+    if (IS_STRING(k)) *out = AS_STRING(k);
+    else if (IS_BOOL(k)) *out = cstr(AS_BOOL(k) ? "true" : "false");
+    else if (IS_NIL(k)) *out = cstr("null");
+    else if (IS_INT(k) || IS_FLOAT(k)) {
+        if (IS_FLOAT(k) && (isnan(AS_FLOAT(k)) || isinf(AS_FLOAT(k))))
+            *out = cstr(isnan(AS_FLOAT(k)) ? "NaN" : AS_FLOAT(k) > 0 ? "Infinity" : "-Infinity");
+        else if (!(*out = vm_toString(k))) return false;
+    } else if (!o->skipKeys) {
+        return vm_raise(vm.typeError, "keys must be str, int, float, bool or None, not %s", valueTypeName(k));
+    }
+    return true;
+}
+
+static ObjList* sortingKeys;   /* qsort has no context argument */
+static int compareKeyIndex(const void* a, const void* b) {
+    ObjString* x = AS_STRING(sortingKeys->items.values[*(const int*)a]);
+    ObjString* y = AS_STRING(sortingKeys->items.values[*(const int*)b]);
+    int n = x->length < y->length ? x->length : y->length;
+    int c = memcmp(x->chars, y->chars, (size_t)n);
+    return c != 0 ? c : x->length - y->length;
+}
+
+static bool jsonEncode(StrBuf* sb, Value v, const JsonOpts* o, int level) {
+    if (level > 500) return vm_raise(vm.valueError, "json: nesting too deep (circular reference?)");
+    if (IS_NIL(v)) { sb_puts(sb, "null"); return true; }
+    if (IS_BOOL(v)) { sb_puts(sb, AS_BOOL(v) ? "true" : "false"); return true; }
+    if (IS_INT(v)) { sb_printf(sb, "%lld", (long long)AS_INT(v)); return true; }
     if (IS_FLOAT(v)) {
-        if (isnan(AS_FLOAT(v)) || isinf(AS_FLOAT(v))) { sb_puts(sb, "null"); return true; }
+        double d = AS_FLOAT(v);
+        if (isnan(d) || isinf(d)) {
+            if (!o->allowNan)
+                return vm_raise(vm.valueError, "Out of range float values are not JSON compliant: %s",
+                                isnan(d) ? "nan" : d > 0 ? "inf" : "-inf");
+            sb_puts(sb, isnan(d) ? "NaN" : d > 0 ? "Infinity" : "-Infinity");
+            return true;
+        }
         ObjString* s = vm_toString(v);
+        if (!s) return false;
         sb_append(sb, s->chars, s->length);
         return true;
     }
     if (IS_STRING(v)) {
-        ObjString* s = AS_STRING(v);
-        sb_putc(sb, '"');
-        for (int i = 0; i < s->length; i++) {
-            unsigned char c = (unsigned char)s->chars[i];
-            switch (c) {
-                case '"': sb_puts(sb, "\\\""); break;
-                case '\\': sb_puts(sb, "\\\\"); break;
-                case '\n': sb_puts(sb, "\\n"); break;
-                case '\r': sb_puts(sb, "\\r"); break;
-                case '\t': sb_puts(sb, "\\t"); break;
-                default:
-                    if (c < 0x20) sb_printf(sb, "\\u%04x", c);
-                    else sb_putc(sb, (char)c);
-            }
-        }
-        sb_putc(sb, '"');
+        jsonString(sb, AS_STRING(v), o->ensureAscii);
         return true;
     }
     if (IS_SEQ(v)) {
         ObjList* l = AS_LIST(v);
+        if (l->items.count == 0) { sb_puts(sb, "[]"); return true; }
         sb_putc(sb, '[');
         for (int i = 0; i < l->items.count; i++) {
-            if (i) sb_putc(sb, ',');
-            if (indent > 0) { sb_putc(sb, '\n'); for (int k = 0; k < indent * (level + 1); k++) sb_putc(sb, ' '); }
-            if (!jsonEncode(sb, l->items.values[i], indent, level + 1)) return false;
+            if (i) sb_append(sb, o->itemSep, o->itemSepLen);
+            if (o->pretty) jsonNewline(sb, o, level + 1);
+            if (!jsonEncode(sb, l->items.values[i], o, level + 1)) return false;
         }
-        if (indent > 0 && l->items.count > 0) { sb_putc(sb, '\n'); for (int k = 0; k < indent * level; k++) sb_putc(sb, ' '); }
+        if (o->pretty) jsonNewline(sb, o, level);
         sb_putc(sb, ']');
         return true;
     }
     if (IS_DICT(v)) {
         Table* t = &AS_DICT(v)->table;
-        sb_putc(sb, '{');
-        bool first = true;
+        if (t->count == 0) { sb_puts(sb, "{}"); return true; }
+        /* key strings first, kept reachable in a list */
+        ObjList* keys = newList();
+        vm_pushRoot(OBJ_VAL(keys));
+        ObjList* vals = newList();
+        vm_pushRoot(OBJ_VAL(vals));
         for (int i = 0; i < t->entryCount; i++) {
-            Entry* e = &t->entries[i];
-            if (!e->live) continue;
-            if (!first) sb_putc(sb, ',');
-            first = false;
-            if (indent > 0) { sb_putc(sb, '\n'); for (int k = 0; k < indent * (level + 1); k++) sb_putc(sb, ' '); }
-            ObjString* ks = vm_toString(e->key);
-            if (!ks) return false;
-            if (!jsonEncode(sb, OBJ_VAL(ks), 0, 0)) return false;
-            sb_puts(sb, indent > 0 ? ": " : ":");
-            if (!jsonEncode(sb, e->value, indent, level + 1)) return false;
+            if (!t->entries[i].live) continue;
+            Value k = t->entries[i].key, val = t->entries[i].value;
+            ObjString* ks;
+            if (!jsonKey(k, o, &ks)) {
+                vm_popRoot();
+                vm_popRoot();
+                return false;
+            }
+            if (!ks) continue;
+            listAppend(keys, OBJ_VAL(ks));
+            listAppend(vals, val);
         }
-        if (indent > 0 && t->count > 0) { sb_putc(sb, '\n'); for (int k = 0; k < indent * level; k++) sb_putc(sb, ' '); }
+        int n = keys->items.count;
+        int* order = (int*)malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+        for (int i = 0; i < n; i++) order[i] = i;
+        if (o->sortKeys && n > 1) {
+            sortingKeys = keys;
+            qsort(order, (size_t)n, sizeof(int), compareKeyIndex);
+            sortingKeys = NULL;
+        }
+        sb_putc(sb, '{');
+        bool ok = true;
+        for (int j = 0; j < n && ok; j++) {
+            int i = order[j];
+            if (j) sb_append(sb, o->itemSep, o->itemSepLen);
+            if (o->pretty) jsonNewline(sb, o, level + 1);
+            jsonString(sb, AS_STRING(keys->items.values[i]), o->ensureAscii);
+            sb_append(sb, o->keySep, o->keySepLen);
+            ok = jsonEncode(sb, vals->items.values[i], o, level + 1);
+        }
+        free(order);
+        vm_popRoot();
+        vm_popRoot();
+        if (!ok) return false;
+        if (o->pretty && n > 0) jsonNewline(sb, o, level);
         sb_putc(sb, '}');
         return true;
     }
-    return vm_raise(vm.typeError, "json: cannot encode '%s'", valueTypeName(v));
+    if (!IS_NIL(o->defaultFn)) {
+        Value r;
+        if (!vm_call(o->defaultFn, 1, &v, &r)) return false;
+        vm_pushRoot(r);
+        bool ok = jsonEncode(sb, r, o, level + 1);
+        vm_popRoot();
+        return ok;
+    }
+    return vm_raise(vm.typeError, "Object of type %s is not JSON serializable", valueTypeName(v));
 }
 
+/* dumps(obj, indent=nil, *, separators, sort_keys, ensure_ascii, allow_nan, skipkeys, default) */
 NATIVE(j_dumps) {
-    int64_t indent = 0;
-    Value iv;
-    if (argc > 1 && !argInt(args[1], "dumps", 2, &indent)) return false;
-    if (getKwarg("indent", &iv) && !argInt(iv, "dumps", 2, &indent)) return false;
+    JsonOpts o;
+    o.pretty = false;
+    o.indent = "";
+    o.indentLen = 0;
+    o.sortKeys = false;
+    o.ensureAscii = false;
+    o.allowNan = true;
+    o.skipKeys = false;
+    o.defaultFn = NIL_VAL;
+    char spaces[64];
+    Value iv = argc > 1 ? args[1] : NIL_VAL;
+    if (argc <= 1) getKwarg("indent", &iv);
+    if (IS_INT(iv)) {
+        int64_t n = AS_INT(iv);
+        if (n < 0) n = 0;
+        if (n > 63) n = 63;
+        memset(spaces, ' ', (size_t)n);
+        o.indent = spaces;
+        o.indentLen = (int)n;
+        o.pretty = true;
+    } else if (IS_STRING(iv)) {
+        o.indent = AS_CSTRING(iv);
+        o.indentLen = AS_STRING(iv)->length;
+        o.pretty = true;
+    } else if (!IS_NIL(iv)) {
+        return vm_raise(vm.typeError, "indent must be an int or a str, not %s", valueTypeName(iv));
+    }
+    o.itemSep = o.pretty ? "," : ", ";
+    o.itemSepLen = (int)strlen(o.itemSep);
+    o.keySep = ": ";
+    o.keySepLen = 2;
+    Value v;
+    if (getKwarg("separators", &v) && !IS_NIL(v)) {
+        if (!IS_SEQ(v) || AS_LIST(v)->items.count != 2 || !IS_STRING(AS_LIST(v)->items.values[0]) ||
+            !IS_STRING(AS_LIST(v)->items.values[1]))
+            return vm_raise(vm.typeError, "separators must be an (item_separator, key_separator) pair of strings");
+        o.itemSep = AS_CSTRING(AS_LIST(v)->items.values[0]);
+        o.itemSepLen = AS_STRING(AS_LIST(v)->items.values[0])->length;
+        o.keySep = AS_CSTRING(AS_LIST(v)->items.values[1]);
+        o.keySepLen = AS_STRING(AS_LIST(v)->items.values[1])->length;
+    }
+    if (getKwarg("sort_keys", &v)) o.sortKeys = !isFalsey(v);
+    if (getKwarg("ensure_ascii", &v)) o.ensureAscii = !isFalsey(v);
+    if (getKwarg("allow_nan", &v)) o.allowNan = !isFalsey(v);
+    if (getKwarg("skipkeys", &v)) o.skipKeys = !isFalsey(v);
+    if (getKwarg("default", &v)) o.defaultFn = v;
     StrBuf sb;
     sb_init(&sb);
-    if (!jsonEncode(&sb, args[0], (int)indent, 0)) { sb_free(&sb); return false; }
+    if (!jsonEncode(&sb, args[0], &o, 0)) { sb_free(&sb); return false; }
     ObjString* s = copyString(sb.data ? sb.data : "", sb.length);
     sb_free(&sb);
     RETURN(OBJ_VAL(s));
@@ -575,6 +789,16 @@ static bool jsonParse(JsonP* p, Value* out, int depth) {
     jsonWs(p);
     if (p->pos >= p->len) return vm_raise(vm.valueError, "json: unexpected end of input");
     char c = p->s[p->pos];
+    /* NaN, Infinity and -Infinity, which json.dumps writes (as Python's json does) */
+    static const char* const specials[] = {"NaN", "Infinity", "-Infinity"};
+    for (int k = 0; k < 3; k++) {
+        int n = (int)strlen(specials[k]);
+        if (p->len - p->pos >= n && memcmp(p->s + p->pos, specials[k], (size_t)n) == 0) {
+            p->pos += n;
+            *out = FLOAT_VAL(k == 0 ? NAN : k == 1 ? INFINITY : -INFINITY);
+            return true;
+        }
+    }
     if (c == '{') {
         p->pos++;
         ObjDict* d = newDict();
@@ -712,4 +936,7 @@ void registerStdlib(void) {
     registerNativeModule("random", initRandom);
     registerNativeModule("os", initOs);
     registerNativeModule("json", initJson);
+    registerRe();
+    registerHashing();
+    registerSystem();
 }

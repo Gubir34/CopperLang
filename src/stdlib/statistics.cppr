@@ -1,0 +1,122 @@
+# statistics: averages and spread of numeric data
+
+import math
+
+class StatisticsError(ValueError):
+    pass
+
+def _data(data):
+    xs = list(data)
+    if not xs:
+        raise StatisticsError("no data points")
+    return xs
+
+def mean(data):
+    xs = _data(data)
+    return sum(xs) / len(xs)
+
+def fmean(data, weights=nil):
+    xs = _data(data)
+    if weights == nil:
+        return float(sum(xs)) / len(xs)
+    ws = list(weights)
+    return sum([x * w for x, w in zip(xs, ws)]) / sum(ws)
+
+def geometric_mean(data):
+    xs = _data(data)
+    return math.exp(sum([math.log(x) for x in xs]) / len(xs))
+
+def harmonic_mean(data):
+    xs = _data(data)
+    if any(x == 0 for x in xs):
+        return 0
+    return len(xs) / sum([1 / x for x in xs])
+
+def median(data):
+    xs = sorted(_data(data))
+    n = len(xs)
+    if n % 2 == 1:
+        return xs[n // 2]
+    return (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+def median_low(data):
+    xs = sorted(_data(data))
+    n = len(xs)
+    return xs[n // 2] if n % 2 == 1 else xs[n // 2 - 1]
+
+def median_high(data):
+    xs = sorted(_data(data))
+    return xs[len(xs) // 2]
+
+def mode(data):
+    xs = _data(data)
+    counts = {}
+    for x in xs:
+        counts[x] = counts.get(x, 0) + 1
+    best = xs[0]
+    for x in xs:
+        if counts[x] > counts[best]:
+            best = x
+    return best
+
+def multimode(data):
+    xs = list(data)
+    if not xs:
+        return []
+    counts = {}
+    for x in xs:
+        counts[x] = counts.get(x, 0) + 1
+    top = max(counts.values())
+    return [x for x, c in counts.items() if c == top]
+
+def _ss(xs, c=nil):
+    m = sum(xs) / len(xs) if c == nil else c
+    return sum([(x - m) ** 2 for x in xs])
+
+def pvariance(data, mu=nil):
+    xs = _data(data)
+    return _ss(xs, mu) / len(xs)
+
+def variance(data, xbar=nil):
+    xs = list(data)
+    if len(xs) < 2:
+        raise StatisticsError("variance requires at least two data points")
+    return _ss(xs, xbar) / (len(xs) - 1)
+
+def pstdev(data, mu=nil):
+    return math.sqrt(pvariance(data, mu))
+
+def stdev(data, xbar=nil):
+    return math.sqrt(variance(data, xbar))
+
+def quantiles(data, n=4):
+    xs = sorted(_data(data))
+    m = len(xs)
+    if m < 2:
+        raise StatisticsError("must have at least two data points")
+    result = []
+    for i in range(1, n):
+        j = i * (m - 1) / n
+        lo = math.floor(j)
+        frac = j - lo
+        hi = min(lo + 1, m - 1)
+        result.append(xs[lo] + (xs[hi] - xs[lo]) * frac)
+    return result
+
+def correlation(x, y):
+    xs = list(x)
+    ys = list(y)
+    if len(xs) != len(ys) or len(xs) < 2:
+        raise StatisticsError("correlation requires two inputs of the same length, at least two points")
+    mx = mean(xs)
+    my = mean(ys)
+    sxy = sum([(a - mx) * (b - my) for a, b in zip(xs, ys)])
+    return sxy / math.sqrt(_ss(xs) * _ss(ys))
+
+def linear_regression(x, y):
+    xs = list(x)
+    ys = list(y)
+    mx = mean(xs)
+    my = mean(ys)
+    slope = sum([(a - mx) * (b - my) for a, b in zip(xs, ys)]) / _ss(xs)
+    return slope, my - slope * mx

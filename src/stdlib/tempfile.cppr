@@ -1,0 +1,158 @@
+# tempfile: temporary files and directories.
+# gettempdir, mkdtemp, mktemp, TemporaryDirectory, NamedTemporaryFile, TemporaryFile.
+import os
+import shutil
+import sys
+import time
+
+TMP_MAX = 10000
+tempdir = nil
+
+_alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_"
+# a private generator, so random.seed() in user code cannot make two runs pick the same names
+_state = [(time.time_ns() // 1000 + os.getpid() * 7919) % 2147483648]
+
+
+def _random_name():
+    out = []
+    for _ in range(8):
+        _state[0] = (_state[0] * 1103515245 + 12345) % 2147483648
+        out.append(_alphabet[(_state[0] >> 16) % len(_alphabet)])
+    return "".join(out)
+
+
+def gettempprefix():
+    return "tmp"
+
+
+def gettempdir():
+    global tempdir
+    if tempdir is nil:
+        candidates = []
+        for name in ["TMPDIR", "TEMP", "TMP"]:
+            value = os.environ.get(name)
+            if value:
+                candidates.append(value)
+        if sys.platform == "win32":
+            candidates.extend([os.path.expanduser("~\\AppData\\Local\\Temp"), "C:\\TEMP", "C:\\TMP"])
+        else:
+            candidates.extend(["/tmp", "/var/tmp", "/usr/tmp"])
+        candidates.append(os.getcwd())
+        for d in candidates:
+            if os.path.isdir(d):
+                tempdir = os.path.abspath(d)
+                break
+    return tempdir
+
+
+def _base(dir):
+    return gettempdir() if dir is nil else str(dir)
+
+
+def mktemp(suffix="", prefix="tmp", dir=nil):
+    """Return a name that does not exist yet (nothing is created, so another process may take it)."""
+    base = _base(dir)
+    for _ in range(TMP_MAX):
+        path = os.path.join(base, prefix + _random_name() + suffix)
+        if not os.path.exists(path):
+            return path
+    raise FileExistsError("no usable temporary name found")
+
+
+def mkdtemp(suffix="", prefix="tmp", dir=nil):
+    """Create a new directory and return its path; removing it is up to the caller."""
+    base = _base(dir)
+    for _ in range(TMP_MAX):
+        path = os.path.join(base, prefix + _random_name() + suffix)
+        if os.path.exists(path):
+            continue
+        try:
+            os.mkdir(path)
+            return path
+        except OSError:
+            if not os.path.isdir(base):
+                raise
+    raise FileExistsError("no usable temporary directory name found")
+
+
+def _exclusive(mode):
+    if "x" in mode:
+        return mode
+    if "w" in mode:
+        return mode.replace("w", "x")
+    raise ValueError("invalid mode for a temporary file: " + repr(mode))
+
+
+def _create(mode, suffix, prefix, dir):
+    base = _base(dir)
+    mode = _exclusive(mode)
+    for _ in range(TMP_MAX):
+        path = os.path.join(base, prefix + _random_name() + suffix)
+        try:
+            return open(path, mode), path
+        except FileExistsError:
+            continue
+    raise FileExistsError("no usable temporary file name found")
+
+
+class TemporaryDirectory:
+    def __init__(self, suffix="", prefix="tmp", dir=nil, ignore_cleanup_errors=False):
+        self.name = mkdtemp(suffix, prefix, dir)
+        self._ignore = ignore_cleanup_errors
+        self._done = False
+
+    def __repr__(self):
+        return "<TemporaryDirectory " + repr(self.name) + ">"
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, kind, exc, tb):
+        self.cleanup()
+        return False
+
+    def cleanup(self):
+        if not self._done:
+            self._done = True
+            shutil.rmtree(self.name, ignore_errors=self._ignore)
+
+
+class _TemporaryFileWrapper:
+    def __init__(self, file, name, delete):
+        self.file = file
+        self.name = name
+        self.delete = delete
+        self.closed = False
+
+    def __repr__(self):
+        return "<tempfile " + repr(self.name) + ">"
+
+    def __getattr__(self, attr):
+        return getattr(self.file, attr)
+
+    def __iter__(self):
+        return iter(self.file)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.file.close()
+            if self.delete and os.path.exists(self.name):
+                os.remove(self.name)
+
+
+def NamedTemporaryFile(mode="w+", suffix="", prefix="tmp", dir=nil, delete=True, encoding=nil):
+    """An open file with a visible name; it is deleted on close() unless delete=False."""
+    f, path = _create(mode, suffix, prefix, dir)
+    return _TemporaryFileWrapper(f, path, delete)
+
+
+def TemporaryFile(mode="w+", suffix="", prefix="tmp", dir=nil, encoding=nil):
+    return NamedTemporaryFile(mode, suffix, prefix, dir, True)

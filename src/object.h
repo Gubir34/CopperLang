@@ -114,6 +114,9 @@ typedef struct ObjClass {
     struct ObjClass* superclass;
     Table methods;   /* methods and class attributes */
     bool hasProperties;  /* some method-table entry (here or inherited) is a property */
+    bool hasSetattr;     /* __setattr__ defined here or inherited: attribute stores go through it */
+    bool hasTruth;       /* __bool__ or __len__ defined here or inherited: they decide truth */
+    bool hasHash;        /* __hash__ defined here or inherited: dict/set keys use __hash__ and __eq__ */
 } ObjClass;
 
 typedef void (*ForeignFree)(void* data);

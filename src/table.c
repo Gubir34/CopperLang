@@ -33,10 +33,18 @@ void tableClear(Table* table) {
     freeTable(table);
 }
 
-static bool keysEqual(Value a, uint32_t ha, Entry* e) {
-    if (e->hash != ha) return false;
-    if (IS_OBJ(a) && IS_OBJ(e->key) && AS_OBJ(a) == AS_OBJ(e->key)) return true;
-    return valuesEqual(a, e->key);
+#define SLOT_RETRY (-3)   /* findSlot: a __eq__ hook changed the table, or failed (vm.hookError) */
+
+/* keys whose equality must go through __eq__: instances of a class with __hash__, and tuples holding them */
+static bool hookedKey(Value v) {
+    if (!IS_OBJ(v)) return false;
+    if (IS_INSTANCE(v)) return AS_INSTANCE(v)->klass->hasHash;
+    if (IS_TUPLE(v)) {
+        ObjTuple* t = AS_TUPLE(v);
+        for (int i = 0; i < t->items.count; i++)
+            if (hookedKey(t->items.values[i])) return true;
+    }
+    return false;
 }
 
 /* returns index slot position; *found tells whether key exists */
@@ -44,20 +52,54 @@ static int findSlot(Table* table, Value key, uint32_t hash, bool* found) {
     uint32_t mask = (uint32_t)table->indexCapacity - 1;
     uint32_t i = hash & mask;
     int tombstone = -1;
+    *found = false;
     for (;;) {
         int32_t idx = table->index[i];
-        if (idx == SLOT_EMPTY) {
-            *found = false;
-            return tombstone != -1 ? tombstone : (int)i;
-        }
+        if (idx == SLOT_EMPTY) return tombstone != -1 ? tombstone : (int)i;
         if (idx == SLOT_TOMBSTONE) {
             if (tombstone == -1) tombstone = (int)i;
-        } else if (keysEqual(key, hash, &table->entries[idx])) {
-            *found = true;
-            return (int)i;
+        } else if (table->entries[idx].hash == hash) {
+            Value other = table->entries[idx].key;
+            bool eq;
+            if (IS_OBJ(key) && IS_OBJ(other) && AS_OBJ(key) == AS_OBJ(other)) {
+                eq = true;
+            } else if (hookedKey(key) || hookedKey(other)) {
+                /* user code runs here: it may raise, or change this very table. Like CPython,
+                   start over only if the arrays moved or this entry no longer holds the key */
+                Entry* entries = table->entries;
+                int32_t* index = table->index;
+                int capacity = table->indexCapacity;
+                eq = vm_hookEquals(key, other);
+                if (vm.hookError) return SLOT_RETRY;
+                if (table->entries != entries || table->index != index || table->indexCapacity != capacity ||
+                    !table->entries[idx].live || !IS_OBJ(table->entries[idx].key) || AS_OBJ(table->entries[idx].key) != AS_OBJ(other))
+                    return SLOT_RETRY;
+            } else {
+                eq = valuesEqual(key, other);
+            }
+            if (eq) {
+                *found = true;
+                return (int)i;
+            }
         }
         i = (i + 1) & mask;
     }
+}
+
+/* findSlot again until no hook changed the table; SLOT_RETRY means give up (vm.hookError is set) */
+static int lookupSlot(Table* table, Value key, uint32_t hash, bool* found) {
+    for (int attempt = 0; attempt < 32; attempt++) {
+        if (table->indexCapacity == 0) {
+            *found = false;
+            return SLOT_EMPTY;
+        }
+        int slot = findSlot(table, key, hash, found);
+        if (slot != SLOT_RETRY) return slot;
+        if (vm.hookError) return SLOT_RETRY;
+    }
+    vm_tableChangedError();
+    *found = false;
+    return SLOT_RETRY;
 }
 
 static void rebuild(Table* table, int newIndexCap) {
@@ -83,9 +125,12 @@ static void rebuild(Table* table, int newIndexCap) {
 }
 
 bool tableGet(Table* table, Value key, Value* value) {
-    if (table->count == 0) return false;
+    /* a key with __hash__ is hashed even for an empty table, so its errors show (as in Python) */
+    if (table->count == 0 && !hookedKey(key)) return false;
+    uint32_t hash = hashValue(key);
+    if (vm.hookError || table->count == 0) return false;
     bool found;
-    int slot = findSlot(table, key, hashValue(key), &found);
+    int slot = lookupSlot(table, key, hash, &found);
     if (!found) return false;
     *value = table->entries[table->index[slot]].value;
     return true;
@@ -95,14 +140,24 @@ bool tableSet(Table* table, Value key, Value value) {
     /* key/value may be fresh objects not yet reachable: root them across allocations */
     vm_pushRoot(key);
     vm_pushRoot(value);
-    if (table->indexCapacity == 0 || (table->entryCount + 1) * 4 > table->indexCapacity * 3) {
-        int cap = table->indexCapacity == 0 ? 8 : table->indexCapacity;
-        while ((table->count + 1) * 2 > cap) cap *= 2;
-        rebuild(table, cap);
-    }
     uint32_t hash = hashValue(key);
-    bool found;
-    int slot = findSlot(table, key, hash, &found);
+    bool found = false;
+    int slot = SLOT_RETRY;
+    for (int attempt = 0; attempt < 32 && !vm.hookError; attempt++) {
+        if (table->indexCapacity == 0 || (table->entryCount + 1) * 4 > table->indexCapacity * 3) {
+            int cap = table->indexCapacity == 0 ? 8 : table->indexCapacity;
+            while ((table->count + 1) * 2 > cap) cap *= 2;
+            rebuild(table, cap);
+        }
+        slot = findSlot(table, key, hash, &found);
+        if (slot != SLOT_RETRY) break;
+    }
+    if (slot == SLOT_RETRY) {
+        if (!vm.hookError) vm_tableChangedError();
+        vm_popRoot();
+        vm_popRoot();
+        return false;
+    }
     if (found) {
         table->entries[table->index[slot]].value = value;
         vm_popRoot();
@@ -129,9 +184,11 @@ bool tableSet(Table* table, Value key, Value value) {
 }
 
 bool tableDelete(Table* table, Value key) {
-    if (table->count == 0) return false;
+    if (table->count == 0 && !hookedKey(key)) return false;
+    uint32_t hash = hashValue(key);
+    if (vm.hookError || table->count == 0) return false;
     bool found;
-    int slot = findSlot(table, key, hashValue(key), &found);
+    int slot = lookupSlot(table, key, hash, &found);
     if (!found) return false;
     Entry* e = &table->entries[table->index[slot]];
     e->live = false;

@@ -42,11 +42,11 @@ static bool isDigit(char c) { return c >= '0' && c <= '9'; }
 typedef struct { const char* word; TokenType type; } Keyword;
 static const Keyword keywords[] = {
     {"and", T_AND}, {"as", T_AS}, {"assert", T_ASSERT}, {"break", T_BREAK},
-    {"case", T_CASE}, {"class", T_CLASS}, {"continue", T_CONTINUE}, {"def", T_DEF},
+    {"class", T_CLASS}, {"continue", T_CONTINUE}, {"def", T_DEF},
     {"del", T_DEL}, {"elif", T_ELIF}, {"else", T_ELSE}, {"except", T_EXCEPT},
     {"false", T_FALSE}, {"False", T_FALSE}, {"finally", T_FINALLY}, {"fn", T_FN}, {"lambda", T_LAMBDA},
     {"for", T_FOR}, {"from", T_FROM}, {"global", T_GLOBAL}, {"if", T_IF},
-    {"import", T_IMPORT}, {"in", T_IN}, {"is", T_IS}, {"match", T_MATCH},
+    {"import", T_IMPORT}, {"in", T_IN}, {"is", T_IS},
     {"nil", T_NIL}, {"None", T_NIL}, {"nonlocal", T_NONLOCAL}, {"not", T_NOT},
     {"or", T_OR}, {"pass", T_PASS}, {"raise", T_RAISE}, {"return", T_RETURN},
     {"true", T_TRUE}, {"True", T_TRUE}, {"try", T_TRY}, {"while", T_WHILE},

@@ -1,0 +1,47 @@
+import subprocess, sys, os, hashlib, base64, tempfile
+win = sys.platform == "win32"
+
+r = subprocess.run("echo hello", shell=True, capture_output=True)
+print(type(r), r.returncode, r.stdout.strip())
+r = subprocess.run("echo out&& echo err 1>&2&& exit 3", shell=True, capture_output=True)
+print(r.returncode, r.stdout.strip(), r.stderr.strip())
+print(subprocess.check_output(["sort"], input="b\na\n").split())
+try:
+    subprocess.run("exit 1", shell=True, check=True)
+except subprocess.CalledProcessError as e:
+    print("CalledProcessError:", e.returncode, e)
+try:
+    subprocess.run(["ping", "-n", "6", "127.0.0.1"] if win else ["sleep", "5"], timeout=0.3, capture_output=True)
+except subprocess.TimeoutExpired as e:
+    print("TimeoutExpired:", e.timeout)
+try:
+    subprocess.run(["no-such-program-xyz"])
+except OSError as e:
+    print("OSError raised")
+here = tempfile.mkdtemp(prefix="copper_cwd_")
+out = subprocess.run("cd" if win else "pwd", shell=True, cwd=here, capture_output=True).stdout.strip()
+print(os.path.basename(out) == os.path.basename(here), subprocess.getoutput("echo hi"))
+os.rmdir(here)
+env = os.environ.copy()
+env["COPPER_FOO"] = "bar"
+print(subprocess.run("echo %COPPER_FOO%" if win else "echo $COPPER_FOO", shell=True, env=env, capture_output=True).stdout.strip())
+print(subprocess.which("sort") != nil, subprocess.which("nope-xyz"))
+
+print(sys.platform in ["linux", "darwin", "win32"], sys.version.startswith("CopperLang"), type(sys.argv), sys.maxsize)
+print(os.getcwd() != "", os.path.basename("/a/b/c.txt"), os.path.dirname("/a/b/c.txt"), os.path.splitext("x/y.tar.gz"), os.path.splitext(".bashrc"))
+print(os.path.join("a", "b") in ["a/b", "a\\b"], os.path.isabs("rel/x"), os.path.abspath("x") == os.path.join(os.getcwd(), "x"), os.path.split("/a/b"), os.path.expanduser("~") != "~")
+os.environ["COPPER_T"] = "1"
+print(os.environ["COPPER_T"], "COPPER_T" in os.environ, os.environ.get("COPPER_NOPE", "d"), os.getpid() > 0, os.cpu_count() > 0)
+
+print(hashlib.md5("").hexdigest(), hashlib.sha1("abc").hexdigest())
+print(hashlib.sha256("hello").hexdigest())
+print(hashlib.sha512("abc").hexdigest()[:32], hashlib.sha224("abc").hexdigest()[:16], hashlib.sha384("abc").hexdigest()[:16])
+h = hashlib.sha256()
+h.update("hel")
+h.update("lo")
+print(h.hexdigest() == hashlib.sha256("hello").hexdigest(), h.name, h.digest_size, len(h.digest()))
+print(hashlib.md5("a" * 1000).hexdigest(), hashlib.new("sha1", "x").hexdigest(), hashlib.sha256("ğüş").hexdigest()[:16])
+print(base64.b64encode("hello world"), base64.b64decode("aGVsbG8gd29ybGQ="), base64.b64encode("ğüş"), base64.b64decode(base64.b64encode("ğüş")))
+print(base64.urlsafe_b64encode("\xff\xfe"), base64.b16encode("hi"), base64.b16decode("6869"))
+sys.stdout.write("direct\n")
+print("to stderr", file=sys.stderr)

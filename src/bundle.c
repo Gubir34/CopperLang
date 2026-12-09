@@ -6,6 +6,7 @@
 #include "compiler.h"
 #include "memory.h"
 #include "modules/modules.h"
+#include "modpath.h"
 #include "native.h"
 #include "platform.h"
 #include "util.h"
@@ -385,33 +386,6 @@ static BuildModule modulesB[256];
 static int moduleCountB = 0;
 static bool buildUsesGui = false;
 
-static bool isNativeModuleName(const char* name) {
-    static const char* natives[] = {"math", "time", "random", "os", "json", "tui", "gui", NULL};
-    for (int i = 0; natives[i]; i++)
-        if (strcmp(natives[i], name) == 0) return true;
-    return false;
-}
-
-static char* findModuleFile(const char* name, const char* mainDir) {
-    char rel[1024];
-    int n = 0;
-    for (const char* p = name; *p && n < 1000; p++) rel[n++] = *p == '.' ? PATH_SEP : *p;
-    rel[n] = '\0';
-    strcat(rel, COPPER_EXT);
-    const char* dirs[3] = {mainDir, ".", getenv("COPPER_PATH")};
-    for (int i = 0; i < 3; i++) {
-        if (!dirs[i]) continue;
-        char full[2048];
-        snprintf(full, sizeof full, "%s%c%s", dirs[i], PATH_SEP, rel);
-        if (platform_fileExists(full)) {
-            char* r = (char*)malloc(strlen(full) + 1);
-            strcpy(r, full);
-            return r;
-        }
-    }
-    return NULL;
-}
-
 static bool hasModule(const char* name) {
     for (int i = 0; i < moduleCountB; i++)
         if (strcmp(modulesB[i].name, name) == 0) return true;
@@ -424,7 +398,13 @@ static bool compileForBuild(const char* name, const char* path, const char* main
         fprintf(stderr, "copper build: cannot read '%s'\n", path);
         return false;
     }
-    ObjModule* m = newModule(cstr(name), cstr(path));
+    ObjString* nameStr = cstr(name);
+    vm_pushRoot(OBJ_VAL(nameStr));
+    ObjString* pathStr = cstr(path);
+    vm_pushRoot(OBJ_VAL(pathStr));
+    ObjModule* m = newModule(nameStr, pathStr);
+    vm_popRoot();
+    vm_popRoot();
     vm_pushRoot(OBJ_VAL(m));
     ObjFunction* fn = compile(source, path, m, false);
     free(source);
@@ -454,8 +434,10 @@ static bool compileForBuild(const char* name, const char* path, const char* main
     for (int i = 0; i < n; i++)
         if (strcmp(imports[i], "gui") == 0) buildUsesGui = true;
     for (int i = 0; i < n && ok; i++) {
-        if (!isNativeModuleName(imports[i]) && !hasModule(imports[i])) {
-            char* file = findModuleFile(imports[i], mainDir);
+        if (!vm_isNativeModule(imports[i]) && !hasModule(imports[i])) {
+            char* dir = platform_dirname(path);
+            char* file = modpath_find(imports[i], dir, mainDir);
+            free(dir);
             if (file) {
                 ok = compileForBuild(imports[i], file, mainDir);
                 free(file);

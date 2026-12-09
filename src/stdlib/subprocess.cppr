@@ -1,0 +1,97 @@
+# subprocess: run programs and collect their output
+
+import _subprocess
+
+PIPE = -1
+STDOUT = -2
+DEVNULL = -3
+
+class SubprocessError(Exception):
+    pass
+
+class CalledProcessError(SubprocessError):
+    def __init__(self, returncode, cmd, output=nil, stderr=nil):
+        super().__init__("Command " + repr(cmd) + " returned non-zero exit status " + str(returncode) + ".")
+        self.returncode = returncode
+        self.cmd = cmd
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
+
+class TimeoutExpired(SubprocessError):
+    def __init__(self, cmd, timeout, output=nil, stderr=nil):
+        super().__init__("Command " + repr(cmd) + " timed out after " + str(timeout) + " seconds")
+        self.cmd = cmd
+        self.timeout = timeout
+        self.output = output
+        self.stdout = output
+        self.stderr = stderr
+
+class CompletedProcess:
+    def __init__(self, args, returncode, stdout=nil, stderr=nil):
+        self.args = args
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError(self.returncode, self.args, self.stdout, self.stderr)
+
+    def __repr__(self):
+        s = "CompletedProcess(args=" + repr(self.args) + ", returncode=" + str(self.returncode)
+        if self.stdout != nil:
+            s += ", stdout=" + repr(self.stdout)
+        if self.stderr != nil:
+            s += ", stderr=" + repr(self.stderr)
+        return s + ")"
+
+def run(args, capture_output=false, shell=false, cwd=nil, env=nil, input=nil, timeout=nil,
+        check=false, text=true, stdout=nil, stderr=nil, encoding=nil):
+    """runs args (a list, or a string for the shell) and waits for it"""
+    capture = capture_output or stdout == PIPE or stderr == PIPE or stderr == STDOUT or stdout == DEVNULL or stderr == DEVNULL
+    code, out, err = _subprocess.run(args, shell, cwd, env, input, timeout, capture)
+    if timeout != nil and code == -9:
+        raise TimeoutExpired(args, timeout, out, err)
+    if capture:
+        if stderr == STDOUT:
+            out = out + err
+            err = nil
+        if not capture_output:
+            if stdout != PIPE:
+                if stdout != DEVNULL:
+                    print(out, end="")
+                out = nil
+            if stderr != PIPE and stderr != STDOUT:
+                err = nil
+    p = CompletedProcess(args, code, out, err)
+    if check and code != 0:
+        raise CalledProcessError(code, args, out, err)
+    return p
+
+def check_output(args, **kwargs):
+    """runs args and returns its output; raises CalledProcessError if it fails"""
+    kwargs["capture_output"] = false
+    kwargs["stdout"] = PIPE
+    kwargs["check"] = true
+    return run(args, **kwargs).stdout
+
+def call(args, **kwargs):
+    return run(args, **kwargs).returncode
+
+def check_call(args, **kwargs):
+    kwargs["check"] = true
+    run(args, **kwargs)
+    return 0
+
+def getstatusoutput(cmd):
+    p = run(cmd, shell=true, capture_output=true)
+    out = p.stdout + p.stderr
+    if out.endswith("\n"):
+        out = out[:-1]
+    return p.returncode, out
+
+def getoutput(cmd):
+    return getstatusoutput(cmd)[1]
+
+which = _subprocess.which

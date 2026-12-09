@@ -1,0 +1,601 @@
+# datetime: dates, times and durations (proleptic Gregorian calendar)
+
+import time as _time
+import math as _math
+
+MINYEAR = 1
+MAXYEAR = 9999
+
+_DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+_DAYS_BEFORE_MONTH = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+_MONTHNAMES = ["", "January", "February", "March", "April", "May", "June", "July", "August",
+               "September", "October", "November", "December"]
+_DAYNAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+_US_PER_DAY = 86400000000
+
+def _is_leap(y):
+    return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+
+def _days_in_month(y, m):
+    return 29 if m == 2 and _is_leap(y) else _DAYS_IN_MONTH[m]
+
+def _days_before_year(y):
+    y1 = y - 1
+    return y1 * 365 + y1 // 4 - y1 // 100 + y1 // 400
+
+def _ymd2ord(y, m, d):
+    return _days_before_year(y) + _DAYS_BEFORE_MONTH[m] + (1 if m > 2 and _is_leap(y) else 0) + d
+
+def _ord2ymd(n):
+    n -= 1
+    n400, n = divmod(n, 146097)
+    year = n400 * 400 + 1
+    n100, n = divmod(n, 36524)
+    n4, n = divmod(n, 1461)
+    n1, n = divmod(n, 365)
+    year += n100 * 100 + n4 * 4 + n1
+    if n1 == 4 or n100 == 4:
+        return year - 1, 12, 31
+    leap = n1 == 3 and (n4 != 24 or n100 == 3)
+    month = (n + 50) >> 5
+    preceding = _DAYS_BEFORE_MONTH[month] + (1 if month > 2 and leap else 0)
+    if preceding > n:
+        month -= 1
+        preceding -= _DAYS_IN_MONTH[month] + (1 if month == 2 and leap else 0)
+    return year, month, n - preceding + 1
+
+def _check_date(year, month, day):
+    if not (MINYEAR <= year <= MAXYEAR):
+        raise ValueError("year " + str(year) + " is out of range")
+    if not (1 <= month <= 12):
+        raise ValueError("month must be in 1..12")
+    if not (1 <= day <= _days_in_month(year, month)):
+        raise ValueError("day is out of range for month")
+
+def _check_time(hour, minute, second, microsecond):
+    if not (0 <= hour <= 23):
+        raise ValueError("hour must be in 0..23")
+    if not (0 <= minute <= 59):
+        raise ValueError("minute must be in 0..59")
+    if not (0 <= second <= 59):
+        raise ValueError("second must be in 0..59")
+    if not (0 <= microsecond <= 999999):
+        raise ValueError("microsecond must be in 0..999999")
+
+class timedelta:
+    def __init__(self, days=0, seconds=0, microseconds=0, milliseconds=0, minutes=0, hours=0, weeks=0):
+        total = round(((weeks * 7 + days) * 86400 + hours * 3600 + minutes * 60 + seconds) * 1000000
+                      + milliseconds * 1000 + microseconds)
+        d, rest = divmod(int(total), _US_PER_DAY)
+        s, us = divmod(rest, 1000000)
+        self.days = d
+        self.seconds = s
+        self.microseconds = us
+
+    def _us(self):
+        return (self.days * 86400 + self.seconds) * 1000000 + self.microseconds
+
+    def total_seconds(self):
+        return self._us() / 1000000
+
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta(microseconds=self._us() + other._us())
+        if isinstance(other, date):
+            return other + self
+        raise TypeError("unsupported operand types for +: 'timedelta' and '" + type(other) + "'")
+    def __radd__(self, other):
+        return self.__add__(other)
+    def __sub__(self, other):
+        return timedelta(microseconds=self._us() - other._us())
+    def __neg__(self):
+        return timedelta(microseconds=-self._us())
+    def __pos__(self):
+        return self
+    def __abs__(self):
+        return -self if self.days < 0 else self
+    def __mul__(self, n):
+        return timedelta(microseconds=self._us() * n)
+    def __rmul__(self, n):
+        return self.__mul__(n)
+    def __truediv__(self, other):
+        if isinstance(other, timedelta):
+            return self._us() / other._us()
+        return timedelta(microseconds=self._us() / other)
+    def __floordiv__(self, other):
+        if isinstance(other, timedelta):
+            return self._us() // other._us()
+        return timedelta(microseconds=self._us() // other)
+    def __mod__(self, other):
+        return timedelta(microseconds=self._us() % other._us())
+    def __eq__(self, other):
+        return isinstance(other, timedelta) and self._us() == other._us()
+    def __lt__(self, other):
+        return self._us() < other._us()
+    def __le__(self, other):
+        return self._us() <= other._us()
+    def __gt__(self, other):
+        return self._us() > other._us()
+    def __ge__(self, other):
+        return self._us() >= other._us()
+    def __bool__(self):
+        return self._us() != 0
+    def __repr__(self):
+        parts = []
+        if self.days:
+            parts.append("days=" + str(self.days))
+        if self.seconds:
+            parts.append("seconds=" + str(self.seconds))
+        if self.microseconds:
+            parts.append("microseconds=" + str(self.microseconds))
+        return "datetime.timedelta(" + ", ".join(parts) + ")"
+    def __str__(self):
+        mm, ss = divmod(self.seconds, 60)
+        hh, mm = divmod(mm, 60)
+        s = f"{hh}:{mm:02d}:{ss:02d}"
+        if self.microseconds:
+            s += f".{self.microseconds:06d}"
+        if self.days:
+            s = str(self.days) + (" day, " if abs(self.days) == 1 else " days, ") + s
+        return s
+
+class tzinfo:
+    pass
+
+class timezone(tzinfo):
+    def __init__(self, offset, name=nil):
+        self._offset = offset
+        self._name = name
+    def utcoffset(self, dt=nil):
+        return self._offset
+    def tzname(self, dt=nil):
+        if self._name != nil:
+            return self._name
+        return "UTC" + _offset_text(self._offset, ":")
+    def __repr__(self):
+        return "datetime.timezone(" + repr(self._offset) + ")"
+    def __eq__(self, other):
+        return isinstance(other, timezone) and self._offset == other._offset
+
+def _offset_text(td, sep):
+    total = td.days * 86400 + td.seconds
+    sign = "+"
+    if total < 0:
+        sign = "-"
+        total = -total
+    hh, rest = divmod(total, 3600)
+    mm = rest // 60
+    return f"{sign}{hh:02d}{sep}{mm:02d}"
+
+timezone.utc = timezone(timedelta(0), "UTC")
+UTC = timezone.utc
+
+def _strftime(obj, fmt):
+    out = []
+    i = 0
+    n = len(fmt)
+    y = obj.year if hasattr(obj, "year") else 1900
+    mo = obj.month if hasattr(obj, "month") else 1
+    d = obj.day if hasattr(obj, "day") else 1
+    hh = obj.hour if hasattr(obj, "hour") else 0
+    mi = obj.minute if hasattr(obj, "minute") else 0
+    ss = obj.second if hasattr(obj, "second") else 0
+    us = obj.microsecond if hasattr(obj, "microsecond") else 0
+    wd = (_ymd2ord(y, mo, d) + 6) % 7
+    while i < n:
+        c = fmt[i]
+        if c != "%" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        k = fmt[i + 1]
+        i += 2
+        if k == "Y": out.append(f"{y:04d}")
+        elif k == "y": out.append(f"{y % 100:02d}")
+        elif k == "m": out.append(f"{mo:02d}")
+        elif k == "d": out.append(f"{d:02d}")
+        elif k == "H": out.append(f"{hh:02d}")
+        elif k == "I": out.append(f"{(hh % 12) or 12:02d}")
+        elif k == "M": out.append(f"{mi:02d}")
+        elif k == "S": out.append(f"{ss:02d}")
+        elif k == "f": out.append(f"{us:06d}")
+        elif k == "p": out.append("AM" if hh < 12 else "PM")
+        elif k == "a": out.append(_DAYNAMES[wd][:3])
+        elif k == "A": out.append(_DAYNAMES[wd])
+        elif k == "w": out.append(str((wd + 1) % 7))
+        elif k == "u": out.append(str(wd + 1))
+        elif k == "b" or k == "h": out.append(_MONTHNAMES[mo][:3])
+        elif k == "B": out.append(_MONTHNAMES[mo])
+        elif k == "j": out.append(f"{_ymd2ord(y, mo, d) - _ymd2ord(y, 1, 1) + 1:03d}")
+        elif k == "Z":
+            tz = obj.tzinfo if hasattr(obj, "tzinfo") else nil
+            out.append(tz.tzname(obj) if tz != nil else "")
+        elif k == "z":
+            tz = obj.tzinfo if hasattr(obj, "tzinfo") else nil
+            out.append(_offset_text(tz.utcoffset(obj), "") if tz != nil else "")
+        elif k == "c": out.append(_strftime(obj, "%a %b %d %H:%M:%S %Y"))
+        elif k == "x": out.append(_strftime(obj, "%m/%d/%y"))
+        elif k == "X": out.append(_strftime(obj, "%H:%M:%S"))
+        elif k == "%": out.append("%")
+        else: out.append("%" + k)
+    return "".join(out)
+
+class date:
+    def __init__(self, year, month, day):
+        _check_date(year, month, day)
+        self.year = year
+        self.month = month
+        self.day = day
+
+    @classmethod
+    def today(cls):
+        t = _time.localtime()
+        return cls(t[0], t[1], t[2])
+    @classmethod
+    def fromtimestamp(cls, ts):
+        t = _time.localtime(ts)
+        return cls(t[0], t[1], t[2])
+    @classmethod
+    def fromordinal(cls, n):
+        y, m, d = _ord2ymd(n)
+        return cls(y, m, d)
+    @classmethod
+    def fromisoformat(cls, s):
+        parts = s.strip().split("-")
+        if len(parts) != 3:
+            raise ValueError("Invalid isoformat string: " + repr(s))
+        return cls(int(parts[0]), int(parts[1]), int(parts[2]))
+
+    def toordinal(self):
+        return _ymd2ord(self.year, self.month, self.day)
+    def weekday(self):
+        return (self.toordinal() + 6) % 7
+    def isoweekday(self):
+        return self.weekday() + 1
+    def isocalendar(self):
+        y = self.year
+        week1 = _iso_week1(y)
+        n = self.toordinal() - week1
+        if n < 0:
+            y -= 1
+            n = self.toordinal() - _iso_week1(y)
+        elif n >= 52 * 7 and self.toordinal() >= _iso_week1(y + 1):
+            y += 1
+            n = self.toordinal() - _iso_week1(y)
+        return (y, n // 7 + 1, n % 7 + 1)
+    def isoformat(self):
+        return f"{self.year:04d}-{self.month:02d}-{self.day:02d}"
+    def strftime(self, fmt):
+        return _strftime(self, fmt)
+    def ctime(self):
+        return _strftime(self, "%a %b ") + f"{self.day:2d}" + " 00:00:00 " + str(self.year)
+    def replace(self, year=nil, month=nil, day=nil):
+        return date(self.year if year == nil else year, self.month if month == nil else month,
+                    self.day if day == nil else day)
+    def timetuple(self):
+        return (self.year, self.month, self.day, 0, 0, 0, self.weekday(), self.toordinal() - _ymd2ord(self.year, 1, 1) + 1, -1)
+
+    def __add__(self, other):
+        if not isinstance(other, timedelta):
+            raise TypeError("can only add a timedelta to a date")
+        return date.fromordinal(self.toordinal() + other.days)
+    def __radd__(self, other):
+        return self.__add__(other)
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return date.fromordinal(self.toordinal() - other.days)
+        return timedelta(days=self.toordinal() - other.toordinal())
+    def _key(self):
+        return (self.year, self.month, self.day)
+    def __eq__(self, other):
+        return isinstance(other, date) and not isinstance(other, datetime) and self._key() == other._key()
+    def __lt__(self, other):
+        return self._key() < other._key()
+    def __le__(self, other):
+        return self._key() <= other._key()
+    def __gt__(self, other):
+        return self._key() > other._key()
+    def __ge__(self, other):
+        return self._key() >= other._key()
+    def __repr__(self):
+        return f"datetime.date({self.year}, {self.month}, {self.day})"
+    def __str__(self):
+        return self.isoformat()
+    def __format__(self, spec):
+        return self.strftime(spec) if spec else str(self)
+
+def _iso_week1(year):
+    first = _ymd2ord(year, 1, 1)
+    wd = (first + 6) % 7
+    start = first - wd
+    if wd > 3:
+        start += 7
+    return start
+
+class time:
+    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=nil):
+        _check_time(hour, minute, second, microsecond)
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.microsecond = microsecond
+        self.tzinfo = tzinfo
+    def isoformat(self, timespec="auto"):
+        s = f"{self.hour:02d}:{self.minute:02d}:{self.second:02d}"
+        if timespec == "minutes":
+            s = s[:5]
+        elif self.microsecond or timespec == "microseconds":
+            s += f".{self.microsecond:06d}"
+        if self.tzinfo != nil:
+            s += _offset_text(self.tzinfo.utcoffset(), ":")
+        return s
+    def strftime(self, fmt):
+        return _strftime(self, fmt)
+    def replace(self, hour=nil, minute=nil, second=nil, microsecond=nil):
+        return time(self.hour if hour == nil else hour, self.minute if minute == nil else minute,
+                    self.second if second == nil else second, self.microsecond if microsecond == nil else microsecond)
+    def _key(self):
+        return (self.hour, self.minute, self.second, self.microsecond)
+    def __eq__(self, other):
+        return isinstance(other, time) and self._key() == other._key()
+    def __lt__(self, other):
+        return self._key() < other._key()
+    def __le__(self, other):
+        return self._key() <= other._key()
+    def __gt__(self, other):
+        return self._key() > other._key()
+    def __ge__(self, other):
+        return self._key() >= other._key()
+    def __repr__(self):
+        fields = [self.hour, self.minute]
+        if self.second or self.microsecond:
+            fields.append(self.second)
+        if self.microsecond:
+            fields.append(self.microsecond)
+        return "datetime.time(" + ", ".join([str(f) for f in fields]) + ")"
+    def __str__(self):
+        return self.isoformat()
+    def __format__(self, spec):
+        return self.strftime(spec) if spec else str(self)
+
+class datetime(date):
+    def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=nil):
+        _check_date(year, month, day)
+        _check_time(hour, minute, second, microsecond)
+        self.year = year
+        self.month = month
+        self.day = day
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.microsecond = microsecond
+        self.tzinfo = tzinfo
+
+    @classmethod
+    def fromtimestamp(cls, ts, tz=nil):
+        whole = _math.floor(ts)
+        us = int(round((ts - whole) * 1000000))
+        if us >= 1000000:
+            whole += 1
+            us -= 1000000
+        if tz != nil:
+            off = tz.utcoffset()
+            t = _time.gmtime(whole + off.days * 86400 + off.seconds)
+        else:
+            t = _time.localtime(whole)
+        return cls(t[0], t[1], t[2], t[3], t[4], t[5], us, tz)
+    @classmethod
+    def utcfromtimestamp(cls, ts):
+        whole = _math.floor(ts)
+        t = _time.gmtime(whole)
+        return cls(t[0], t[1], t[2], t[3], t[4], t[5], int(round((ts - whole) * 1000000)) % 1000000)
+    @classmethod
+    def now(cls, tz=nil):
+        return cls.fromtimestamp(_time.time(), tz)
+    @classmethod
+    def utcnow(cls):
+        return cls.utcfromtimestamp(_time.time())
+    @classmethod
+    def today(cls):
+        return cls.now()
+    @classmethod
+    def combine(cls, d, t):
+        return cls(d.year, d.month, d.day, t.hour, t.minute, t.second, t.microsecond, t.tzinfo)
+    @classmethod
+    def fromordinal(cls, n):
+        y, m, d = _ord2ymd(n)
+        return cls(y, m, d)
+    @classmethod
+    def fromisoformat(cls, s):
+        s = s.strip()
+        tz = nil
+        if s.endswith("Z"):
+            tz = timezone.utc
+            s = s[:-1]
+        elif len(s) > 6 and (s[-6] == "+" or s[-6] == "-") and s[-3] == ":":
+            sign = -1 if s[-6] == "-" else 1
+            tz = timezone(timedelta(hours=sign * int(s[-5:-3]), minutes=sign * int(s[-2:])))
+            s = s[:-6]
+        datepart = s[:10]
+        rest = s[11:]
+        d = date.fromisoformat(datepart)
+        hh = mm = ss = us = 0
+        if rest:
+            frac = 0
+            if "." in rest:
+                rest, f = rest.split(".", 1)
+                us = int((f + "000000")[:6])
+            parts = rest.split(":")
+            hh = int(parts[0])
+            mm = int(parts[1]) if len(parts) > 1 else 0
+            ss = int(parts[2]) if len(parts) > 2 else 0
+        return cls(d.year, d.month, d.day, hh, mm, ss, us, tz)
+    @classmethod
+    def strptime(cls, text, fmt):
+        import re
+        names = []
+        pattern = ""
+        i = 0
+        while i < len(fmt):
+            c = fmt[i]
+            if c == "%" and i + 1 < len(fmt):
+                k = fmt[i + 1]
+                i += 2
+                if k == "%":
+                    pattern += "%"
+                    continue
+                pieces = {"Y": r"(\d{4})", "m": r"(\d{1,2})", "d": r"(\d{1,2})", "H": r"(\d{1,2})",
+                          "I": r"(\d{1,2})", "M": r"(\d{1,2})", "S": r"(\d{1,2})", "f": r"(\d{1,6})",
+                          "y": r"(\d{2})", "b": r"([A-Za-z]+)", "B": r"([A-Za-z]+)", "h": r"([A-Za-z]+)",
+                          "a": r"([A-Za-z]+)", "A": r"([A-Za-z]+)", "p": r"([AaPp][Mm])", "j": r"(\d{1,3})",
+                          "z": r"([+-]\d{2}:?\d{2}|Z)"}
+                if k not in pieces:
+                    raise ValueError("unsupported strptime directive %" + k)
+                names.append(k)
+                pattern += pieces[k]
+            else:
+                pattern += re.escape(c)
+                i += 1
+        m = re.fullmatch(pattern, text)
+        if m == nil:
+            raise ValueError("time data " + repr(text) + " does not match format " + repr(fmt))
+        y, mo, d, hh, mi, ss, us = 1900, 1, 1, 0, 0, 0, 0
+        pm = nil
+        yday = nil
+        tz = nil
+        for k, v in zip(names, m.groups()):
+            if k == "Y": y = int(v)
+            elif k == "y": y = 2000 + int(v) if int(v) < 69 else 1900 + int(v)
+            elif k == "m": mo = int(v)
+            elif k == "d": d = int(v)
+            elif k == "H" or k == "I": hh = int(v)
+            elif k == "M": mi = int(v)
+            elif k == "S": ss = int(v)
+            elif k == "f": us = int((v + "000000")[:6])
+            elif k == "p": pm = v.upper() == "PM"
+            elif k == "j": yday = int(v)
+            elif k == "b" or k == "B" or k == "h":
+                found = [i for i in range(1, 13) if _MONTHNAMES[i].lower().startswith(v.lower()[:3])]
+                if not found:
+                    raise ValueError("unknown month name " + repr(v))
+                mo = found[0]
+            elif k == "z":
+                if v == "Z":
+                    tz = timezone.utc
+                else:
+                    v = v.replace(":", "")
+                    sign = -1 if v[0] == "-" else 1
+                    tz = timezone(timedelta(hours=sign * int(v[1:3]), minutes=sign * int(v[3:5])))
+        if pm != nil:
+            hh = hh % 12 + (12 if pm else 0)
+        if yday != nil:
+            dd = date.fromordinal(_ymd2ord(y, 1, 1) + yday - 1)
+            mo = dd.month
+            d = dd.day
+        return cls(y, mo, d, hh, mi, ss, us, tz)
+
+    def date(self):
+        return date(self.year, self.month, self.day)
+    def time(self):
+        return time(self.hour, self.minute, self.second, self.microsecond)
+    def timetz(self):
+        return time(self.hour, self.minute, self.second, self.microsecond, self.tzinfo)
+    def utcoffset(self):
+        return self.tzinfo.utcoffset(self) if self.tzinfo != nil else nil
+    def tzname(self):
+        return self.tzinfo.tzname(self) if self.tzinfo != nil else nil
+    def replace(self, year=nil, month=nil, day=nil, hour=nil, minute=nil, second=nil, microsecond=nil, tzinfo=false):
+        return datetime(self.year if year == nil else year, self.month if month == nil else month,
+                        self.day if day == nil else day, self.hour if hour == nil else hour,
+                        self.minute if minute == nil else minute, self.second if second == nil else second,
+                        self.microsecond if microsecond == nil else microsecond,
+                        self.tzinfo if tzinfo is false else tzinfo)
+    def astimezone(self, tz=nil):
+        if tz == nil:
+            return datetime.fromtimestamp(self.timestamp())
+        return datetime.fromtimestamp(self.timestamp(), tz)
+    def timestamp(self):
+        if self.tzinfo != nil:
+            off = self.tzinfo.utcoffset()
+            days = self.toordinal() - _ymd2ord(1970, 1, 1)
+            secs = days * 86400 + self.hour * 3600 + self.minute * 60 + self.second - (off.days * 86400 + off.seconds)
+            return secs + self.microsecond / 1000000
+        return _time.mktime((self.year, self.month, self.day, self.hour, self.minute, self.second)) + self.microsecond / 1000000
+    def isoformat(self, sep="T", timespec="auto"):
+        s = self.date().isoformat() + sep + f"{self.hour:02d}:{self.minute:02d}:{self.second:02d}"
+        if timespec == "minutes":
+            s = s[:-3]
+        elif timespec == "seconds":
+            pass
+        elif self.microsecond or timespec == "microseconds":
+            s += f".{self.microsecond:06d}"
+        elif timespec == "milliseconds":
+            s += f".{self.microsecond // 1000:03d}"
+        if self.tzinfo != nil:
+            s += _offset_text(self.tzinfo.utcoffset(), ":")
+        return s
+    def ctime(self):
+        return _strftime(self, "%a %b ") + f"{self.day:2d}" + _strftime(self, " %H:%M:%S %Y")
+    def timetuple(self):
+        return (self.year, self.month, self.day, self.hour, self.minute, self.second, self.weekday(),
+                self.toordinal() - _ymd2ord(self.year, 1, 1) + 1, -1)
+
+    def _total_us(self):
+        return (self.toordinal() * 86400 + self.hour * 3600 + self.minute * 60 + self.second) * 1000000 + self.microsecond
+    @classmethod
+    def _from_total_us(cls, total, tz):
+        days, rest = divmod(total, _US_PER_DAY)
+        secs, us = divmod(rest, 1000000)
+        y, m, d = _ord2ymd(days)
+        hh, rest = divmod(secs, 3600)
+        mm, ss = divmod(rest, 60)
+        return cls(y, m, d, hh, mm, ss, us, tz)
+    def __add__(self, other):
+        if not isinstance(other, timedelta):
+            raise TypeError("can only add a timedelta to a datetime")
+        return datetime._from_total_us(self._total_us() + other._us(), self.tzinfo)
+    def __radd__(self, other):
+        return self.__add__(other)
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return datetime._from_total_us(self._total_us() - other._us(), self.tzinfo)
+        if isinstance(other, datetime):
+            a = self._total_us()
+            b = other._total_us()
+            if self.tzinfo != nil and other.tzinfo != nil:
+                a -= self.tzinfo.utcoffset()._us()
+                b -= other.tzinfo.utcoffset()._us()
+            return timedelta(microseconds=a - b)
+        raise TypeError("unsupported operand types for -: 'datetime' and '" + type(other) + "'")
+    def _key(self):
+        return self._total_us() - (self.tzinfo.utcoffset()._us() if self.tzinfo != nil else 0)
+    def __eq__(self, other):
+        return isinstance(other, datetime) and self._key() == other._key()
+    def __lt__(self, other):
+        return self._key() < other._key()
+    def __le__(self, other):
+        return self._key() <= other._key()
+    def __gt__(self, other):
+        return self._key() > other._key()
+    def __ge__(self, other):
+        return self._key() >= other._key()
+    def __repr__(self):
+        fields = [self.year, self.month, self.day, self.hour, self.minute]
+        if self.second or self.microsecond:
+            fields.append(self.second)
+        if self.microsecond:
+            fields.append(self.microsecond)
+        s = "datetime.datetime(" + ", ".join([str(f) for f in fields])
+        if self.tzinfo != nil:
+            s += ", tzinfo=" + repr(self.tzinfo)
+        return s + ")"
+    def __str__(self):
+        return self.isoformat(" ")
+
+date.min = date(1, 1, 1)
+date.max = date(9999, 12, 31)
+datetime.min = datetime(1, 1, 1)
+datetime.max = datetime(9999, 12, 31, 23, 59, 59, 999999)
+timedelta.min = timedelta(days=-999999999)
+timedelta.max = timedelta(days=999999999, seconds=86399, microseconds=999999)
+timedelta.resolution = timedelta(microseconds=1)

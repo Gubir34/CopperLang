@@ -1,0 +1,31 @@
+Counter({'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1}) 5 0 [('a', 5), ('b', 2)] 11 ['a', 'a', 'a', 'a']
+Counter({'b': 7, 'a': 6, 'r': 2, 'c': 1, 'd': 1}) Counter({'a': 4, 'r': 2, 'c': 1, 'd': 1}) 5 true
+defaultdict(<builtin list>, {'x': [1, 2], 'y': [3]}) [1, 2] 2 ['x', 'y']
+deque([1, 2], maxlen=4) 4 3 2 [1, 2] true
+false true
+true
+Point(x=1, y=2) 1 2 [1, 2] {'x': 1, 'y': 2} Point(x=9, y=2) true ('x', 'y')
+3 {'a': 1} 3
+[10, 15, 20, 25] ['a', 'b', 'a', 'b', 'a'] [7, 7, 7]
+[1, 3, 6, 10] [1, 2, 3] [1, 2]
+[1, 2] [3, 1]
+[('a', ['a', 'a']), ('b', ['b', 'b', 'b']), ('c', ['c'])] [('a', 1), ('a', 2), ('b', 1), ('b', 2)] 12
+[('a', 'b'), ('a', 'c'), ('b', 'c')] [(1, 'x'), (2, '-')] [(1, 2), (2, 3)] [(0, 1), (2, 3), (4,)]
+24 0 1024
+23416728348467685 CacheInfo(hits=78, misses=81, maxsize=128, currsize=81)
+9 9 CacheInfo(hits=1, misses=1, maxsize=2, currsize=1)
+[3, 2, 1]
+true true true
+12 12 1
+5 [(0, 'a'), (1, 'b')] 2 HI
+abcde 0123456789 Hello Big World Ali likes tea
+[1, [2, 3, 4]] [1, [2, 3]]
+[1, 2, 4, 5] [5, 3] [1, 3]
+[1, 3, 4, 5] 2 3
+2.5 2 2.5 2 2.1381 2.0
+['The quick brown', 'fox jumps over', 'the lazy dog']
+'a\n  b\nc' '> a\n> b' Hello [...]
+true 24 10 20 12 4 6.2832 1.0
+{"a": [1, 2]} {'x': true}
+true 5 float
+int true int

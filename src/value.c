@@ -4,6 +4,7 @@
 #include "memory.h"
 #include "object.h"
 #include "value.h"
+#include "vm.h"
 
 void initValueArray(ValueArray* array) {
     array->values = NULL;
@@ -170,6 +171,10 @@ uint32_t hashValue(Value v) {
             if (OBJ_TYPE(v) == OBJ_RANGE) {
                 ObjRange* r = AS_RANGE(v);
                 return hashInt(r->start) ^ (hashInt(r->stop) * 31u) ^ (hashInt(r->step) * 961u);
+            }
+            if (OBJ_TYPE(v) == OBJ_INSTANCE && AS_INSTANCE(v)->klass->hasHash) {
+                uint32_t h;
+                if (vm_instanceHash(v, &h)) return h;
             }
             return hashInt((int64_t)(intptr_t)AS_OBJ(v));
     }

@@ -1,0 +1,131 @@
+class P:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def __eq__(self, o):
+        return isinstance(o, P) and self.x == o.x and self.y == o.y
+    def __hash__(self):
+        return hash((self.x, self.y))
+    def __repr__(self):
+        return "P(" + str(self.x) + "," + str(self.y) + ")"
+d = {P(1, 2): "a"}
+d[P(1, 2)] = "b"
+print(d, len(d), d[P(1, 2)], P(1, 2) in d, P(2, 1) in d, d.get(P(1, 2)), d.get(P(9, 9), "none"))
+s = {P(1, 2), P(1, 2), P(3, 4)}
+print(len(s), P(3, 4) in s, s - {P(1, 2)}, s & {P(3, 4)}, {P(1, 2)} <= s)
+t = {(P(1, 2), "k"): 1}
+print(t[(P(1, 2), "k")], (P(1, 2), "k") in t)
+del d[P(1, 2)]
+print(d, d.setdefault(P(5, 5), []), d.pop(P(5, 5)), d)
+from collections import Counter
+print(Counter([P(1, 1), P(1, 1), P(2, 2)]).most_common(1))
+print(list(set([P(7, 7), P(7, 7)])), sorted({P(2, 0): 1, P(1, 0): 2}.values()))
+
+class Bad:
+    def __hash__(self):
+        raise ValueError("no hash for you")
+try:
+    {Bad(): 1}
+except ValueError as e:
+    print("caught:", e)
+try:
+    x = {}
+    x[Bad()] = 2
+except ValueError as e:
+    print("caught set:", e)
+try:
+    print(Bad() in {1: 2})
+except ValueError as e:
+    print("caught in:", e)
+try:
+    print({}.get(Bad()))
+except ValueError as e:
+    print("caught get:", e)
+try:
+    s2 = set()
+    s2.add(Bad())
+except ValueError as e:
+    print("caught add:", e)
+
+class NoHash:
+    __hash__ = None
+    def __eq__(self, o):
+        return True
+try:
+    {NoHash()}
+except TypeError as e:
+    print("TypeError:", e)
+
+class StrHash:
+    def __hash__(self):
+        return "nope"
+try:
+    hash(StrHash())
+except TypeError as e:
+    print("TypeError:", e)
+print(hash(P(1, 2)) == hash(P(1, 2)), hash(P(1, 2)) == hash((1, 2)))
+
+victim = {}
+class Evil:
+    def __init__(self, n):
+        self.n = n
+    def __hash__(self):
+        return 1
+    def __eq__(self, o):
+        victim[len(victim) + 100] = 1
+        return isinstance(o, Evil) and o.n == self.n
+victim[Evil(1)] = "one"
+try:
+    print(victim[Evil(1)])
+except RuntimeError as e:
+    print("RuntimeError:", e)
+class Plain:
+    pass
+a, b = Plain(), Plain()
+print(len({a, b, a}), {a: 1}[a])
+from dataclasses import dataclass
+from collections import namedtuple
+@dataclass(frozen=True)
+class Key:
+    a: int
+    b: str = "x"
+@dataclass
+class Mut:
+    a: int
+@dataclass(unsafe_hash=True)
+class UH:
+    a: int
+@dataclass(eq=False)
+class NoEq:
+    a: int
+d = {Key(1): "one"}
+print(d[Key(1)], Key(1) in {Key(1), Key(2)}, len({Key(1), Key(1, "x")}), hash(Key(1)) == hash(Key(1)))
+try:
+    {Mut(1)}
+except TypeError as e:
+    print("TypeError:", e)
+print(len({UH(1), UH(1)}), len({NoEq(1), NoEq(1)}))
+P = namedtuple("P", "x y")
+print({P(1, 2): "p"}[(1, 2)], P(1, 2) == (1, 2), (1, 2) == P(1, 2), P(1, 2) == [1, 2], len({P(1, 2), P(1, 2), (1, 2)}))
+b = "ağ€😀".encode()
+print(b, str(b, "utf-8"), len(b), "abc".encode("ascii"), "çay".encode("latin-1"), str([231, 97, 121], "latin-1"))
+print("çay".encode("ascii", "replace"), "çay".encode("ascii", errors="ignore"), str([255, 104, 105], "utf-8", "replace"), str([255, 104, 105], errors="ignore"))
+import hashlib
+print(hashlib.sha256("hello".encode()).hexdigest()[:16], str(tuple("hi".encode()), encoding="utf-8"))
+try:
+    "çay".encode("ascii")
+except UnicodeEncodeError as e:
+    print("UnicodeEncodeError:", e)
+try:
+    str([0xC3, 0x28], "utf-8")
+except UnicodeDecodeError as e:
+    print("UnicodeDecodeError:", e, isinstance(e, ValueError))
+try:
+    str([0xE2, 0x82], "utf-8")
+except ValueError as e:
+    print("ValueError:", e)
+try:
+    "x".encode("klingon")
+except ValueError as e:
+    print(e)
+print(str(5), str([1, 2]), str())

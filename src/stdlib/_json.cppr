@@ -1,0 +1,9 @@
+# the parts of json written in CopperLang (run inside the json module)
+
+JSONDecodeError = ValueError
+
+def load(fp, **kwargs):
+    return loads(fp.read(), **kwargs)
+
+def dump(obj, fp, **kwargs):
+    fp.write(dumps(obj, **kwargs))

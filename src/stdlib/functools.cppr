@@ -1,0 +1,144 @@
+# functools: higher-order functions
+
+def reduce(function, iterable, *initial):
+    it = iter(iterable)
+    if initial:
+        acc = initial[0]
+    else:
+        acc = next(it, _EMPTY)
+        if acc is _EMPTY:
+            raise TypeError("reduce() of empty iterable with no initial value")
+    for x in it:
+        acc = function(acc, x)
+    return acc
+
+class _Empty:
+    pass
+
+_EMPTY = _Empty()
+
+class partial:
+    """partial(f, *args, **kwargs)(*more) calls f(*args, *more, **kwargs)"""
+    def __init__(self, func, *args, **kwargs):
+        self.func = func
+        self.args = args
+        self.keywords = kwargs
+    def __call__(self, *more, **kw):
+        merged = dict(self.keywords)
+        for k, v in kw.items():
+            merged[k] = v
+        return self.func(*self.args, *more, **merged)
+    def __repr__(self):
+        return "functools.partial(" + repr(self.func) + ", " + ", ".join([repr(a) for a in self.args]) + ")"
+
+def _make_key(args, kwargs):
+    key = args
+    if kwargs:
+        key = key + (_KWMARK,) + tuple(sorted(kwargs.items()))
+    return key
+
+_KWMARK = "__kw__"
+
+def lru_cache(maxsize=128, typed=false):
+    """memoizes a function; @lru_cache, @lru_cache() and @lru_cache(maxsize=n) all work"""
+    def decorate(func):
+        cache = {}
+        order = []
+        stats = {"hits": 0, "misses": 0}
+        def wrapper(*args, **kwargs):
+            key = _make_key(args, kwargs)
+            if key in cache:
+                stats["hits"] += 1
+                return cache[key]
+            stats["misses"] += 1
+            value = func(*args, **kwargs)
+            cache[key] = value
+            if limit != nil:
+                order.append(key)
+                if len(order) > limit:
+                    old = order.pop(0)
+                    if old in cache:
+                        del cache[old]
+            return value
+        return _CachedFunction(wrapper, cache, order, stats, limit, func)
+    if callable(maxsize):
+        limit = 128
+        return decorate(maxsize)
+    limit = maxsize
+    return decorate
+
+class _CachedFunction:
+    def __init__(self, wrapper, cache, order, stats, limit, func):
+        self._wrapper = wrapper
+        self._cache = cache
+        self._order = order
+        self._stats = stats
+        self._limit = limit
+        self.__wrapped__ = func
+    def __call__(self, *args, **kwargs):
+        return self._wrapper(*args, **kwargs)
+    def cache_info(self):
+        return "CacheInfo(hits=" + str(self._stats["hits"]) + ", misses=" + str(self._stats["misses"]) + ", maxsize=" + str(self._limit) + ", currsize=" + str(len(self._cache)) + ")"
+    def cache_clear(self):
+        self._cache.clear()
+        self._order.clear()
+        self._stats["hits"] = 0
+        self._stats["misses"] = 0
+
+def cache(func):
+    return lru_cache(maxsize=nil)(func)
+
+def wraps(wrapped):
+    """kept for compatibility: function names cannot be changed, the wrapper is returned as is"""
+    def decorate(wrapper):
+        return wrapper
+    return decorate
+
+def cmp_to_key(mycmp):
+    class K:
+        def __init__(self, obj):
+            self.obj = obj
+        def __lt__(self, other):
+            return mycmp(self.obj, other.obj) < 0
+        def __gt__(self, other):
+            return mycmp(self.obj, other.obj) > 0
+        def __le__(self, other):
+            return mycmp(self.obj, other.obj) <= 0
+        def __ge__(self, other):
+            return mycmp(self.obj, other.obj) >= 0
+        def __eq__(self, other):
+            return mycmp(self.obj, other.obj) == 0
+    return K
+
+def total_ordering(cls):
+    """fills in the comparison methods from __eq__ and one of __lt__, __le__, __gt__, __ge__"""
+    if hasattr(cls, "__lt__"):
+        lt = cls.__lt__
+        cls.__gt__ = lambda a, b: not lt(a, b) and not a == b
+        cls.__le__ = lambda a, b: lt(a, b) or a == b
+        cls.__ge__ = lambda a, b: not lt(a, b)
+    elif hasattr(cls, "__le__"):
+        le = cls.__le__
+        cls.__lt__ = lambda a, b: le(a, b) and not a == b
+        cls.__gt__ = lambda a, b: not le(a, b)
+        cls.__ge__ = lambda a, b: not le(a, b) or a == b
+    elif hasattr(cls, "__gt__"):
+        gt = cls.__gt__
+        cls.__lt__ = lambda a, b: not gt(a, b) and not a == b
+        cls.__ge__ = lambda a, b: gt(a, b) or a == b
+        cls.__le__ = lambda a, b: not gt(a, b)
+    elif hasattr(cls, "__ge__"):
+        ge = cls.__ge__
+        cls.__lt__ = lambda a, b: not ge(a, b)
+        cls.__le__ = lambda a, b: not ge(a, b) or a == b
+        cls.__gt__ = lambda a, b: ge(a, b) and not a == b
+    return cls
+
+def cached_property(func):
+    """a property computed once per instance"""
+    slot = "_cached_" + func.__name__
+    def getter(self):
+        if not hasattr(self, slot):
+            object.__setattr__(self, slot, func(self))
+        return getattr(self, slot)
+    return property(getter)

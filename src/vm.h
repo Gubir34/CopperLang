@@ -140,6 +140,15 @@ typedef struct {
     Obj** grayStack;
     Value tempRoots[256];
     int tempRootCount;
+    /* static C pointers native modules keep (classes, caches): marked on every GC */
+    /* a __hash__ or __eq__ run from inside a dict/set operation raised: the table operation
+       was abandoned and the exception is in vm.exception; consumed by callNative and the
+       opcodes that touch tables */
+    bool hookError;
+    Obj** objRoots[64];
+    int objRootCount;
+    Value* valueRoots[32];
+    int valueRootCount;
 } VM;
 
 extern VM vm;
@@ -155,6 +164,14 @@ Value vm_pop(void);
 Value vm_peek(int distance);
 void vm_pushRoot(Value v);
 void vm_popRoot(void);
+/* register a static pointer that must survive GC for the rest of the run */
+void vm_addObjRoot(Obj** slot);
+void vm_addValueRoot(Value* slot);
+/* dict/set keys whose class defines __hash__ (see vm.hookError) */
+bool vm_instanceHash(Value v, uint32_t* out);
+bool vm_userHash(Value v, Value* out, bool* found);
+bool vm_hookEquals(Value a, Value b);
+void vm_tableChangedError(void);
 
 /* Call any callable from native code. Returns false if an exception escaped. */
 bool vm_call(Value callee, int argc, Value* args, Value* result);
@@ -180,6 +197,7 @@ int vm_resumeGenerator(ObjGenerator* g, Value sent, Value* out);
 void vm_closeGenerator(ObjGenerator* g);
 bool vm_compare(Value a, Value b, int* out);  /* -1, 0, 1 */
 bool vm_binaryOp(uint8_t op, Value a, Value b, Value* out);   /* op: OP_ADD ... OP_SHR */
+int vm_truth(Value v);   /* 1 true, 0 false, -1 exception (from __bool__ / __len__) */
 ObjString* vm_format(Value v, ObjString* spec);              /* format(v, spec); NULL on exception */
 bool vm_equals(Value a, Value b, bool* out);
 
@@ -195,6 +213,8 @@ ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super);
 typedef ObjModule* (*NativeModuleInit)(void);
 void registerNativeModule(const char* name, NativeModuleInit init);
 ObjModule* vm_import(ObjString* name);
+ObjModule* vm_importFrom(ObjString* name, const char* fromDir);
+bool vm_isNativeModule(const char* name);   /* built in: native or embedded standard library */
 /* Compile and run CopperLang source inside an existing module (used by native modules' preludes). */
 bool vm_runSourceInModule(const char* source, const char* path, ObjModule* module);
 

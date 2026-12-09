@@ -1,0 +1,149 @@
+# dataclasses: @dataclass writes __init__, __repr__ and __eq__ from annotated class attributes
+
+class _Missing:
+    def __repr__(self):
+        return "MISSING"
+
+MISSING = _Missing()
+
+class Field:
+    def __init__(self, default=MISSING, default_factory=MISSING, repr=true, compare=true, init=true):
+        self.default = default
+        self.default_factory = default_factory
+        self.repr = repr
+        self.compare = compare
+        self.init = init
+        self.name = nil
+    def __repr__(self):
+        return "Field(name=" + repr(self.name) + ", default=" + repr(self.default) + ")"
+
+def field(default=MISSING, default_factory=MISSING, repr=true, compare=true, init=true):
+    return Field(default, default_factory, repr, compare, init)
+
+def _class_fields(cls):
+    """annotated attributes of cls and its bases, base first"""
+    chain = []
+    k = cls
+    while k != nil:
+        chain.insert(0, k)
+        k = k.__base__
+    names = []
+    for k in chain:
+        own = getattr(k, "__fields__", ())
+        if k.__base__ != nil and getattr(k.__base__, "__fields__", ()) is own:
+            continue
+        for n in own:
+            if n not in names:
+                names.append(n)
+    return names
+
+def fields(obj):
+    cls = obj if type(obj) == "class" else obj.__class__
+    return [cls.__dataclass_fields__[n] for n in cls.__dataclass_names__]
+
+def dataclass(cls=nil, init=true, repr=true, eq=true, order=false, frozen=false, unsafe_hash=false):
+    def wrap(c):
+        names = _class_fields(c)
+        specs = {}
+        for n in names:
+            value = getattr(c, n, MISSING)
+            f = value if isinstance(value, Field) else Field(default=value)
+            f.name = n
+            specs[n] = f
+            if isinstance(value, Field) and not (f.default is MISSING):
+                setattr(c, n, f.default)
+        c.__dataclass_fields__ = specs
+        c.__dataclass_names__ = names
+        if init and "__init__" not in vars(c):
+            def __init__(self, *args, **kwargs):
+                initable = [n for n in names if specs[n].init]
+                if len(args) > len(initable):
+                    raise TypeError(c.__name__ + "() takes " + str(len(initable)) + " positional arguments but " + str(len(args)) + " were given")
+                for i in range(len(initable)):
+                    n = initable[i]
+                    f = specs[n]
+                    if i < len(args):
+                        v = args[i]
+                    elif n in kwargs:
+                        v = kwargs[n]
+                    elif not (f.default_factory is MISSING):
+                        v = f.default_factory()
+                    elif not (f.default is MISSING):
+                        v = f.default
+                    else:
+                        raise TypeError(c.__name__ + "() missing required argument: '" + n + "'")
+                    object.__setattr__(self, n, v)
+                for k in kwargs:
+                    if k not in names:
+                        raise TypeError(c.__name__ + "() got an unexpected keyword argument '" + k + "'")
+                for n in names:
+                    if not specs[n].init:
+                        f = specs[n]
+                        if not (f.default_factory is MISSING):
+                            object.__setattr__(self, n, f.default_factory())
+                        elif not (f.default is MISSING):
+                            object.__setattr__(self, n, f.default)
+                if hasattr(self, "__post_init__"):
+                    self.__post_init__()
+            c.__init__ = __init__
+        if repr and "__repr__" not in vars(c):
+            def __repr__(self):
+                return c.__name__ + "(" + ", ".join([n + "=" + _repr(getattr(self, n)) for n in names if specs[n].repr]) + ")"
+            c.__repr__ = __repr__
+        if eq and "__eq__" not in vars(c):
+            def __eq__(self, other):
+                if other.__class__ != self.__class__:
+                    return false
+                return _key(self) == _key(other)
+            c.__eq__ = __eq__
+        if order:
+            c.__lt__ = lambda a, b: _key(a) < _key(b)
+            c.__le__ = lambda a, b: _key(a) <= _key(b)
+            c.__gt__ = lambda a, b: _key(a) > _key(b)
+            c.__ge__ = lambda a, b: _key(a) >= _key(b)
+        if frozen:
+            def __setattr__(self, name, value):
+                raise FrozenInstanceError("cannot assign to field '" + name + "'")
+            c.__setattr__ = __setattr__
+        # Python's rule: frozen (or unsafe_hash) instances hash by their fields; a mutable
+        # class with a generated __eq__ is unhashable unless it defines __hash__ itself
+        if unsafe_hash or (eq and frozen):
+            if unsafe_hash or "__hash__" not in vars(c):
+                c.__hash__ = lambda self: hash(_key(self))
+        elif eq and "__hash__" not in vars(c):
+            c.__hash__ = nil
+        def _key(obj):
+            return tuple([getattr(obj, n) for n in names if specs[n].compare])
+        return c
+    if cls != nil:
+        return wrap(cls)
+    return wrap
+
+def _repr(v):
+    return repr(v)
+
+class FrozenInstanceError(AttributeError):
+    pass
+
+def is_dataclass(obj):
+    return hasattr(obj, "__dataclass_fields__")
+
+def asdict(obj):
+    result = {}
+    for n in obj.__class__.__dataclass_names__:
+        v = getattr(obj, n)
+        if is_dataclass(v) and type(v) != "class":
+            v = asdict(v)
+        elif isinstance(v, list):
+            v = [asdict(x) if is_dataclass(x) and type(x) != "class" else x for x in v]
+        result[n] = v
+    return result
+
+def astuple(obj):
+    return tuple([getattr(obj, n) for n in obj.__class__.__dataclass_names__])
+
+def replace(obj, **changes):
+    values = {n: getattr(obj, n) for n in obj.__class__.__dataclass_names__}
+    for k, v in changes.items():
+        values[k] = v
+    return obj.__class__(**values)

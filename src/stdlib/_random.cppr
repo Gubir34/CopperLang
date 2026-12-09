@@ -1,0 +1,78 @@
+# the parts of random written in CopperLang (run inside the random module)
+
+import math as _math
+
+def randrange(start, stop=nil, step=1):
+    if stop == nil:
+        start, stop = 0, start
+    n = (stop - start + step - (1 if step > 0 else -1)) // step
+    if n <= 0:
+        raise ValueError("empty range for randrange()")
+    return start + step * randint(0, n - 1)
+
+def choices(population, weights=nil, k=1, cum_weights=nil):
+    pop = list(population)
+    if weights == nil and cum_weights == nil:
+        return [choice(pop) for _ in range(k)]
+    if cum_weights == nil:
+        cum_weights = []
+        total = 0
+        for w in weights:
+            total += w
+            cum_weights.append(total)
+    total = cum_weights[-1]
+    result = []
+    for _ in range(k):
+        r = random() * total
+        lo = 0
+        hi = len(cum_weights) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if cum_weights[mid] > r:
+                hi = mid
+            else:
+                lo = mid + 1
+        result.append(pop[lo])
+    return result
+
+def gauss(mu=0.0, sigma=1.0):
+    u1 = random()
+    while u1 == 0:
+        u1 = random()
+    u2 = random()
+    return mu + sigma * _math.sqrt(-2.0 * _math.log(u1)) * _math.cos(2 * _math.pi * u2)
+
+normalvariate = gauss
+
+def triangular(low=0.0, high=1.0, mode=nil):
+    u = random()
+    c = 0.5 if mode == nil else (mode - low) / (high - low)
+    if u > c:
+        u = 1.0 - u
+        c = 1.0 - c
+        low, high = high, low
+    return low + (high - low) * _math.sqrt(u * c)
+
+def expovariate(lambd=1.0):
+    return -_math.log(1.0 - random()) / lambd
+
+def getrandbits(k):
+    result = 0
+    for _ in range(k):
+        result = (result << 1) | randint(0, 1)
+    return result
+
+def betavariate(alpha, beta):
+    y = gammavariate(alpha, 1.0)
+    return 0.0 if y == 0 else y / (y + gammavariate(beta, 1.0))
+
+def gammavariate(alpha, beta):
+    if alpha < 1:
+        return gammavariate(alpha + 1, beta) * random() ** (1.0 / alpha)
+    d = alpha - 1.0 / 3.0
+    c = 1.0 / _math.sqrt(9.0 * d)
+    while true:
+        x = gauss()
+        v = (1 + c * x) ** 3
+        if v > 0 and _math.log(random()) < 0.5 * x * x + d - d * v + d * _math.log(v):
+            return d * v * beta

@@ -1,0 +1,35 @@
+# bisect: binary search in sorted lists
+
+def bisect_left(a, x, lo=0, hi=nil, key=nil):
+    if hi == nil:
+        hi = len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        v = a[mid] if key == nil else key(a[mid])
+        if v < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+def bisect_right(a, x, lo=0, hi=nil, key=nil):
+    if hi == nil:
+        hi = len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        v = a[mid] if key == nil else key(a[mid])
+        if x < v:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+bisect = bisect_right
+
+def insort_left(a, x, lo=0, hi=nil, key=nil):
+    a.insert(bisect_left(a, x if key == nil else key(x), lo, hi, key), x)
+
+def insort_right(a, x, lo=0, hi=nil, key=nil):
+    a.insert(bisect_right(a, x if key == nil else key(x), lo, hi, key), x)
+
+insort = insort_right

@@ -116,8 +116,9 @@ print(top, {len(w) for w in counts}, sum(n for _, n in top))
 
 Classes support inheritance, `super()`, `@property` with setters, `@staticmethod`,
 `@classmethod` and operator overloading through dunder methods (`__add__`, `__eq__`,
-`__lt__`, `__len__`, `__getitem__`, `__iter__`/`__next__`, `__call__`, `__str__`,
-`__enter__`/`__exit__`, ...).
+`__hash__`, `__lt__`, `__len__`, `__bool__`, `__getitem__`, `__iter__`/`__next__`,
+`__call__`, `__str__`, `__format__`, `__getattr__`/`__setattr__`, `__enter__`/`__exit__`,
+...). Instances whose class defines `__hash__` and `__eq__` work as dict keys and set members.
 
 `True/False/None` and `true/false/nil` are both accepted.
 
@@ -125,25 +126,59 @@ Differences from Python worth knowing: integers are 64-bit (overflow turns into 
 sets keep insertion order, `map`/`filter`/`zip`/`enumerate` return lists, and there is no
 `async`.
 
-### Standard modules
+### Standard library
 
-| module   | contents |
-|----------|----------|
-| `math`   | `sqrt`, trigonometry, `log`, `floor`/`ceil`, `gcd`, `factorial`, `pi`, `e`, `inf` ... |
-| `time`   | `time`, `sleep`, `perf_counter`, `strftime`, `date` |
-| `random` | `random`, `randint`, `uniform`, `choice`, `shuffle`, `sample`, `seed` |
-| `os`     | `getenv`, `system`, `listdir`, `exists`, `mkdir`, `remove`, `join`, `args` |
-| `json`   | `dumps(obj, indent=)`, `loads(text)` |
-| `tui`    | terminal UI (below) |
-| `gui`    | native desktop widgets (below) |
+The standard library is built into the `copper` binary (and into programs made with
+`copper build`), so `import` works without any files next to the script. Most modules
+follow their Python namesakes:
+
+| area | modules |
+|------|---------|
+| text | `re`, `string`, `textwrap`, `json`, `csv`, `base64`, `hashlib` (md5, sha1, sha2) |
+| data | `collections` (`Counter`, `defaultdict`, `deque`, `namedtuple`, `ChainMap`), `dataclasses`, `heapq`, `bisect`, `copy` |
+| functions | `itertools`, `functools` (`lru_cache`, `partial`, `reduce`, `cached_property`, ...), `operator` |
+| numbers | `math`, `random`, `statistics`, `secrets` |
+| time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
+| files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
+| other | `uuid`, `logging`, `http` (a small requests-style client: `http.get(url).json()`, uses the system `curl`) |
+| interfaces | `tui` (terminal UI), `gui` (native widgets), both described below |
+
+```python
+import re, json
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass(frozen=True)
+class Hit:
+    word: str
+    count: int
+
+text = Path("notes.txt").read_text()
+counts = Counter(re.findall(r"\w+", text.lower()))
+hits = [Hit(w, n) for w, n in counts.most_common(3)]
+print(json.dumps([h.word for h in hits]), {hits[0]: "top"})
+```
+
+Things that differ from Python on purpose:
+
+* There is no `bytes` type: byte data is a list of ints 0..255. `"ş".encode()` gives
+  `[197, 159]`, `str(data, "utf-8")` decodes, and `hashlib`, `base64`, `os.urandom` and
+  `secrets` take and return such lists (and accept `str`, as UTF-8).
+* `json.dumps` writes what Python writes, except that `ensure_ascii` defaults to `False`, so
+  non-ASCII text stays readable; pass `ensure_ascii=True` for Python's `\u` escapes.
+* `itertools.groupby` yields lists, `OrderedDict` is `dict`, `os.name` is `"linux"`,
+  `"macos"` or `"windows"`, and `type(x)` gives the type's name as a string.
 
 Built-in functions include `print`, `input`, `open`, `len`, `range`, `enumerate`, `zip`,
 `map`, `filter`, `sorted`, `reversed`, `min`/`max`, `sum`, `any`/`all`, `next`, `iter`,
-`tuple`, `set`, `divmod`, `pow`, `format`, `isinstance`/`issubclass`, `getattr`/`setattr`,
-`dir`, `vars`, `read_file`, `write_file` and more.
+`tuple`, `set`, `divmod`, `pow`, `format`, `hash`, `isinstance`/`issubclass`,
+`getattr`/`setattr`, `dir`, `vars`, `read_file`, `write_file` and more.
 
-Modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` from the script's
-directory, the current directory or `COPPER_PATH`; `import pkg.mod` loads `pkg/mod.cppr`.
+Your own modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` and
+`import pkg.mod` loads `pkg/mod.cppr` (or `pkg/mod/__init__.cppr`). They are looked up in
+the importing file's directory, the main script's directory, the current directory, the
+directories in `COPPER_PATH`, `copper_modules/` and `~/.copper/packages/`.
 
 ## tui: terminal interfaces
 
@@ -251,7 +286,9 @@ animation).
 ```
 src/            lexer, compiler, VM, GC, builtins, bundler, native code generator,
                 platform layer
-src/modules/    stdlib (math, time, random, os, json), tui, gui
+src/modules/    native modules (math, time, random, os, json, re, hashlib, subprocess, ...),
+                tui, gui
+src/stdlib/     standard library modules written in CopperLang (embedded at build time)
 third_party/    libui-ng (MIT)
 tests/          *.cppr scripts with expected *.out output (run by ctest)
 examples/       demo programs

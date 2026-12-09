@@ -953,6 +953,8 @@ static ObjModule* initTui(void) {
     }
 
     screenClass = defineNativeClass(&m->globals, "Screen", NULL);
+    vm_addObjRoot((Obj**)&screenClass);
+    vm_addValueRoot(&activeScreen);
     Table* sm = &screenClass->methods;
     defineNative(sm, "__init__", s_init, 1, 1);
     defineNative(sm, "width", s_width, 1, 1);

@@ -1,0 +1,72 @@
+# heapq: a binary min-heap kept in a list
+
+def _down(heap, pos, key):
+    n = len(heap)
+    item = heap[pos]
+    while true:
+        child = 2 * pos + 1
+        if child >= n:
+            break
+        right = child + 1
+        if right < n and heap[right] < heap[child]:
+            child = right
+        if heap[child] < item:
+            heap[pos] = heap[child]
+            pos = child
+        else:
+            break
+    heap[pos] = item
+
+def _up(heap, pos):
+    item = heap[pos]
+    while pos > 0:
+        parent = (pos - 1) // 2
+        if item < heap[parent]:
+            heap[pos] = heap[parent]
+            pos = parent
+        else:
+            break
+    heap[pos] = item
+
+def heappush(heap, item):
+    heap.append(item)
+    _up(heap, len(heap) - 1)
+
+def heappop(heap):
+    last = heap.pop()
+    if heap:
+        top = heap[0]
+        heap[0] = last
+        _down(heap, 0, nil)
+        return top
+    return last
+
+def heapify(x):
+    for i in reversed(range(len(x) // 2)):
+        _down(x, i, nil)
+
+def heapreplace(heap, item):
+    top = heap[0]
+    heap[0] = item
+    _down(heap, 0, nil)
+    return top
+
+def heappushpop(heap, item):
+    if heap and heap[0] < item:
+        item, heap[0] = heap[0], item
+        _down(heap, 0, nil)
+    return item
+
+def nlargest(n, iterable, key=nil):
+    return sorted(iterable, key=key, reverse=true)[:n] if key != nil else sorted(iterable, reverse=true)[:n]
+
+def nsmallest(n, iterable, key=nil):
+    return sorted(iterable, key=key)[:n] if key != nil else sorted(iterable)[:n]
+
+def merge(*iterables, key=nil, reverse=false):
+    items = []
+    for it in iterables:
+        items.extend(it)
+    if key != nil:
+        return iter(sorted(items, key=key, reverse=reverse))
+    return iter(sorted(items, reverse=reverse))

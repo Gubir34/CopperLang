@@ -197,6 +197,9 @@ static void markRoots(void) {
     for (int i = 0; i < vm.frameCount; i++) markObject((Obj*)vm.frames[i].closure);
     for (ObjUpvalue* u = vm.openUpvalues; u != NULL; u = u->next) markObject((Obj*)u);
     for (int i = 0; i < vm.tempRootCount; i++) markValue(vm.tempRoots[i]);
+    for (int i = 0; i < vm.objRootCount; i++)
+        if (*vm.objRoots[i]) markObject(*vm.objRoots[i]);
+    for (int i = 0; i < vm.valueRootCount; i++) markValue(*vm.valueRoots[i]);
     markTable(&vm.builtins);
     markTable(&vm.modules);
     markTable(&vm.bundled);

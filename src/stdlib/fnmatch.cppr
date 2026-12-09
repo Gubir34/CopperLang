@@ -1,0 +1,49 @@
+# fnmatch: shell-style wildcards (* ? [seq] [!seq])
+
+import re
+import os
+
+def translate(pat):
+    out = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        i += 1
+        if c == "*":
+            out.append(".*")
+        elif c == "?":
+            out.append(".")
+        elif c == "[":
+            j = i
+            if j < n and pat[j] == "!":
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append("\\[")
+            else:
+                stuff = pat[i:j].replace("\\", "\\\\")
+                i = j + 1
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                elif stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                out.append("[" + stuff + "]")
+        else:
+            out.append(re.escape(c))
+    return "(?s:" + "".join(out) + r")\Z"
+
+def fnmatchcase(name, pat):
+    return re.match(translate(pat), name) != nil
+
+def fnmatch(name, pat):
+    if os.name == "windows":
+        return fnmatchcase(name.lower(), pat.lower())
+    return fnmatchcase(name, pat)
+
+def filter(names, pat):
+    rx = re.compile(translate(pat))
+    return [n for n in names if rx.match(n) != nil]

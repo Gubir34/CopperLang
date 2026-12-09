@@ -6,6 +6,7 @@
 
 #include "compiler.h"
 #include "memory.h"
+#include "modpath.h"
 #include "object.h"
 #include "platform.h"
 #include "util.h"
@@ -37,6 +38,26 @@ void vm_pushRoot(Value v) {
 }
 void vm_popRoot(void) {
     if (vm.tempRootCount > 0) vm.tempRootCount--;
+}
+
+void vm_addObjRoot(Obj** slot) {
+    for (int i = 0; i < vm.objRootCount; i++)
+        if (vm.objRoots[i] == slot) return;
+    if (vm.objRootCount >= (int)(sizeof vm.objRoots / sizeof vm.objRoots[0])) {
+        fprintf(stderr, "copper: internal error: too many static roots\n");
+        abort();
+    }
+    vm.objRoots[vm.objRootCount++] = slot;
+}
+
+void vm_addValueRoot(Value* slot) {
+    for (int i = 0; i < vm.valueRootCount; i++)
+        if (vm.valueRoots[i] == slot) return;
+    if (vm.valueRootCount >= (int)(sizeof vm.valueRoots / sizeof vm.valueRoots[0])) {
+        fprintf(stderr, "copper: internal error: too many static roots\n");
+        abort();
+    }
+    vm.valueRoots[vm.valueRootCount++] = slot;
 }
 
 #define push vm_push
@@ -314,6 +335,18 @@ static bool callClosure(ObjClosure* closure, int argc, ObjList* kwnames) {
     return true;
 }
 
+/* *slot holds the receiver: a method defined in a class body takes it in slot 0; a plain
+   function stored in a class later gets it as its first argument, as in Python */
+static bool callWithReceiver(ObjClosure* c, Value* slot, int argc, ObjList* kwnames) {
+    if (c->function->isMethod) return callClosure(c, argc, kwnames);
+    Value receiver = *slot;
+    memmove(slot + 2, slot + 1, sizeof(Value) * (size_t)argc);
+    slot[1] = receiver;
+    *slot = OBJ_VAL(c);
+    vm.stackTop++;
+    return callClosure(c, argc + 1, kwnames);
+}
+
 static bool callNative(ObjNative* native, Value* calleeSlot, Value* args, int argc, ObjList* kwnames) {
     ObjDict* kw = NULL;
     int nkw = kwnames ? kwnames->items.count : 0;
@@ -339,6 +372,10 @@ static bool callNative(ObjNative* native, Value* calleeSlot, Value* args, int ar
     Value result = NIL_VAL;
     bool ok = native->function(argc, args, &result);
     vm.kwargs = savedKw;
+    if (vm.hookError) {
+        vm.hookError = false;
+        ok = false;
+    }
     if (!ok) return false;
     vm.stackTop = calleeSlot;
     push(result);
@@ -367,7 +404,7 @@ static bool callValue(Value callee, int argc, ObjList* kwnames) {
             case OBJ_BOUND_METHOD: {
                 ObjBoundMethod* b = AS_BOUND_METHOD(callee);
                 *slot = b->receiver;
-                if (IS_CLOSURE(b->method)) return callClosure(AS_CLOSURE(b->method), argc, kwnames);
+                if (IS_CLOSURE(b->method)) return callWithReceiver(AS_CLOSURE(b->method), slot, argc, kwnames);
                 return callNative(AS_NATIVE(b->method), slot, slot, argc + 1, kwnames);
             }
             case OBJ_CLASS: {
@@ -377,6 +414,20 @@ static bool callValue(Value callee, int argc, ObjList* kwnames) {
                 bool found;
                 Value init = classFindMethod(k, vm.initString, &found);
                 if (found) {
+                    if (IS_CLOSURE(init) && !AS_CLOSURE(init)->function->isMethod) {
+                        /* an __init__ stored in the class later returns nothing useful: it runs to
+                           completion here and the instance is the result */
+                        Value instance = *slot;
+                        vm_pushRoot(instance);
+                        int base = vm.frameCount;
+                        bool ok = callWithReceiver(AS_CLOSURE(init), slot, argc, kwnames) &&
+                                  (vm.frameCount == base || run(base, false));
+                        vm_popRoot();
+                        if (!ok) return false;
+                        vm.stackTop = slot;
+                        push(instance);
+                        return true;
+                    }
                     if (IS_CLOSURE(init)) return callClosure(AS_CLOSURE(init), argc, kwnames);
                     if (IS_NATIVE(init)) {
                         if (!callNative(AS_NATIVE(init), slot, slot, argc + 1, kwnames)) return false;
@@ -391,7 +442,8 @@ static bool callValue(Value callee, int argc, ObjList* kwnames) {
                 ObjInstance* in = AS_INSTANCE(callee);
                 bool found;
                 Value m = classFindMethod(in->klass, copyString("__call__", 8), &found);
-                if (found && IS_CLOSURE(m)) return callClosure(AS_CLOSURE(m), argc, kwnames);
+                if (found && IS_CLOSURE(m)) return callWithReceiver(AS_CLOSURE(m), slot, argc, kwnames);
+                if (found && IS_NATIVE(m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, kwnames);
                 break;
             }
             default:
@@ -444,6 +496,25 @@ static bool findDunder(Value v, const char* name, Value* method) {
     return true;
 }
 
+/* the truth of an instance whose class has __bool__ or __len__: 1, 0, or -1 after an exception */
+static int instanceTruth(Value v) {
+    Value m, r;
+    if (findDunder(v, "__bool__", &m) || findDunder(v, "__len__", &m)) {
+        ObjBoundMethod* b = newBoundMethod(v, m);
+        vm_pushRoot(OBJ_VAL(b));
+        bool ok = vm_call(OBJ_VAL(b), 0, NULL, &r);
+        vm_popRoot();
+        if (!ok) return -1;
+        return isFalsey(r) ? 0 : 1;
+    }
+    return 1;
+}
+
+int vm_truth(Value v) {
+    if (IS_INSTANCE(v) && AS_INSTANCE(v)->klass->hasTruth) return instanceTruth(v);
+    return isFalsey(v) ? 0 : 1;
+}
+
 /* call instance dunder: method(receiver, args...) */
 static bool callDunder(Value receiver, Value method, int argc, Value* args, Value* result) {
     ObjBoundMethod* b = newBoundMethod(receiver, method);
@@ -451,6 +522,77 @@ static bool callDunder(Value receiver, Value method, int argc, Value* args, Valu
     bool ok = vm_call(OBJ_VAL(b), argc, args, result);
     vm_popRoot();
     return ok;
+}
+
+/* what an instance's __hash__ returns, as an int; false (exception set) if it fails.
+   *found is false when the class has no __hash__ after all: hash it by identity */
+bool vm_userHash(Value v, Value* out, bool* found) {
+    Value m, r;
+    *found = findDunder(v, "__hash__", &m);
+    if (!*found) return true;
+    if (IS_NIL(m)) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(v));
+    vm_pushRoot(v);
+    bool ok = callDunder(v, m, 0, NULL, &r);
+    vm_popRoot();
+    if (!ok) return false;
+    if (IS_BOOL(r)) r = INT_VAL(AS_BOOL(r) ? 1 : 0);
+    if (!IS_INT(r)) return vm_raise(vm.typeError, "__hash__ method should return an integer");
+    *out = r;
+    return true;
+}
+
+/* the table hash of an instance whose class has __hash__; false: no __hash__, hash it by identity */
+bool vm_instanceHash(Value v, uint32_t* out) {
+    *out = 0;
+    if (vm.hookError) return true;
+    Value r;
+    bool found;
+    if (!vm_userHash(v, &r, &found)) {
+        vm.hookError = true;
+        return true;
+    }
+    if (!found) return false;
+    /* hash(v) for any value is its table hash, so __hash__ returning hash(t) must land where t does */
+    *out = (uint32_t)(uint64_t)AS_INT(r);
+    return true;
+}
+
+/* key equality inside a dict/set when one side's class has __hash__: that side's __eq__ decides */
+bool vm_hookEquals(Value a, Value b) {
+    if (vm.hookError) return false;
+    bool aHooked = IS_INSTANCE(a) && AS_INSTANCE(a)->klass->hasHash;
+    bool bHooked = IS_INSTANCE(b) && AS_INSTANCE(b)->klass->hasHash;
+    Value x = a, y = b;
+    if (!aHooked && bHooked) {
+        x = b;
+        y = a;
+    }
+    bool eq;
+    vm_pushRoot(a);
+    vm_pushRoot(b);
+    bool ok = vm_equals(x, y, &eq);
+    vm_popRoot();
+    vm_popRoot();
+    if (!ok) {
+        vm.hookError = true;
+        return false;
+    }
+    return eq;
+}
+
+void vm_tableChangedError(void) {
+    Value rt;
+    ObjClass* k = vm.errorClass;
+    if (tableGetStr(&vm.builtins, cstr("RuntimeError"), &rt) && IS_CLASS(rt)) k = AS_CLASS(rt);
+    vm_raise(k, "dictionary changed size during lookup");
+    vm.hookError = true;
+}
+
+/* false (with the exception set) when a __hash__/__eq__ hook failed in a table operation */
+static inline bool hookOk(void) {
+    if (!vm.hookError) return true;
+    vm.hookError = false;
+    return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -810,6 +952,13 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                     *out = OBJ_VAL(in->klass);
                     return true;
                 }
+                /* __getattr__(self, name) is asked for what is not found otherwise */
+                Value ga = classFindMethod(in->klass, copyString("__getattr__", 11), &found);
+                if (found) {
+                    Value args[2] = {obj, OBJ_VAL(name)};
+                    if (IS_NATIVE(ga)) return vm_call(ga, 2, args, out);
+                    return callDunder(obj, ga, 1, &args[1], out);
+                }
                 return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", in->klass->name->chars, name->chars);
             }
             case OBJ_CLASS: {
@@ -831,6 +980,11 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                 ObjModule* m = AS_MODULE(obj);
                 if (tableGetStr(&m->globals, name, out)) return true;
                 if (strcmp(name->chars, "__name__") == 0) { *out = OBJ_VAL(m->name); return true; }
+                Value ga;   /* a module-level __getattr__(name) (as in Python) */
+                if (tableGetStr(&m->globals, copyString("__getattr__", 11), &ga)) {
+                    Value arg = OBJ_VAL(name);
+                    return vm_call(ga, 1, &arg, out);
+                }
                 return vm_raise(vm.attrError, "module '%s' has no attribute '%s'", m->name->chars, name->chars);
             }
             case OBJ_STRING:
@@ -878,12 +1032,26 @@ bool vm_isProperty(Value v) {
 
 void vm_classSetMember(ObjClass* k, ObjString* name, Value value) {
     if (vm_isProperty(value)) k->hasProperties = true;
+    if (name->length == 11 && memcmp(name->chars, "__setattr__", 11) == 0) k->hasSetattr = true;
+    if ((name->length == 8 && memcmp(name->chars, "__bool__", 8) == 0) ||
+        (name->length == 7 && memcmp(name->chars, "__len__", 7) == 0))
+        k->hasTruth = true;
+    if (name->length == 8 && memcmp(name->chars, "__hash__", 8) == 0) k->hasHash = true;
     tableSetStr(&k->methods, name, value);
 }
 
 static bool setAttr(Value obj, ObjString* name, Value value) {
     if (IS_INSTANCE(obj)) {
         ObjInstance* in = AS_INSTANCE(obj);
+        if (in->klass->hasSetattr) {
+            bool found;
+            Value sa = classFindMethod(in->klass, copyString("__setattr__", 11), &found);
+            if (found) {
+                Value args[3] = {obj, OBJ_VAL(name), value}, ignored;
+                if (IS_NATIVE(sa)) return vm_call(sa, 3, args, &ignored);
+                return callDunder(obj, sa, 2, &args[1], &ignored);
+            }
+        }
         if (in->klass->hasProperties) {
             bool found;
             Value m = classFindMethod(in->klass, name, &found);
@@ -1001,17 +1169,18 @@ static bool setContains(ObjSet* s, Value v) {
 static ObjSet* setOp(uint8_t op, ObjSet* a, ObjSet* b) {
     ObjSet* r = newSet();
     vm_pushRoot(OBJ_VAL(r));
-    for (int i = 0; i < a->table.entryCount; i++) {
-        Entry* e = &a->table.entries[i];
-        if (!e->live) continue;
-        bool inB = setContains(b, e->key);
+    for (int i = 0; i < a->table.entryCount && !vm.hookError; i++) {
+        if (!a->table.entries[i].live) continue;
+        Value k = a->table.entries[i].key;
+        bool inB = setContains(b, k);
         if (op == OP_BOR || (op == OP_BAND && inB) || ((op == OP_SUB || op == OP_BXOR) && !inB))
-            tableSet(&r->table, e->key, BOOL_VAL(true));
+            tableSet(&r->table, k, BOOL_VAL(true));
     }
     if (op == OP_BOR || op == OP_BXOR) {
-        for (int i = 0; i < b->table.entryCount; i++) {
-            Entry* e = &b->table.entries[i];
-            if (e->live && (op == OP_BOR || !setContains(a, e->key))) tableSet(&r->table, e->key, BOOL_VAL(true));
+        for (int i = 0; i < b->table.entryCount && !vm.hookError; i++) {
+            if (!b->table.entries[i].live) continue;
+            Value k = b->table.entries[i].key;
+            if (op == OP_BOR || !setContains(a, k)) tableSet(&r->table, k, BOOL_VAL(true));
         }
     }
     vm_popRoot();
@@ -1021,7 +1190,7 @@ static ObjSet* setOp(uint8_t op, ObjSet* a, ObjSet* b) {
 /* a <= b for sets */
 static bool setIsSubset(ObjSet* a, ObjSet* b) {
     if (a->table.count > b->table.count) return false;
-    for (int i = 0; i < a->table.entryCount; i++)
+    for (int i = 0; i < a->table.entryCount && !vm.hookError; i++)
         if (a->table.entries[i].live && !setContains(b, a->table.entries[i].key)) return false;
     return true;
 }
@@ -1174,6 +1343,7 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
     }
     if (IS_SET(a) && IS_SET(b) && (op == OP_BOR || op == OP_BAND || op == OP_SUB || op == OP_BXOR)) {
         *out = OBJ_VAL(setOp(op, AS_SET(a), AS_SET(b)));
+        if (!hookOk()) return false;
         return true;
     }
     if (op == OP_BOR && IS_DICT(a) && IS_DICT(b)) {
@@ -1188,8 +1358,14 @@ static bool binaryOp(uint8_t op, Value a, Value b, Value* out) {
     Value m;
     const char* dn = dunderFor(op);
     if (dn && findDunder(a, dn, &m)) return callDunder(a, m, 1, &b, out);
-    if (dn && op == OP_ADD && findDunder(b, "__radd__", &m)) return callDunder(b, m, 1, &a, out);
-    if (dn && op == OP_MUL && findDunder(b, "__rmul__", &m)) return callDunder(b, m, 1, &a, out);
+    if (op == OP_DIV && findDunder(a, "__truediv__", &m)) return callDunder(a, m, 1, &b, out);
+    /* b's reflected method: __radd__, __rsub__, __rtruediv__ ... */
+    static const char* const reflected[] = {
+        [OP_ADD] = "__radd__", [OP_SUB] = "__rsub__", [OP_MUL] = "__rmul__", [OP_DIV] = "__rtruediv__",
+        [OP_FLOORDIV] = "__rfloordiv__", [OP_MOD] = "__rmod__", [OP_POW] = "__rpow__", [OP_BAND] = "__rand__",
+        [OP_BOR] = "__ror__", [OP_BXOR] = "__rxor__", [OP_SHL] = "__rlshift__", [OP_SHR] = "__rrshift__"};
+    if (op < sizeof reflected / sizeof reflected[0] && reflected[op] && findDunder(b, reflected[op], &m))
+        return callDunder(b, m, 1, &a, out);
     return vm_raise(vm.typeError, "unsupported operand types for %s: '%s' and '%s'", opSymbol(op),
                     valueTypeName(a), valueTypeName(b));
 }
@@ -1247,6 +1423,13 @@ bool vm_equals(Value a, Value b, bool* out) {
         *out = !isFalsey(r);
         return true;
     }
+    /* a builtin value on the left cannot compare itself with an instance: ask the instance */
+    if (!IS_INSTANCE(a) && IS_INSTANCE(b) && findDunder(b, "__eq__", &m)) {
+        Value r;
+        if (!callDunder(b, m, 1, &a, &r)) return false;
+        *out = !isFalsey(r);
+        return true;
+    }
     if (IS_SEQ(a) && IS_SEQ(b) && OBJ_TYPE(a) == OBJ_TYPE(b)) {
         ObjList* x = AS_LIST(a);
         ObjList* y = AS_LIST(b);
@@ -1275,6 +1458,7 @@ static bool compareOp(uint8_t op, Value a, Value b, Value* out) {
             case OP_GT: r = y->table.count < x->table.count && setIsSubset(y, x); break;
             default: r = setIsSubset(y, x); break;
         }
+        if (!hookOk()) return false;
         *out = BOOL_VAL(r);
         return true;
     }
@@ -1313,7 +1497,7 @@ static bool containsOp(Value item, Value container, bool* out) {
         switch (OBJ_TYPE(container)) {
             case OBJ_SET:
                 *out = setContains(AS_SET(container), item);
-                return true;
+                return hookOk();
             case OBJ_LIST:
             case OBJ_TUPLE: {
                 ObjList* l = AS_LIST(container);
@@ -1341,7 +1525,7 @@ static bool containsOp(Value item, Value container, bool* out) {
                 if (!isHashable(item)) { *out = false; return true; }
                 Value dummy;
                 *out = tableGet(&AS_DICT(container)->table, item, &dummy);
-                return true;
+                return hookOk();
             }
             case OBJ_RANGE: {
                 ObjRange* r = AS_RANGE(container);
@@ -1411,6 +1595,7 @@ static bool getIndex(Value obj, Value idx, Value* out) {
             case OBJ_DICT: {
                 if (!isHashable(idx)) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(idx));
                 if (tableGet(&AS_DICT(obj)->table, idx, out)) return true;
+                if (!hookOk()) return false;
                 ObjString* r = vm_repr(idx);
                 return vm_raise(vm.keyError, "%s", r ? r->chars : "?");
             }
@@ -1443,7 +1628,7 @@ static bool setIndex(Value obj, Value idx, Value value) {
     if (IS_DICT(obj)) {
         if (!isHashable(idx)) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(idx));
         tableSet(&AS_DICT(obj)->table, idx, value);
-        return true;
+        return hookOk();
     }
     if (IS_INSTANCE(obj)) {
         Value m;
@@ -1467,11 +1652,14 @@ static bool delIndex(Value obj, Value idx) {
     }
     if (IS_DICT(obj)) {
         if (!isHashable(idx) || !tableDelete(&AS_DICT(obj)->table, idx)) {
+            if (!hookOk()) return false;
             ObjString* r = vm_repr(idx);
             return vm_raise(vm.keyError, "%s", r ? r->chars : "?");
         }
         return true;
     }
+    Value m, r;
+    if (IS_INSTANCE(obj) && findDunder(obj, "__delitem__", &m)) return callDunder(obj, m, 1, &idx, &r);
     return vm_raise(vm.typeError, "'%s' object does not support item deletion", valueTypeName(obj));
 }
 
@@ -1932,7 +2120,39 @@ bool vm_runSourceInModule(const char* source, const char* path, ObjModule* modul
     return ok;
 }
 
-ObjModule* vm_import(ObjString* name) {
+/* compiles and runs source as module `name`; the module is cached before it runs (so circular
+   imports see it) and dropped again if it fails */
+static ObjModule* loadSourceModule(ObjString* name, const char* path, const char* source) {
+    ObjModule* m = newModule(name, cstr(path));
+    push(OBJ_VAL(m));
+    tableSetStr(&vm.modules, name, OBJ_VAL(m));
+    tableSetStr(&m->globals, copyString("__name__", 8), OBJ_VAL(name));
+    ObjFunction* fn = compile(source, m->path->chars, m, false);
+    if (fn == NULL) {
+        pop();
+        tableDelete(&vm.modules, OBJ_VAL(name));
+        vm_raise(vm.importError, "syntax error in module '%s'", name->chars);
+        return NULL;
+    }
+    bool ok = runModuleFunction(fn, m);
+    pop();
+    if (!ok) {
+        tableDelete(&vm.modules, OBJ_VAL(name));
+        return NULL;
+    }
+    return m;
+}
+
+bool vm_isNativeModule(const char* name) {
+    for (int i = 0; i < nativeModuleCount; i++)
+        if (strcmp(nativeModules[i].name, name) == 0) return true;
+    return stdlib_source(name) != NULL;
+}
+
+ObjModule* vm_import(ObjString* name) { return vm_importFrom(name, NULL); }
+
+/* fromDir: the importing module's directory, searched first (NULL: none) */
+ObjModule* vm_importFrom(ObjString* name, const char* fromDir) {
     Value cached;
     if (tableGetStr(&vm.modules, name, &cached)) return AS_MODULE(cached);
 
@@ -1942,9 +2162,30 @@ ObjModule* vm_import(ObjString* name) {
             if (m == NULL) return NULL;
             push(OBJ_VAL(m));
             tableSetStr(&vm.modules, name, OBJ_VAL(m));
+            /* the parts of a native module written in CopperLang: src/stdlib/_<name>.cppr */
+            char prelude[160];
+            snprintf(prelude, sizeof prelude, "_%s", name->chars);
+            const char* src = name->chars[0] != '_' ? stdlib_source(prelude) : NULL;
+            if (src) {
+                char path[200];
+                snprintf(path, sizeof path, "<stdlib>/%s%s", prelude, COPPER_EXT);
+                if (!vm_runSourceInModule(src, path, m)) {
+                    pop();
+                    tableDelete(&vm.modules, OBJ_VAL(name));
+                    return NULL;
+                }
+            }
             pop();
             return m;
         }
+    }
+
+    /* the standard library written in CopperLang, compiled into the executable */
+    const char* stdsrc = stdlib_source(name->chars);
+    if (stdsrc) {
+        char path[256];
+        snprintf(path, sizeof path, "<stdlib>/%s%s", name->chars, COPPER_EXT);
+        return loadSourceModule(name, path, stdsrc);
     }
 
     Value bundled;
@@ -1962,44 +2203,17 @@ ObjModule* vm_import(ObjString* name) {
         return m;
     }
 
-    /* file module: a.b -> a/b.cppr */
-    char rel[1024];
-    int n = 0;
-    for (int i = 0; i < name->length && n < 1000; i++) rel[n++] = name->chars[i] == '.' ? PATH_SEP : name->chars[i];
-    rel[n] = '\0';
-    strcat(rel, COPPER_EXT);
-
-    const char* dirs[4];
-    int nd = 0;
-    if (vm.mainDir) dirs[nd++] = vm.mainDir;
-    dirs[nd++] = ".";
-    const char* envPath = getenv("COPPER_PATH");
-    if (envPath) dirs[nd++] = envPath;
-
-    for (int d = 0; d < nd; d++) {
-        char full[2048];
-        snprintf(full, sizeof full, "%s%c%s", dirs[d], PATH_SEP, rel);
-        char* source = platform_readFile(full, NULL);
-        if (!source) continue;
-        ObjModule* m = newModule(name, cstr(full));
-        push(OBJ_VAL(m));
-        tableSetStr(&vm.modules, name, OBJ_VAL(m));
-        tableSetStr(&m->globals, copyString("__name__", 8), OBJ_VAL(name));
-        ObjFunction* fn = compile(source, m->path->chars, m, false);
-        free(source);
-        if (fn == NULL) {
-            pop();
-            tableDelete(&vm.modules, OBJ_VAL(name));
-            vm_raise(vm.importError, "syntax error in module '%s'", name->chars);
-            return NULL;
+    /* a module file: a.b is a/b.cppr, a/b/__init__.cppr or a/b/b.cppr */
+    char* file = modpath_find(name->chars, fromDir, vm.mainDir);
+    if (file) {
+        char* source = platform_readFile(file, NULL);
+        if (source) {
+            ObjModule* m = loadSourceModule(name, file, source);
+            free(source);
+            free(file);
+            return m;
         }
-        bool ok = runModuleFunction(fn, m);
-        pop();
-        if (!ok) {
-            tableDelete(&vm.modules, OBJ_VAL(name));
-            return NULL;
-        }
-        return m;
+        free(file);
     }
     vm_raise(vm.importError, "no module named '%s'", name->chars);
     return NULL;
@@ -2034,9 +2248,12 @@ static bool invokeOp(ObjString* name, int argc) {
         }
         bool found;
         Value m = classFindMethod(in->klass, name, &found);
-        if (!found)
-            return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", in->klass->name->chars, name->chars);
-        if (IS_CLOSURE(m)) return callClosure(AS_CLOSURE(m), argc, NULL);
+        if (!found) {   /* maybe through __getattr__ */
+            if (!vm_getAttr(receiver, name, &v)) return false;
+            *slot = v;
+            return callValue(v, argc, NULL);
+        }
+        if (IS_CLOSURE(m)) return callWithReceiver(AS_CLOSURE(m), slot, argc, NULL);
         if (IS_NATIVE(m)) return callNative(AS_NATIVE(m), slot, slot, argc + 1, NULL);
         /* a property, static or class method, or another callable value */
         if (!vm_getAttr(receiver, name, &v)) return false;
@@ -2220,7 +2437,12 @@ static bool run(int baseFrame, bool step) {
                 vm.stackTop[-1] = INT_VAL(~AS_INT(a));
                 break;
             }
-            case OP_NOT: vm.stackTop[-1] = BOOL_VAL(isFalsey(peek(0))); break;
+            case OP_NOT: {
+                int t = vm_truth(peek(0));
+                if (t < 0) THROW();
+                vm.stackTop[-1] = BOOL_VAL(!t);
+                break;
+            }
             case OP_EQ: case OP_NE: {
                 Value b = peek(0), a = peek(1);
                 bool eq;
@@ -2258,9 +2480,15 @@ static bool run(int baseFrame, bool step) {
             }
 
             case OP_JUMP: { uint16_t off = READ_SHORT(); frame->ip += off; break; }
-            case OP_JUMP_IF_FALSE: { uint16_t off = READ_SHORT(); if (isFalsey(peek(0))) frame->ip += off; break; }
-            case OP_JUMP_IF_TRUE: { uint16_t off = READ_SHORT(); if (!isFalsey(peek(0))) frame->ip += off; break; }
-            case OP_POP_JUMP_IF_FALSE: { uint16_t off = READ_SHORT(); if (isFalsey(pop())) frame->ip += off; break; }
+            case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE: case OP_POP_JUMP_IF_FALSE: {
+                uint16_t off = READ_SHORT();
+                Value v = peek(0);
+                int t = IS_INSTANCE(v) ? vm_truth(v) : !isFalsey(v);
+                if (t < 0) THROW();
+                if (instruction == OP_POP_JUMP_IF_FALSE) pop();
+                if ((instruction == OP_JUMP_IF_TRUE) == (t != 0)) frame->ip += off;
+                break;
+            }
             case OP_LOOP: { uint16_t off = READ_SHORT(); frame->ip -= off; break; }
 
             case OP_CALL: {
@@ -2324,6 +2552,9 @@ static bool run(int baseFrame, bool step) {
                 }
                 AS_CLASS(peek(1))->superclass = AS_CLASS(super);
                 if (AS_CLASS(super)->hasProperties) AS_CLASS(peek(1))->hasProperties = true;
+                if (AS_CLASS(super)->hasSetattr) AS_CLASS(peek(1))->hasSetattr = true;
+                if (AS_CLASS(super)->hasTruth) AS_CLASS(peek(1))->hasTruth = true;
+                if (AS_CLASS(super)->hasHash) AS_CLASS(peek(1))->hasHash = true;
                 pop();
                 break;
             }
@@ -2368,6 +2599,7 @@ static bool run(int baseFrame, bool step) {
                         THROW();
                     }
                     tableSet(&d->table, k, v);
+                    if (!hookOk()) THROW();
                 }
                 vm.stackTop -= 2 * n + 1;
                 push(OBJ_VAL(d));
@@ -2391,6 +2623,7 @@ static bool run(int baseFrame, bool step) {
                         THROW();
                     }
                     tableSet(&set->table, k, BOOL_VAL(true));
+                    if (!hookOk()) THROW();
                 }
                 vm.stackTop -= n + 1;
                 push(OBJ_VAL(set));
@@ -2404,6 +2637,7 @@ static bool run(int baseFrame, bool step) {
                     THROW();
                 }
                 tableSet(&AS_SET(peek(depth + 1))->table, v, BOOL_VAL(true));
+                if (!hookOk()) THROW();
                 pop();
                 break;
             }
@@ -2553,20 +2787,21 @@ static bool run(int baseFrame, bool step) {
                 Table* dst = &AS_DICT(peek(1))->table;
                 Table* src = &AS_DICT(m)->table;
                 for (int i = 0; i < src->entryCount; i++) {
-                    Entry* e = &src->entries[i];
-                    if (!e->live) continue;
+                    if (!src->entries[i].live) continue;
+                    Value k = src->entries[i].key, v = src->entries[i].value;
                     if (mode == 1) {
                         Value dummy;
-                        if (!IS_STRING(e->key)) {
+                        if (!IS_STRING(k)) {
                             vm_raise(vm.typeError, "keywords must be strings");
                             THROW();
                         }
-                        if (tableGet(dst, e->key, &dummy)) {
-                            vm_raise(vm.typeError, "got multiple values for keyword argument '%s'", AS_CSTRING(e->key));
+                        if (tableGet(dst, k, &dummy)) {
+                            vm_raise(vm.typeError, "got multiple values for keyword argument '%s'", AS_CSTRING(k));
                             THROW();
                         }
                     }
-                    tableSet(dst, e->key, e->value);
+                    tableSet(dst, k, v);
+                    if (!hookOk()) THROW();
                 }
                 pop();
                 break;
@@ -2625,6 +2860,7 @@ static bool run(int baseFrame, bool step) {
                     THROW();
                 }
                 tableSet(&AS_DICT(peek(depth + 2))->table, k, v);
+                if (!hookOk()) THROW();
                 vm.stackTop -= 2;
                 break;
             }
@@ -2665,7 +2901,11 @@ static bool run(int baseFrame, bool step) {
 
             case OP_IMPORT: {
                 ObjString* name = READ_STRING();
-                ObjModule* m = vm_import(name);
+                /* modules next to the importing file come first */
+                ObjString* from = frame->closure->function->module ? frame->closure->function->module->path : NULL;
+                char* dir = from ? platform_dirname(from->chars) : NULL;
+                ObjModule* m = vm_importFrom(name, dir);
+                free(dir);
                 if (m == NULL) THROW();
                 push(OBJ_VAL(m));
                 frame = &vm.frames[vm.frameCount - 1];
@@ -2674,10 +2914,15 @@ static bool run(int baseFrame, bool step) {
             case OP_IMPORT_FROM: {
                 ObjString* name = READ_STRING();
                 ObjModule* m = AS_MODULE(peek(0));
-                Value v;
+                Value v, ga;
                 if (!tableGetStr(&m->globals, name, &v)) {
-                    vm_raise(vm.importError, "cannot import name '%s' from '%s'", name->chars, m->name->chars);
-                    THROW();
+                    if (tableGetStr(&m->globals, copyString("__getattr__", 11), &ga)) {
+                        Value arg = OBJ_VAL(name);
+                        if (!vm_call(ga, 1, &arg, &v)) THROW();
+                    } else {
+                        vm_raise(vm.importError, "cannot import name '%s' from '%s'", name->chars, m->name->chars);
+                        THROW();
+                    }
                 }
                 push(v);
                 break;
@@ -2759,6 +3004,19 @@ static bool run(int baseFrame, bool step) {
                 uint16_t idx = READ_SHORT();
                 Value v = peek(0);
                 ObjString* s;
+                Value fm;
+                if (IS_INSTANCE(v) && findDunder(v, "__format__", &fm) &&
+                    !(idx != 0xFFFF && AS_STRING(frame->closure->function->chunk.constants.values[idx])->chars[0] == '!')) {
+                    Value spec = idx == 0xFFFF ? OBJ_VAL(copyString("", 0)) : frame->closure->function->chunk.constants.values[idx];
+                    Value r;
+                    if (!callDunder(v, fm, 1, &spec, &r)) THROW();
+                    if (!IS_STRING(r)) {
+                        vm_raise(vm.typeError, "__format__ must return a str, not %s", valueTypeName(r));
+                        THROW();
+                    }
+                    vm.stackTop[-1] = r;
+                    break;
+                }
                 if (idx == 0xFFFF) {
                     s = vm_toString(v);
                 } else {
@@ -2868,7 +3126,13 @@ static int nativeHandle(void* framep) {
     return -1;
 }
 
-static bool nativeFalsey(Value v) { return isFalsey(v); }
+/* native code has no way to report an exception from here: one raised by __bool__ counts as true */
+static bool nativeFalsey(Value v) {
+    if (!IS_INSTANCE(v)) return isFalsey(v);
+    int t = vm_truth(v);
+    if (t < 0) vm.exception = NIL_VAL;
+    return t == 0;
+}
 
 static int nativeIterNext(Value iter, Value* out) { return iterNext(AS_ITERATOR(iter), out); }
 
@@ -3003,7 +3267,7 @@ static void nativeSetUpvalue(void* framep, int i, Value v) {
 
 /* the same with every Value passed by pointer: code that cannot follow the C ABI's rules for
    passing structs (the LLVM IR of copper build --llvm) calls these */
-static bool nativeFalseyP(const Value* v) { return isFalsey(*v); }
+static bool nativeFalseyP(const Value* v) { return nativeFalsey(*v); }
 
 static int nativeIterNextP(const Value* iter, Value* out) { return iterNext(AS_ITERATOR(*iter), out); }
 
@@ -3072,6 +3336,9 @@ ObjClass* defineNativeClass(Table* table, const char* name, ObjClass* super) {
     ObjClass* k = newClass(n);
     k->superclass = super;
     if (super && super->hasProperties) k->hasProperties = true;
+    if (super && super->hasSetattr) k->hasSetattr = true;
+    if (super && super->hasTruth) k->hasTruth = true;
+    if (super && super->hasHash) k->hasHash = true;
     push(OBJ_VAL(k));
     if (table) tableSetStr(table, n, OBJ_VAL(k));
     pop();
@@ -3090,6 +3357,9 @@ void initVM(int argc, char** argv) {
     vm.grayCapacity = 0;
     vm.grayStack = NULL;
     vm.tempRootCount = 0;
+    vm.objRootCount = 0;
+    vm.hookError = false;
+    vm.valueRootCount = 0;
     vm.exception = NIL_VAL;
     vm.traceback = NULL;
     vm.kwargs = NULL;

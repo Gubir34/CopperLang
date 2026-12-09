@@ -1,0 +1,28 @@
+{P(1,2): 'b'} 1 b true false b none
+2 true {P(3,4)} {P(3,4)} true
+1 true
+{} [] [] {}
+[(P(1,1), 2)]
+[P(7,7)] [1, 2]
+caught: no hash for you
+caught set: no hash for you
+caught in: no hash for you
+caught get: no hash for you
+caught add: no hash for you
+TypeError: unhashable type: 'NoHash'
+TypeError: __hash__ method should return an integer
+true true
+one
+2 1
+one true 1 true
+TypeError: unhashable type: 'Mut'
+1 2
+p true true false 1
+[97, 196, 159, 226, 130, 172, 240, 159, 152, 128] ağ€😀 10 [97, 98, 99] [231, 97, 121] çay
+[63, 97, 121] [97, 121] �hi hi
+2cf24dba5fb0a30e hi
+UnicodeEncodeError: 'ascii' codec can't encode character '\xe7' in position 0: ordinal not in range(128)
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xc3 in position 0: invalid continuation byte true
+ValueError: 'utf-8' codec can't decode byte 0xe2 in position 0: unexpected end of data
+unknown encoding: klingon
+5 [1, 2] 

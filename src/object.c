@@ -135,6 +135,9 @@ ObjClass* newClass(ObjString* name) {
     k->name = name;
     k->superclass = NULL;
     k->hasProperties = false;
+    k->hasSetattr = false;
+    k->hasTruth = false;
+    k->hasHash = false;
     initTable(&k->methods);
     return k;
 }

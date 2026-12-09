@@ -1,0 +1,306 @@
+# collections: Counter, defaultdict, deque, namedtuple, OrderedDict, ChainMap
+
+OrderedDict = dict   # dicts keep insertion order
+
+class _DictLike:
+    """shared by Counter and defaultdict: a dict kept in self._d"""
+    def __getitem__(self, key):
+        return self._d[key]
+    def __setitem__(self, key, value):
+        self._d[key] = value
+    def __delitem__(self, key):
+        del self._d[key]
+    def __contains__(self, key):
+        return key in self._d
+    def __len__(self):
+        return len(self._d)
+    def __iter__(self):
+        return iter(self._d)
+    def __eq__(self, other):
+        if isinstance(other, _DictLike):
+            return self._d == other._d
+        return self._d == other
+    def keys(self):
+        return self._d.keys()
+    def values(self):
+        return self._d.values()
+    def items(self):
+        return self._d.items()
+    def get(self, key, default=nil):
+        return self._d.get(key, default)
+    def pop(self, key, *default):
+        return self._d.pop(key, *default)
+    def setdefault(self, key, default=nil):
+        return self._d.setdefault(key, default)
+    def clear(self):
+        self._d.clear()
+    def todict(self):
+        return dict(self._d)
+
+class defaultdict(_DictLike):
+    def __init__(self, default_factory=nil, *args):
+        self._d = dict(*args)
+        self.default_factory = default_factory
+    def __getitem__(self, key):
+        if key in self._d:
+            return self._d[key]
+        if self.default_factory == nil:
+            raise KeyError(key)
+        value = self.default_factory()
+        self._d[key] = value
+        return value
+    def update(self, other):
+        for k, v in (other.items() if hasattr(other, "items") else other):
+            self._d[k] = v
+    def copy(self):
+        return defaultdict(self.default_factory, self._d)
+    def __repr__(self):
+        name = self.default_factory.__name__ if hasattr(self.default_factory, "__name__") else repr(self.default_factory)
+        return "defaultdict(" + name + ", " + repr(self._d) + ")"
+
+class Counter(_DictLike):
+    def __init__(self, iterable=nil, **kwargs):
+        self._d = {}
+        if iterable != nil:
+            self.update(iterable)
+        if kwargs:
+            self.update(kwargs)
+    def __getitem__(self, key):
+        return self._d.get(key, 0)
+    def update(self, iterable=nil, **kwargs):
+        if iterable != nil:
+            if isinstance(iterable, Counter) or isinstance(iterable, dict):
+                for k, n in iterable.items():
+                    self._d[k] = self._d.get(k, 0) + n
+            else:
+                for k in iterable:
+                    self._d[k] = self._d.get(k, 0) + 1
+        for k, n in kwargs.items():
+            self._d[k] = self._d.get(k, 0) + n
+    def subtract(self, iterable=nil, **kwargs):
+        if iterable != nil:
+            if isinstance(iterable, Counter) or isinstance(iterable, dict):
+                for k, n in iterable.items():
+                    self._d[k] = self._d.get(k, 0) - n
+            else:
+                for k in iterable:
+                    self._d[k] = self._d.get(k, 0) - 1
+        for k, n in kwargs.items():
+            self._d[k] = self._d.get(k, 0) - n
+    def most_common(self, n=nil):
+        items = sorted(self._d.items(), key=lambda kv: -kv[1])
+        return items if n == nil else items[:n]
+    def elements(self):
+        for k, n in self._d.items():
+            for _ in range(n):
+                yield k
+    def total(self):
+        return sum(self._d.values())
+    def copy(self):
+        return Counter(self._d)
+    def __add__(self, other):
+        r = Counter()
+        for k in list(self._d.keys()) + [k for k in other.keys() if k not in self._d]:
+            n = self[k] + other[k]
+            if n > 0:
+                r._d[k] = n
+        return r
+    def __sub__(self, other):
+        r = Counter()
+        for k, n in self._d.items():
+            m = n - other[k]
+            if m > 0:
+                r._d[k] = m
+        return r
+    def __or__(self, other):
+        r = Counter()
+        for k in list(self._d.keys()) + [k for k in other.keys() if k not in self._d]:
+            r._d[k] = max(self[k], other[k])
+        return r
+    def __and__(self, other):
+        r = Counter()
+        for k, n in self._d.items():
+            m = min(n, other[k])
+            if m > 0:
+                r._d[k] = m
+        return r
+    def __repr__(self):
+        if not self._d:
+            return "Counter()"
+        parts = [repr(k) + ": " + repr(n) for k, n in self.most_common()]
+        return "Counter({" + ", ".join(parts) + "})"
+
+class deque:
+    """a double-ended queue; appends and pops at both ends are cheap"""
+    def __init__(self, iterable=(), maxlen=nil):
+        self._items = []
+        self._head = 0
+        self.maxlen = maxlen
+        for x in iterable:
+            self.append(x)
+    def _compact(self):
+        if self._head > 32 and self._head * 2 > len(self._items):
+            self._items = self._items[self._head:]
+            self._head = 0
+    def __len__(self):
+        return len(self._items) - self._head
+    def append(self, x):
+        self._items.append(x)
+        if self.maxlen != nil and len(self) > self.maxlen:
+            self.popleft()
+    def appendleft(self, x):
+        if self._head > 0:
+            self._head -= 1
+            self._items[self._head] = x
+        else:
+            self._items.insert(0, x)
+        if self.maxlen != nil and len(self) > self.maxlen:
+            self.pop()
+    def pop(self):
+        if len(self) == 0:
+            raise IndexError("pop from an empty deque")
+        return self._items.pop()
+    def popleft(self):
+        if len(self) == 0:
+            raise IndexError("pop from an empty deque")
+        x = self._items[self._head]
+        self._items[self._head] = nil
+        self._head += 1
+        self._compact()
+        return x
+    def extend(self, iterable):
+        for x in iterable:
+            self.append(x)
+    def extendleft(self, iterable):
+        for x in iterable:
+            self.appendleft(x)
+    def clear(self):
+        self._items = []
+        self._head = 0
+    def rotate(self, n=1):
+        k = len(self)
+        if k == 0:
+            return
+        items = self._items[self._head:]
+        n = n % k
+        self._items = items[k - n:] + items[:k - n]
+        self._head = 0
+    def count(self, x):
+        return self._items[self._head:].count(x)
+    def remove(self, x):
+        i = self._items[self._head:].index(x) + self._head
+        self._items.pop(i)
+    def reverse(self):
+        items = self._items[self._head:]
+        items.reverse()
+        self._items = items
+        self._head = 0
+    def __getitem__(self, i):
+        n = len(self)
+        if i < 0:
+            i += n
+        if i < 0 or i >= n:
+            raise IndexError("deque index out of range")
+        return self._items[self._head + i]
+    def __setitem__(self, i, value):
+        n = len(self)
+        if i < 0:
+            i += n
+        if i < 0 or i >= n:
+            raise IndexError("deque index out of range")
+        self._items[self._head + i] = value
+    def __iter__(self):
+        return iter(self._items[self._head:])
+    def __contains__(self, x):
+        return x in self._items[self._head:]
+    def __eq__(self, other):
+        return isinstance(other, deque) and list(self) == list(other)
+    def __repr__(self):
+        s = "deque(" + repr(self._items[self._head:])
+        if self.maxlen != nil:
+            s += ", maxlen=" + str(self.maxlen)
+        return s + ")"
+
+def namedtuple(typename, field_names, defaults=nil):
+    """a class whose instances have the given fields, readable by name and by position"""
+    if isinstance(field_names, str):
+        field_names = field_names.replace(",", " ").split()
+    fields = tuple(field_names)
+    defaults = tuple(defaults) if defaults != nil else ()
+    first_default = len(fields) - len(defaults)
+
+    class _NamedTuple:
+        def __init__(self, *args, **kwargs):
+            if len(args) > len(fields):
+                raise TypeError(typename + "() takes " + str(len(fields)) + " arguments but " + str(len(args)) + " were given")
+            for i in range(len(fields)):
+                name = fields[i]
+                if i < len(args):
+                    value = args[i]
+                elif name in kwargs:
+                    value = kwargs[name]
+                elif i >= first_default:
+                    value = defaults[i - first_default]
+                else:
+                    raise TypeError(typename + "() missing required argument '" + name + "'")
+                object.__setattr__(self, name, value)
+        def __getitem__(self, i):
+            return getattr(self, fields[i])
+        def __iter__(self):
+            return iter([getattr(self, f) for f in fields])
+        def __len__(self):
+            return len(fields)
+        def __eq__(self, other):
+            if isinstance(other, tuple):
+                return tuple(self) == other
+            return hasattr(other, "_fields") and tuple(self) == tuple(other)
+        def __hash__(self):
+            return hash(tuple(self))
+        def __lt__(self, other):
+            return tuple(self) < tuple(other)
+        def __repr__(self):
+            return typename + "(" + ", ".join([f + "=" + repr(getattr(self, f)) for f in fields]) + ")"
+        def _asdict(self):
+            return {f: getattr(self, f) for f in fields}
+        def _replace(self, **changes):
+            values = self._asdict()
+            for k, v in changes.items():
+                values[k] = v
+            return _NamedTuple(**values)
+
+    _NamedTuple._fields = fields
+    _NamedTuple.__name__ = typename
+    return _NamedTuple
+
+class ChainMap:
+    def __init__(self, *maps):
+        self.maps = list(maps) if maps else [{}]
+    def __getitem__(self, key):
+        for m in self.maps:
+            if key in m:
+                return m[key]
+        raise KeyError(key)
+    def __setitem__(self, key, value):
+        self.maps[0][key] = value
+    def __contains__(self, key):
+        return any(key in m for m in self.maps)
+    def get(self, key, default=nil):
+        return self[key] if key in self else default
+    def keys(self):
+        seen = {}
+        for m in reversed(self.maps):
+            for k in m:
+                seen[k] = true
+        return list(seen.keys())
+    def items(self):
+        return [(k, self[k]) for k in self.keys()]
+    def values(self):
+        return [self[k] for k in self.keys()]
+    def __len__(self):
+        return len(self.keys())
+    def __iter__(self):
+        return iter(self.keys())
+    def new_child(self, m=nil):
+        return ChainMap(m if m != nil else {}, *self.maps)
+    def __repr__(self):
+        return "ChainMap(" + ", ".join([repr(m) for m in self.maps]) + ")"

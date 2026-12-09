@@ -484,13 +484,19 @@ static void prescanBody(int start) {
                         j++;
                     }
                 } else {
-                    Token* last = NULL;
-                    while (tok(j)->type == T_NAME) {
-                        last = tok(j);
-                        if (tok(j + 1)->type != T_DOT) break;
-                        j += 2;
+                    for (;;) {   /* import a.b, c as d */
+                        Token* last = NULL;
+                        while (tok(j)->type == T_NAME) {
+                            last = tok(j);
+                            if (tok(j + 1)->type != T_DOT) break;
+                            j += 2;
+                        }
+                        if (last && tok(j + 1)->type != T_AS) prescanAdd(cands, &n, last);
+                        j++;
+                        if (tok(j)->type == T_AS) j += 2;
+                        if (tok(j)->type != T_COMMA) break;
+                        j++;
                     }
-                    if (last && tok(j + 1)->type != T_AS) prescanAdd(cands, &n, last);
                 }
                 break;
             }
@@ -579,9 +585,16 @@ static char* decodeEscapes(const char* s, int len, bool raw, int* outLen) {
             case 'n': buf[n++] = '\n'; break;
             case 't': buf[n++] = '\t'; break;
             case 'r': buf[n++] = '\r'; break;
-            case '0': buf[n++] = '\0'; break;
+            case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
+                int v = e - '0';   /* octal, up to three digits: \0, \012, \177 */
+                for (int k = 0; k < 2 && i + 1 < len && s[i + 1] >= '0' && s[i + 1] <= '7'; k++) v = v * 8 + (s[++i] - '0');
+                n += utf8Encode(v, buf + n);
+                break;
+            }
             case 'a': buf[n++] = '\a'; break;
             case 'b': buf[n++] = '\b'; break;
+            case 'f': buf[n++] = '\f'; break;
+            case 'v': buf[n++] = '\v'; break;
             case 'e': buf[n++] = '\x1b'; break;
             case '\\': buf[n++] = '\\'; break;
             case '\'': buf[n++] = '\''; break;
@@ -591,6 +604,12 @@ static char* decodeEscapes(const char* s, int len, bool raw, int* outLen) {
             case 'x': {
                 int v = 0;
                 for (int k = 0; k < 2 && i + 1 < len && hexVal(s[i + 1]) >= 0; k++) v = v * 16 + hexVal(s[++i]);
+                n += utf8Encode(v, buf + n);
+                break;
+            }
+            case 'U': {
+                int v = 0;
+                for (int k = 0; k < 8 && i + 1 < len && hexVal(s[i + 1]) >= 0; k++) v = v * 16 + hexVal(s[++i]);
                 n += utf8Encode(v, buf + n);
                 break;
             }
@@ -2199,15 +2218,17 @@ static uint16_t dottedName(Token** lastPart) {
 }
 
 static void importStatement(void) {
-    Token* last;
-    uint16_t mod = dottedName(&last);
-    emitByte(OP_IMPORT);
-    emitShort(mod);
-    if (match(T_AS)) {
-        consume(T_NAME, "expected name after 'as'");
-        last = PREV;
-    }
-    emitStoreName(last->start, last->length);
+    do {   /* import a, b.c as d */
+        Token* last;
+        uint16_t mod = dottedName(&last);
+        emitByte(OP_IMPORT);
+        emitShort(mod);
+        if (match(T_AS)) {
+            consume(T_NAME, "expected name after 'as'");
+            last = PREV;
+        }
+        emitStoreName(last->start, last->length);
+    } while (match(T_COMMA));
 }
 
 static void fromImportStatement(void) {
@@ -2590,6 +2611,23 @@ static void withItems(void) {
     current->temps--;
 }
 
+/* CUR is the name `match`: is this the head of a match statement? */
+static bool looksLikeMatch(void) {
+    int depth = 0, i = P.pos + 1;
+    TokenType first = tok(i)->type;
+    if (first == T_EQ || first == T_DOT || first == T_NEWLINE || first == T_COLON || first == T_COMMA || isAugOp(first))
+        return false;
+    for (;; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_EOF) return false;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) depth--;
+        else if (depth == 0 && t == T_NEWLINE) break;
+    }
+    return tok(i - 1)->type == T_COLON && tok(i + 1)->type == T_INDENT && tok(i + 2)->type == T_NAME &&
+           tokEq(tok(i + 2), "case");
+}
+
 static void matchStatement(void) {
     exprList();
     current->temps++;
@@ -2600,7 +2638,8 @@ static void matchStatement(void) {
     int ne = 0;
     while (!check(T_DEDENT) && !check(T_EOF)) {
         if (match(T_NEWLINE)) continue;
-        consume(T_CASE, "expected 'case'");
+        if (!(check(T_NAME) && tokEq(CUR, "case"))) errorAtCurrent("expected 'case'");
+        advance();
         int nextCase = -1;
         if (check(T_NAME) && tokEq(CUR, "_") && (checkAt(1, T_COLON) || checkAt(1, T_IF))) {
             advance();
@@ -2694,6 +2733,8 @@ static void classStatement(int decoCount) {
         if (!match(T_INDENT)) errorAtCurrent("expected an indented class body");
         Token* members[256];
         int memberCount = 0;
+        Token* fields[256];   /* annotated attributes, in order: the class gets them as __fields__ */
+        int fieldCount = 0;
         ClassCtx savedCtx = classCtx;
         int slot = current->localCount + current->temps - 1;
         classCtx.owner = slot < 256 ? current : NULL;
@@ -2730,6 +2771,7 @@ static void classStatement(int decoCount) {
             } else if (check(T_NAME) && checkAt(1, T_COLON)) {
                 /* annotated attribute: name: annotation [= value] */
                 Token* attr = CUR;
+                if (fieldCount < 256) fields[fieldCount++] = attr;
                 advance();
                 int depth = 0;
                 while (!check(T_EOF) && !(depth == 0 && (check(T_EQ) || check(T_NEWLINE)))) {
@@ -2757,6 +2799,13 @@ static void classStatement(int decoCount) {
                 errorAtCurrent("class body may only contain methods, attributes and 'pass'");
             }
         }
+        if (fieldCount > 0) {
+            for (int i = 0; i < fieldCount; i++) emitConstant(OBJ_VAL(copyString(fields[i]->start, fields[i]->length)));
+            emitByte(OP_BUILD_TUPLE);
+            emitShort((uint16_t)fieldCount);
+            emitByte(OP_METHOD);
+            emitShort(nameConstant("__fields__", 10));
+        }
         classCtx = savedCtx;
         match(T_DEDENT);
     } else {
@@ -2775,10 +2824,15 @@ static void statement(void) {
         case T_FOR: advance(); forStatement(); return;
         case T_TRY: advance(); tryStatement(); return;
         case T_WITH: advance(); withItems(); return;
-        case T_MATCH:
-            /* 'match' is a soft keyword: treat as statement only if followed by expression and ':' */
-            advance();
-            matchStatement();
+        case T_NAME:
+            /* match and case are soft keywords: `match x:` starts a match statement only when an
+               indented `case` follows; otherwise match is a plain name */
+            if (tokEq(CUR, "match") && looksLikeMatch()) {
+                advance();
+                matchStatement();
+                return;
+            }
+            simpleStatements();
             return;
         case T_DEF: advance(); defStatement(0); return;
         case T_CLASS: advance(); classStatement(0); return;

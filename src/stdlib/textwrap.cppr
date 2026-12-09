@@ -1,0 +1,66 @@
+# textwrap: wrapping and indenting text
+
+def wrap(text, width=70, initial_indent="", subsequent_indent="", break_long_words=true):
+    words = text.split()
+    lines = []
+    line = initial_indent
+    empty = true
+    for w in words:
+        indent = initial_indent if not lines else subsequent_indent
+        if empty:
+            candidate = indent + w
+        else:
+            candidate = line + " " + w
+        if len(candidate) <= width or empty and not break_long_words:
+            line = candidate
+            empty = false
+            continue
+        if not empty:
+            lines.append(line)
+            indent = subsequent_indent
+        if break_long_words:
+            while len(indent + w) > width and width > len(indent):
+                cut = width - len(indent)
+                lines.append(indent + w[:cut])
+                w = w[cut:]
+                indent = subsequent_indent
+        line = indent + w
+        empty = false
+    if not empty:
+        lines.append(line)
+    return lines
+
+def fill(text, width=70, **kwargs):
+    return "\n".join(wrap(text, width, **kwargs))
+
+def shorten(text, width, placeholder=" [...]"):
+    words = text.split()
+    joined = " ".join(words)
+    if len(joined) <= width:
+        return joined
+    out = ""
+    for w in words:
+        candidate = w if out == "" else out + " " + w
+        if len(candidate) + len(placeholder) > width:
+            break
+        out = candidate
+    return (out + placeholder).strip() if out else placeholder.strip()
+
+def dedent(text):
+    lines = text.split("\n")
+    margin = nil
+    for line in lines:
+        if line.strip() == "":
+            continue
+        n = len(line) - len(line.lstrip())
+        margin = n if margin == nil else min(margin, n)
+    if not margin:
+        return "\n".join([("" if l.strip() == "" else l) for l in lines]) if margin == 0 else text
+    return "\n".join([l[margin:] if l.strip() != "" else "" for l in lines])
+
+def indent(text, prefix, predicate=nil):
+    out = []
+    for line in text.split("\n"):
+        keep = line.strip() != "" if predicate == nil else predicate(line)
+        out.append(prefix + line if keep else line)
+    return "\n".join(out)

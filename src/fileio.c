@@ -13,6 +13,7 @@
 typedef struct {
     FILE* fp;
     bool readable, writable;
+    bool borrowed;   /* stdin, stdout, stderr: never closed */
 } FileData;
 
 static ObjClass* fileClass;
@@ -22,8 +23,25 @@ static ObjClass* fileExistsError;
 
 static void fileFree(void* p) {
     FileData* d = (FileData*)p;
-    if (d->fp) fclose(d->fp);
+    if (d->fp && !d->borrowed) fclose(d->fp);
     free(d);
+}
+
+/* a file object for one of the standard streams (sys.stdin, sys.stdout, sys.stderr) */
+Value fileio_wrap(FILE* fp, const char* name, const char* mode) {
+    FileData* d = (FileData*)malloc(sizeof(FileData));
+    d->fp = fp;
+    d->readable = mode[0] == 'r';
+    d->writable = mode[0] != 'r';
+    d->borrowed = true;
+    ObjInstance* f = newInstance(fileClass);
+    f->foreign = d;
+    f->foreignFree = fileFree;
+    vm_pushRoot(OBJ_VAL(f));
+    defineValue(&f->fields, "name", OBJ_VAL(cstr(name)));
+    defineValue(&f->fields, "mode", OBJ_VAL(cstr(mode)));
+    vm_popRoot();
+    return OBJ_VAL(f);
 }
 
 /* the open file behind self, or false (with an exception) if it is not one or is closed */
@@ -84,12 +102,13 @@ NATIVE(n_open) {
     d->fp = fp;
     d->readable = base == 'r' || plus;
     d->writable = base != 'r' || plus;
+    d->borrowed = false;
     ObjInstance* f = newInstance(fileClass);
     f->foreign = d;
     f->foreignFree = fileFree;
     vm_pushRoot(OBJ_VAL(f));
     tableSetStr(&f->fields, cstr("name"), OBJ_VAL(path));
-    tableSetStr(&f->fields, cstr("mode"), OBJ_VAL(cstr(mode)));
+    defineValue(&f->fields, "mode", OBJ_VAL(cstr(mode)));
     vm_popRoot();
     RETURN(OBJ_VAL(f));
 }
@@ -196,8 +215,8 @@ NATIVE(f_close) {
     UNUSED;
     if (IS_INSTANCE(args[0]) && AS_INSTANCE(args[0])->klass == fileClass && AS_INSTANCE(args[0])->foreign) {
         FileData* d = (FileData*)AS_INSTANCE(args[0])->foreign;
-        if (d->fp) fclose(d->fp);
-        d->fp = NULL;
+        if (d->fp && !d->borrowed) fclose(d->fp);
+        if (!d->borrowed) d->fp = NULL;
     }
     RETURN(NIL_VAL);
 }
@@ -272,6 +291,10 @@ void initFileIO(void) {
     permissionError = defineNativeClass(b, "PermissionError", vm.ioError);
     fileExistsError = defineNativeClass(b, "FileExistsError", vm.ioError);
     fileClass = defineNativeClass(b, "File", NULL);
+    vm_addObjRoot((Obj**)&fileNotFoundError);
+    vm_addObjRoot((Obj**)&permissionError);
+    vm_addObjRoot((Obj**)&fileExistsError);
+    vm_addObjRoot((Obj**)&fileClass);
     Table* m = &fileClass->methods;
     defineNative(m, "read", f_read, 1, 2);
     defineNative(m, "readline", f_readline, 1, 1);

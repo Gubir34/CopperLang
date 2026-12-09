@@ -1,0 +1,23 @@
+class Dyn:
+    def __init__(self):
+        self.real = 1
+    def __getattr__(self, name):
+        return "dyn:" + name
+d = Dyn()
+print(d.real, d.missing, d.other.upper())
+class Logged:
+    def __setattr__(self, name, value):
+        print("set", name, value)
+        object.__setattr__(self, name, value * 2)
+l = Logged()
+l.x = 5
+print(l.x)
+class Sub(Logged):
+    pass
+s = Sub()
+s.y = 1
+print(s.y)
+import lazymod.lazy as lz
+print(lz.anything)
+from lazymod.lazy import thing
+print(thing)

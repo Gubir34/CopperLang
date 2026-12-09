@@ -1,0 +1,71 @@
+# shutil: copying, moving and removing files and trees
+
+import os
+import _subprocess
+
+class Error(Exception):
+    pass
+
+def copyfile(src, dst):
+    write_file(dst, read_file(src))
+    return dst
+
+def copy(src, dst):
+    if os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    return copyfile(src, dst)
+
+copy2 = copy
+
+def copytree(src, dst, dirs_exist_ok=false, ignore=nil):
+    if os.path.exists(dst) and not dirs_exist_ok:
+        raise FileExistsError("[Errno 17] File exists: '" + dst + "'")
+    os.makedirs(dst, exist_ok=true)
+    names = os.listdir(src)
+    skip = ignore(src, names) if ignore != nil else []
+    for name in names:
+        if name in skip:
+            continue
+        s = os.path.join(src, name)
+        d = os.path.join(dst, name)
+        if os.path.isdir(s):
+            copytree(s, d, dirs_exist_ok, ignore)
+        else:
+            copyfile(s, d)
+    return dst
+
+def rmtree(path, ignore_errors=false):
+    try:
+        for name in os.listdir(path):
+            full = os.path.join(path, name)
+            if os.path.isdir(full):
+                rmtree(full, ignore_errors)
+            else:
+                os.remove(full)
+        os.rmdir(path)
+    except Exception as e:
+        if not ignore_errors:
+            raise e
+
+def move(src, dst):
+    if os.path.isdir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    try:
+        os.rename(src, dst)
+    except Exception:
+        if os.path.isdir(src):
+            copytree(src, dst)
+            rmtree(src)
+        else:
+            copyfile(src, dst)
+            os.remove(src)
+    return dst
+
+which = _subprocess.which
+
+def get_terminal_size(fallback=(80, 24)):
+    import tui
+    try:
+        return tui.size()
+    except Exception:
+        return fallback

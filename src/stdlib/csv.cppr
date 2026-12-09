@@ -1,0 +1,133 @@
+# csv: comma-separated values
+
+QUOTE_MINIMAL = 0
+QUOTE_ALL = 1
+QUOTE_NONNUMERIC = 2
+QUOTE_NONE = 3
+
+class Error(Exception):
+    pass
+
+class reader:
+    """rows of a CSV text: iterate over it; source is a file or any iterable of lines"""
+    def __init__(self, source, delimiter=",", quotechar='"', skipinitialspace=false, strict=false):
+        self._lines = iter(source)
+        self.delimiter = delimiter
+        self.quotechar = quotechar
+        self.skipinitialspace = skipinitialspace
+        self.line_num = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        line = next(self._lines, nil)
+        if line == nil:
+            raise StopIteration()
+        self.line_num += 1
+        fields = []
+        field = ""
+        quoted = false
+        inquotes = false
+        i = 0
+        while true:
+            if i >= len(line):
+                if inquotes:
+                    more = next(self._lines, nil)
+                    if more == nil:
+                        break
+                    self.line_num += 1
+                    line = line + more
+                    continue
+                break
+            c = line[i]
+            if inquotes:
+                if c == self.quotechar:
+                    if i + 1 < len(line) and line[i + 1] == self.quotechar:
+                        field += c
+                        i += 1
+                    else:
+                        inquotes = false
+                else:
+                    field += c
+            elif c == self.quotechar and field == "" and not quoted:
+                inquotes = true
+                quoted = true
+            elif c == self.delimiter:
+                fields.append(field)
+                field = ""
+                quoted = false
+                if self.skipinitialspace:
+                    while i + 1 < len(line) and line[i + 1] == " ":
+                        i += 1
+            elif c == "\n" or c == "\r":
+                pass
+            else:
+                field += c
+            i += 1
+        if field != "" or quoted or fields:
+            fields.append(field)
+        return fields
+
+class writer:
+    def __init__(self, f, delimiter=",", quotechar='"', quoting=QUOTE_MINIMAL, lineterminator="\n"):
+        self._f = f
+        self.delimiter = delimiter
+        self.quotechar = quotechar
+        self.quoting = quoting
+        self.lineterminator = lineterminator
+    def _field(self, v):
+        if v == nil:
+            return ""
+        s = str(v)
+        number = isinstance(v, int) or isinstance(v, float)
+        need = self.quoting == QUOTE_ALL or (self.quoting == QUOTE_NONNUMERIC and not number)
+        if not need and self.quoting != QUOTE_NONE:
+            need = self.delimiter in s or self.quotechar in s or "\n" in s or "\r" in s
+        if need:
+            return self.quotechar + s.replace(self.quotechar, self.quotechar * 2) + self.quotechar
+        return s
+    def writerow(self, row):
+        line = self.delimiter.join([self._field(v) for v in row]) + self.lineterminator
+        self._f.write(line)
+        return len(line)
+    def writerows(self, rows):
+        for row in rows:
+            self.writerow(row)
+
+class DictReader:
+    def __init__(self, f, fieldnames=nil, restkey=nil, restval=nil, **kwargs):
+        self._reader = reader(f, **kwargs)
+        self.fieldnames = fieldnames
+        self.restkey = restkey
+        self.restval = restval
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.fieldnames == nil:
+            self.fieldnames = next(self._reader)
+        row = next(self._reader)
+        while row == []:
+            row = next(self._reader)
+        d = {}
+        for i in range(len(self.fieldnames)):
+            d[self.fieldnames[i]] = row[i] if i < len(row) else self.restval
+        if len(row) > len(self.fieldnames):
+            d[self.restkey] = row[len(self.fieldnames):]
+        return d
+
+class DictWriter:
+    def __init__(self, f, fieldnames, restval="", extrasaction="raise", **kwargs):
+        self._writer = writer(f, **kwargs)
+        self.fieldnames = fieldnames
+        self.restval = restval
+        self.extrasaction = extrasaction
+    def writeheader(self):
+        return self._writer.writerow(self.fieldnames)
+    def writerow(self, d):
+        if self.extrasaction == "raise":
+            extra = [k for k in d if k not in self.fieldnames]
+            if extra:
+                raise ValueError("dict contains fields not in fieldnames: " + ", ".join([repr(k) for k in extra]))
+        return self._writer.writerow([d.get(k, self.restval) for k in self.fieldnames])
+    def writerows(self, rows):
+        for d in rows:
+            self.writerow(d)

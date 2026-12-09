@@ -1,0 +1,89 @@
+from collections import Counter, defaultdict, deque, namedtuple, OrderedDict, ChainMap
+c = Counter("abracadabra")
+print(c, c["a"], c["z"], c.most_common(2), c.total(), sorted(c.elements())[:4])
+c2 = Counter(a=1, b=5)
+print(c + c2, c - c2, len(c), "a" in c)
+dd = defaultdict(list)
+dd["x"].append(1); dd["x"].append(2); dd["y"].append(3)
+print(dd, dd["x"], len(dd), sorted(dd.keys()))
+d = deque([1, 2, 3], maxlen=4)
+d.appendleft(0); d.append(4); d.rotate(1)
+print(d, d.popleft(), d.pop(), len(d), list(d), 2 in d)
+q = deque()
+print(bool(q), not q)
+q.append(1)
+print(bool(q))
+Point = namedtuple("Point", "x y")
+p = Point(1, y=2)
+print(p, p.x, p[1], list(p), p._asdict(), p._replace(x=9), p == Point(1, 2), Point._fields)
+x, y = p
+print(x + y, OrderedDict(a=1), ChainMap({"a": 1}, {"a": 2, "b": 3})["b"])
+import itertools as it
+print(list(it.islice(it.count(10, 5), 4)), list(it.islice(it.cycle("ab"), 5)), list(it.repeat(7, 3)))
+print(list(it.accumulate([1, 2, 3, 4])), list(it.chain([1], (2, 3))), list(it.chain.from_iterable([[1], [2]])))
+print(list(it.takewhile(lambda v: v < 3, [1, 2, 3, 1])), list(it.dropwhile(lambda v: v < 3, [1, 2, 3, 1])))
+print([(k, g) for k, g in it.groupby("aabbbc")], list(it.product("ab", [1, 2])), len(list(it.permutations(range(4), 2))))
+print(list(it.combinations("abc", 2)), list(it.zip_longest([1, 2], "x", fillvalue="-")), list(it.pairwise([1, 2, 3])), list(it.batched(range(5), 2)))
+from functools import reduce, partial, lru_cache, cmp_to_key, total_ordering, cached_property
+print(reduce(lambda a, b: a * b, [1, 2, 3, 4]), reduce(lambda a, b: a + b, [], 0), partial(pow, 2)(10))
+@lru_cache
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+print(fib(80), fib.cache_info())
+@lru_cache(maxsize=2)
+def sq(n):
+    return n * n
+print(sq(3), sq(3), sq.cache_info())
+print(sorted([3, 1, 2], key=cmp_to_key(lambda a, b: b - a)))
+@total_ordering
+class V:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, o):
+        return self.v == o.v
+    def __lt__(self, o):
+        return self.v < o.v
+print(V(1) <= V(2), V(3) > V(2), V(2) >= V(2))
+class Circle:
+    def __init__(self, r):
+        self.r = r
+        self.calls = 0
+    @cached_property
+    def area(self):
+        self.calls += 1
+        return 3 * self.r * self.r
+cc = Circle(2)
+print(cc.area, cc.area, cc.calls)
+import operator
+print(operator.add(2, 3), sorted([(1, "b"), (0, "a")], key=operator.itemgetter(1)), operator.attrgetter("r")(cc), operator.methodcaller("upper")("hi"))
+import string
+print(string.ascii_lowercase[:5], string.digits, string.capwords("hello big world"), string.Template("$who likes ${what}").substitute(who="Ali", what="tea"))
+import copy
+a = [1, [2, 3]]
+b = copy.copy(a); c3 = copy.deepcopy(a)
+a[1].append(4)
+print(b, c3)
+import heapq
+h = []
+for v in [5, 1, 4, 2]:
+    heapq.heappush(h, v)
+print([heapq.heappop(h) for _ in range(4)], heapq.nlargest(2, [1, 5, 3]), heapq.nsmallest(2, [4, 1, 3]))
+import bisect
+xs = [1, 3, 5]
+bisect.insort(xs, 4)
+print(xs, bisect.bisect_left(xs, 4), bisect.bisect(xs, 4))
+import statistics as st
+print(st.mean([1, 2, 3, 4]), st.median([3, 1, 2]), st.median([1, 2, 3, 4]), st.mode([1, 2, 2, 3]), round(st.stdev([2, 4, 4, 4, 5, 5, 7, 9]), 4), st.pstdev([2, 4, 4, 4, 5, 5, 7, 9]))
+import textwrap
+print(textwrap.wrap("The quick brown fox jumps over the lazy dog", 15))
+print(repr(textwrap.dedent("    a\n      b\n    c")), repr(textwrap.indent("a\nb", "> ")), textwrap.shorten("Hello world, this is long", 15))
+import math
+print(math.isclose(0.1 + 0.2, 0.3), math.prod([1, 2, 3, 4]), math.comb(5, 2), math.perm(5, 2), math.lcm(4, 6), math.isqrt(17), round(math.tau, 4), math.fsum([0.1] * 10))
+import json
+print(json.dumps({"a": [1, 2]}), json.loads('{"x": true}'))
+import random
+random.seed(5)
+r = random.randrange(10)
+print(0 <= r < 10, len(random.choices([1, 2], k=5)), type(random.gauss()))
+import time
+print(type(time.time_ns()), time.time_ns() > 1600000000 * 1000000000, type(time.monotonic_ns()))

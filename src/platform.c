@@ -1,3 +1,6 @@
+#if defined(_WIN32) && !defined(_CRT_RAND_S)
+#define _CRT_RAND_S   /* declares rand_s() */
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -182,6 +185,39 @@ double platform_time(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (double)tv.tv_sec + tv.tv_usec / 1e6;
+#endif
+}
+
+bool platform_random(unsigned char* buf, size_t n) {
+#if defined(_WIN32)
+    for (size_t i = 0; i < n;) {
+        unsigned int v;
+        if (rand_s(&v) != 0) return false;
+        for (int k = 0; k < 4 && i < n; k++, i++) buf[i] = (unsigned char)(v >> (8 * k));
+    }
+    return true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, n);
+    return true;
+#else
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return false;
+    size_t got = fread(buf, 1, n, f);
+    fclose(f);
+    return got == n;
+#endif
+}
+
+int64_t platform_timeNs(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long t = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (int64_t)(t - 116444736000000000ULL) * 100;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 #endif
 }
 

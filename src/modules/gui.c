@@ -1764,6 +1764,7 @@ static ObjModule* initGui(void) {
     ObjModule* m = newModule(name, name);
     vm_push(OBJ_VAL(m));
     guiModule = m;
+    vm_addObjRoot((Obj**)&guiModule);
     Table* g = &m->globals;
 
     defineValue(g, "_windows", OBJ_VAL(newList()));

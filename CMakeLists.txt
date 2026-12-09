@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.16)
 project(CopperLang C)
 
 set(CMAKE_C_STANDARD 11)
@@ -9,9 +9,20 @@ endif()
 
 file(GLOB CORE_SOURCES src/*.c)
 list(REMOVE_ITEM CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c)
-set(MODULE_SOURCES src/modules/stdlib.c src/modules/tui.c src/modules/stubs.c)
+set(MODULE_SOURCES src/modules/stdlib.c src/modules/tui.c src/modules/stubs.c src/modules/re.c
+                   src/modules/hashing.c src/modules/system.c)
 
-add_library(copper_core STATIC ${CORE_SOURCES} ${MODULE_SOURCES})
+# the standard library modules written in CopperLang are compiled into the executable
+file(GLOB STDLIB_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/stdlib/*.cppr)
+set(STDLIB_EMBEDDED ${CMAKE_BINARY_DIR}/stdlib_embedded.c)
+add_custom_command(
+  OUTPUT ${STDLIB_EMBEDDED}
+  COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/stdlib -DOUT=${STDLIB_EMBEDDED}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_stdlib.cmake
+  DEPENDS ${STDLIB_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_stdlib.cmake
+  COMMENT "Embedding the CopperLang standard library")
+
+add_library(copper_core STATIC ${CORE_SOURCES} ${MODULE_SOURCES} ${STDLIB_EMBEDDED})
 target_include_directories(copper_core PUBLIC src)
 
 if(MSVC)
@@ -161,5 +172,7 @@ foreach(test_file ${TEST_FILES})
              COMMAND ${CMAKE_COMMAND} -DCOPPER=$<TARGET_FILE:copper> -DTEST=${test_file} -DMODE=${mode}
                      -DOUTDIR=${CMAKE_BINARY_DIR}/test_programs/${mode} -DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_test.cmake)
+    # a test that prints "SKIPPED: reason" (e.g. no Python installed) counts as skipped
+    set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")
   endforeach()
 endforeach()

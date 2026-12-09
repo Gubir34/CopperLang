@@ -125,8 +125,147 @@ NATIVE(n_len) {
     return vm_raise(vm.typeError, "object of type '%s' has no len()", valueTypeName(v));
 }
 
+/* ---- text encodings --------------------------------------------------------------
+ * CopperLang has no separate bytes type: byte data is a list (or tuple) of ints 0..255.
+ * str.encode() produces one, str(data, encoding) decodes one. */
+static ObjClass* unicodeEncodeError;
+static ObjClass* unicodeDecodeError;
+
+typedef enum { ENC_UTF8, ENC_ASCII, ENC_LATIN1 } TextEncoding;
+typedef enum { ERRORS_STRICT, ERRORS_IGNORE, ERRORS_REPLACE } ErrorMode;
+
+static const char* encodingName(TextEncoding e) {
+    return e == ENC_UTF8 ? "utf-8" : e == ENC_ASCII ? "ascii" : "latin-1";
+}
+
+static bool parseEncoding(Value v, TextEncoding* out) {
+    if (IS_NIL(v)) { *out = ENC_UTF8; return true; }
+    if (!IS_STRING(v)) return vm_raise(vm.typeError, "encoding must be str, not %s", valueTypeName(v));
+    char norm[32];
+    int n = 0;
+    for (const char* c = AS_CSTRING(v); *c && n < 31; c++) {
+        if (*c == '-' || *c == '_' || *c == ' ') continue;
+        norm[n++] = (char)tolower((unsigned char)*c);
+    }
+    norm[n] = '\0';
+    if (!strcmp(norm, "utf8") || !strcmp(norm, "u8")) *out = ENC_UTF8;
+    else if (!strcmp(norm, "ascii") || !strcmp(norm, "usascii")) *out = ENC_ASCII;
+    else if (!strcmp(norm, "latin1") || !strcmp(norm, "iso88591") || !strcmp(norm, "l1")) *out = ENC_LATIN1;
+    else return vm_raise(vm.valueError, "unknown encoding: %s", AS_CSTRING(v));
+    return true;
+}
+
+static bool parseErrors(Value v, ErrorMode* out) {
+    if (IS_NIL(v)) { *out = ERRORS_STRICT; return true; }
+    if (!IS_STRING(v)) return vm_raise(vm.typeError, "errors must be str, not %s", valueTypeName(v));
+    const char* e = AS_CSTRING(v);
+    if (!strcmp(e, "strict")) *out = ERRORS_STRICT;
+    else if (!strcmp(e, "ignore")) *out = ERRORS_IGNORE;
+    else if (!strcmp(e, "replace")) *out = ERRORS_REPLACE;
+    else return vm_raise(vm.valueError, "unknown error handler name '%s'", e);
+    return true;
+}
+
+bool toByteBuffer(Value v, const char* what, unsigned char** out, int* outLen) {
+    if (IS_STRING(v)) {
+        ObjString* s = AS_STRING(v);
+        *out = (unsigned char*)malloc((size_t)s->length + 1);
+        memcpy(*out, s->chars, (size_t)s->length);
+        *outLen = s->length;
+        return true;
+    }
+    ValueArray* items;
+    if (IS_LIST(v)) items = &AS_LIST(v)->items;
+    else if (IS_TUPLE(v)) items = &AS_TUPLE(v)->items;
+    else return vm_raise(vm.typeError, "%s needs a list of ints 0..255 (bytes), not %s", what, valueTypeName(v));
+    unsigned char* buf = (unsigned char*)malloc((size_t)items->count + 1);
+    for (int i = 0; i < items->count; i++) {
+        Value b = items->values[i];
+        if (!IS_INT(b) || AS_INT(b) < 0 || AS_INT(b) > 255) {
+            free(buf);
+            return vm_raise(vm.valueError, "%s: bytes must be ints in range(256)", what);
+        }
+        buf[i] = (unsigned char)AS_INT(b);
+    }
+    *out = buf;
+    *outLen = items->count;
+    return true;
+}
+
+static bool decodeBytes(const unsigned char* b, int n, TextEncoding enc, ErrorMode mode, ObjString** out) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < n;) {
+        unsigned char c = b[i];
+        if (enc == ENC_LATIN1) {
+            char tmp[4];
+            sb_append(&sb, tmp, utf8Encode(c, tmp));
+            i++;
+            continue;
+        }
+        if (c < 0x80) {
+            sb_putc(&sb, (char)c);
+            i++;
+            continue;
+        }
+        const char* why = NULL;
+        int len = 0;
+        if (enc == ENC_ASCII) {
+            why = "ordinal not in range(128)";
+        } else {
+            if (c >= 0xC2 && c <= 0xDF) len = 2;
+            else if (c >= 0xE0 && c <= 0xEF) len = 3;
+            else if (c >= 0xF0 && c <= 0xF4) len = 4;
+            if (!len) why = "invalid start byte";
+            else if (i + len > n) why = "unexpected end of data";
+            else {
+                for (int k = 1; k < len && !why; k++)
+                    if ((b[i + k] & 0xC0) != 0x80) why = "invalid continuation byte";
+                /* overlong forms, UTF-16 surrogates and code points past U+10FFFF */
+                if (!why && ((c == 0xE0 && b[i + 1] < 0xA0) || (c == 0xED && b[i + 1] > 0x9F) ||
+                             (c == 0xF0 && b[i + 1] < 0x90) || (c == 0xF4 && b[i + 1] > 0x8F)))
+                    why = "invalid continuation byte";
+            }
+        }
+        if (!why) {
+            sb_append(&sb, (const char*)b + i, len);
+            i += len;
+            continue;
+        }
+        if (mode == ERRORS_STRICT) {
+            sb_free(&sb);
+            return vm_raise(unicodeDecodeError, "'%s' codec can't decode byte 0x%02x in position %d: %s",
+                            encodingName(enc), c, i, why);
+        }
+        if (mode == ERRORS_REPLACE) sb_append(&sb, "\xEF\xBF\xBD", 3);
+        i++;
+    }
+    *out = copyString(sb.data ? sb.data : "", sb.length);
+    sb_free(&sb);
+    return true;
+}
+
 NATIVE(n_str) {
     if (argc == 0) RETURN(OBJ_VAL(copyString("", 0)));
+    /* str(data, encoding="utf-8", errors="strict") decodes a list of byte ints */
+    Value encV = argc > 1 ? args[1] : NIL_VAL, errV = argc > 2 ? args[2] : NIL_VAL;
+    bool decode = argc > 1;
+    if (argc <= 1 && getKwarg("encoding", &encV)) decode = true;
+    if (argc <= 2 && getKwarg("errors", &errV)) decode = true;
+    if (decode) {
+        if (IS_STRING(args[0])) return vm_raise(vm.typeError, "decoding str is not supported");
+        TextEncoding enc;
+        ErrorMode mode;
+        if (!parseEncoding(encV, &enc) || !parseErrors(errV, &mode)) return false;
+        unsigned char* buf;
+        int len;
+        if (!toByteBuffer(args[0], "str()", &buf, &len)) return false;
+        ObjString* r;
+        bool ok = decodeBytes(buf, len, enc, mode, &r);
+        free(buf);
+        if (!ok) return false;
+        RETURN(OBJ_VAL(r));
+    }
     ObjString* s = vm_toString(args[0]);
     if (!s) return false;
     RETURN(OBJ_VAL(s));
@@ -198,16 +337,9 @@ NATIVE(n_float) {
 
 NATIVE(n_bool) {
     if (argc == 0) RETURN(BOOL_VAL(false));
-    if (IS_INSTANCE(args[0])) {
-        Value r;
-        bool found;
-        classFindMethod(AS_INSTANCE(args[0])->klass, cstr("__bool__"), &found);
-        if (found) {
-            if (!vm_callMethod(args[0], cstr("__bool__"), 0, NULL, &r)) return false;
-            RETURN(BOOL_VAL(!isFalsey(r)));
-        }
-    }
-    RETURN(BOOL_VAL(!isFalsey(args[0])));
+    int t = vm_truth(args[0]);
+    if (t < 0) return false;
+    RETURN(BOOL_VAL(t != 0));
 }
 
 NATIVE(n_type) {
@@ -416,9 +548,9 @@ bool sortList(ObjList* l, Value key, bool reverse) {
     }
     /* work on copies so a failing comparison leaves the list intact */
     Value* vals = (Value*)malloc(sizeof(Value) * (n > 0 ? n : 1));
-    memcpy(vals, l->items.values, sizeof(Value) * n);
+    if (n > 0) memcpy(vals, l->items.values, sizeof(Value) * n);
     bool ok = sortValues(vals, keys->items.values, n, reverse);
-    if (ok && l->items.count == n) memcpy(l->items.values, vals, sizeof(Value) * n);
+    if (ok && n > 0 && l->items.count == n) memcpy(l->items.values, vals, sizeof(Value) * n);
     free(vals);
     vm_popRoot();
     return ok;
@@ -705,6 +837,13 @@ NATIVE(n_id) {
 NATIVE(n_hash) {
     UNUSED;
     if (!isHashable(args[0])) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(args[0]));
+    if (IS_INSTANCE(args[0]) && AS_INSTANCE(args[0])->klass->hasHash) {
+        /* hash(x) is what x.__hash__() returns, as in Python */
+        Value r;
+        bool found;
+        if (!vm_userHash(args[0], &r, &found)) return false;
+        if (found) RETURN(r);
+    }
     RETURN(INT_VAL((int64_t)hashValue(args[0])));
 }
 
@@ -826,6 +965,9 @@ static int mapCase(int cp, bool upper) {
     return cp;
 }
 
+int unicode_lower(int cp) { return mapCase(cp, false); }
+int unicode_upper(int cp) { return mapCase(cp, true); }
+
 static ObjString* caseMap(ObjString* s, int mode) {
     /* mode: 0 lower, 1 upper, 2 title, 3 capitalize */
     StrBuf sb;
@@ -851,6 +993,43 @@ static ObjString* caseMap(ObjString* s, int mode) {
     ObjString* r = copyString(sb.data ? sb.data : "", sb.length);
     sb_free(&sb);
     return r;
+}
+
+/* str.encode(encoding="utf-8", errors="strict") -> list of byte ints */
+NATIVE(s_encode) {
+    ObjString* s = SELF_STR;
+    Value encV = argc > 1 ? args[1] : NIL_VAL, errV = argc > 2 ? args[2] : NIL_VAL;
+    if (argc <= 1) getKwarg("encoding", &encV);
+    if (argc <= 2) getKwarg("errors", &errV);
+    TextEncoding enc;
+    ErrorMode mode;
+    if (!parseEncoding(encV, &enc) || !parseErrors(errV, &mode)) return false;
+    ObjList* l = newList();
+    vm_pushRoot(OBJ_VAL(l));
+    int pos = 0;
+    for (int i = 0; i < s->length; pos++) {
+        int cp;
+        int n = utf8Decode(s->chars + i, s->length - i, &cp);
+        if (enc == ENC_UTF8) {
+            for (int k = 0; k < n; k++) listAppend(l, INT_VAL((unsigned char)s->chars[i + k]));
+        } else {
+            int limit = enc == ENC_ASCII ? 0x80 : 0x100;
+            if (cp < limit) {
+                listAppend(l, INT_VAL(cp));
+            } else if (mode == ERRORS_REPLACE) {
+                listAppend(l, INT_VAL('?'));
+            } else if (mode == ERRORS_STRICT) {
+                vm_popRoot();
+                char shown[16];
+                snprintf(shown, sizeof shown, cp < 0x100 ? "\\x%02x" : cp < 0x10000 ? "\\u%04x" : "\\U%08x", cp);
+                return vm_raise(unicodeEncodeError, "'%s' codec can't encode character '%s' in position %d: ordinal not in range(%d)",
+                                encodingName(enc), shown, pos, limit);
+            }
+        }
+        i += n;
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(l));
 }
 
 NATIVE(s_upper) { UNUSED; RETURN(OBJ_VAL(caseMap(SELF_STR, 1))); }
@@ -1623,6 +1802,23 @@ NATIVE(wrap_init) {   /* staticmethod(f), classmethod(f) */
 
 NATIVE(object_init) { UNUSED; RETURN(NIL_VAL); }
 
+/* object.__new__(cls): an instance whose __init__ has not run */
+NATIVE(object_new) {
+    UNUSED;
+    if (!IS_CLASS(args[0])) return vm_raise(vm.typeError, "object.__new__(X): X is not a class");
+    RETURN(OBJ_VAL(newInstance(AS_CLASS(args[0]))));
+}
+
+/* object.__setattr__(obj, name, value): stores the field itself, for a __setattr__ to call */
+NATIVE(object_setattr) {
+    UNUSED;
+    ObjString* name;
+    if (!IS_INSTANCE(args[0])) return vm_raise(vm.typeError, "object.__setattr__() needs an instance");
+    if (!argString(args[1], "__setattr__", 2, &name)) return false;
+    tableSetStr(&AS_INSTANCE(args[0])->fields, name, args[2]);
+    RETURN(NIL_VAL);
+}
+
 NATIVE(n_divmod) {
     UNUSED;
     Value q, r;
@@ -1780,7 +1976,7 @@ void initBuiltins(void) {
     defineNative(b, "print", n_print, 0, -1);
     defineNative(b, "input", n_input, 0, 1);
     defineNative(b, "len", n_len, 1, 1);
-    defineNative(b, "str", n_str, 0, 1);
+    defineNative(b, "str", n_str, 0, 3);
     defineNative(b, "repr", n_repr, 1, 1);
     defineNative(b, "int", n_int, 0, 2);
     defineNative(b, "float", n_float, 0, 1);
@@ -1839,6 +2035,11 @@ void initBuiltins(void) {
     vm.recursionError = errorSub("RecursionError", vm.errorClass);
     vm.stopIteration = errorSub("StopIteration", vm.errorClass);
     defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
+    ObjClass* unicodeError = errorSub("UnicodeError", vm.valueError);
+    unicodeEncodeError = errorSub("UnicodeEncodeError", unicodeError);
+    unicodeDecodeError = errorSub("UnicodeDecodeError", unicodeError);
+    vm_addObjRoot((Obj**)&unicodeEncodeError);
+    vm_addObjRoot((Obj**)&unicodeDecodeError);
     initCollections();
     initFileIO();
     vm.staticMethodClass = defineNativeClass(b, "staticmethod", NULL);
@@ -1847,6 +2048,8 @@ void initBuiltins(void) {
     defineNative(&vm.classMethodClass->methods, "__init__", wrap_init, 2, 2);
     vm.objectClass = defineNativeClass(b, "object", NULL);
     defineNative(&vm.objectClass->methods, "__init__", object_init, 1, 1);
+    defineNative(&vm.objectClass->methods, "__setattr__", object_setattr, 3, 3);
+    defineNative(&vm.objectClass->methods, "__new__", object_new, 1, -1);
     defineNative(b, "divmod", n_divmod, 2, 2);
     defineNative(b, "pow", n_pow, 2, 3);
     defineNative(b, "issubclass", n_issubclass, 2, 2);
@@ -1857,6 +2060,7 @@ void initBuiltins(void) {
 
     Table* s = &vm.stringMethods;
     defineNative(s, "upper", s_upper, 1, 1);
+    defineNative(s, "encode", s_encode, 1, 3);
     defineNative(s, "lower", s_lower, 1, 1);
     defineNative(s, "title", s_title, 1, 1);
     defineNative(s, "capitalize", s_capitalize, 1, 1);

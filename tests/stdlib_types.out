@@ -1,0 +1,26 @@
+2024-02-28 datetime.date(2024, 2, 28) 2024-03-01 2 2024-02-28 Wednesday 28 February 2024 (2024, 9, 3)
+60 days, 0:00:00 738885 2021-07-29
+1 day, 2:03:04.500000 datetime.timedelta(days=1, seconds=7384, microseconds=500000) 93784.5 2 days, 4:06:09 -2 days, 21:56:55.500000 1 -1 day, 23:59:59
+2024-03-15 14:30:05.123000 datetime.datetime(2024, 3, 15, 14, 30, 5, 123000) 2024-03-15 14:30:05.123000 2024-03-15T14:30:05.123000 2024/03/15 02:30 PM 075
+2024-03-16 02:30:05.123000 1 day, 14:30:05.123000 2024-03-15 10:20:30 2024-03-15 10:20:00
+2024-03-05 00:00:00 2020-03-15 14:30:05.123000 true [datetime.date(2023, 5, 1), datetime.date(2024, 1, 2)]
+28.02.2024 14:30 1970-01-01 00:00:00+00:00 1704067200.0
+datetime true true
+2024-01-01T12:00:00+03:00 3:00:00
+09:05:00 23:59:59.000500 2025-01-01 366
+Item(name='pen', price=2.5, tags=['office']) true {'name': 'pen', 'price': 2.5, 'tags': ['office']} (1, 2) 3.0
+true [Ver(major=1, minor=5), Ver(major=2, minor=0)] ['name', 'price', 'tags'] true false
+FrozenInstanceError cannot assign to field 'major'
+TypeError: Item() missing required argument: 'name'
+Sub(name='a', price=1.0, tags=[], qty=3)
+INFO app: started ok
+WARNING root: careful
+ERROR app: shown 42
+36 4 4 true
+886313e1-3b8a-5372-9b90-0c9aee199e5d 01b94297-eb9b-3ce9-b7ef-ae6a3cbed912 12345678-1234-5678-1234-567812345678
+1 1 true urn:uuid:00000000-0000-0000-0000-0000000000ff specified in RFC 4122
+16 true 43 5 true false
+a%20b/%C3%A7%3F a b/ç q=x+y&n=1 /p {'a': ['1', '2'], 'b': ['x y']}
+<Response [200]> 200 true {'content-type': 'text/plain'} body text http://b
+false Not Found {'error': 'nope'}
+HTTPError: 404 Not Found for url: http://x/y

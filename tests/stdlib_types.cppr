@@ -1,0 +1,74 @@
+from datetime import date, datetime, timedelta, time, timezone
+d = date(2024, 2, 28)
+print(d, repr(d), d + timedelta(days=2), d.weekday(), d.isoformat(), d.strftime("%A %d %B %Y"), d.isocalendar())
+print(date(2024, 3, 1) - date(2024, 1, 1), date.fromisoformat("2023-12-31").toordinal(), date.fromordinal(738000))
+td = timedelta(days=1, hours=2, minutes=3, seconds=4.5)
+print(td, repr(td), td.total_seconds(), td * 2, -td, timedelta(hours=36) // timedelta(days=1), str(timedelta(seconds=-1)))
+dt = datetime(2024, 3, 15, 14, 30, 5, 123000)
+print(dt, repr(dt), dt.date(), dt.time(), dt.isoformat(), dt.strftime("%Y/%m/%d %I:%M %p %j"))
+print(dt + timedelta(hours=12), dt - datetime(2024, 3, 14), datetime.fromisoformat("2024-03-15T10:20:30"), datetime.strptime("15/03/2024 10:20", "%d/%m/%Y %H:%M"))
+print(datetime.strptime("Mar 5 2024", "%b %d %Y"), dt.replace(year=2020), dt > datetime(2024, 1, 1), sorted([date(2024, 1, 2), date(2023, 5, 1)]))
+print(f"{d:%d.%m.%Y}", f"{dt:%H:%M}", datetime.fromtimestamp(0, timezone.utc), datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp())
+now = datetime.now()
+print(type(now), now.year >= 2024, abs(now.timestamp() - datetime.fromtimestamp(now.timestamp()).timestamp()) < 0.001)
+print(datetime(2024, 1, 1, 12, tzinfo=timezone(timedelta(hours=3))).isoformat(), datetime.fromisoformat("2024-01-01T00:00:00+03:00").utcoffset())
+print(time(9, 5), time(23, 59, 59, 500).isoformat(), date(2024, 12, 31) + timedelta(days=1), (date(2025, 1, 1) - date(2024, 1, 1)).days)
+
+from dataclasses import dataclass, field, asdict, astuple, replace, fields, is_dataclass
+@dataclass
+class Item:
+    name: str
+    price: float = 0.0
+    tags: list = field(default_factory=list)
+@dataclass(order=True, frozen=True)
+class Ver:
+    major: int
+    minor: int = 0
+i1 = Item("pen", 2.5)
+i1.tags.append("office")
+print(i1, Item("x") == Item("x"), asdict(i1), astuple(Ver(1, 2)), replace(i1, price=3.0).price)
+print(Ver(1, 2) < Ver(1, 10), sorted([Ver(2), Ver(1, 5)]), [f.name for f in fields(Item)], is_dataclass(i1), is_dataclass(5))
+try:
+    Ver(1).major = 5
+except Exception as e:
+    print(type(e), e)
+try:
+    Item()
+except TypeError as e:
+    print("TypeError:", e)
+@dataclass
+class Sub(Item):
+    qty: int = 1
+print(Sub("a", 1.0, [], 3))
+
+import logging, sys
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", stream=sys.stdout)
+log = logging.getLogger("app")
+log.debug("hidden")
+log.info("started %s", "ok")
+logging.warning("careful")
+log.setLevel(logging.ERROR)
+log.warning("now hidden")
+log.error("shown %d", 42)
+
+import uuid
+u = uuid.uuid4()
+print(len(str(u)), str(u)[14], u.version, uuid.UUID(str(u)) == u)
+print(uuid.uuid5(uuid.NAMESPACE_DNS, "python.org"), uuid.uuid3(uuid.NAMESPACE_URL, "https://ex.com/ğ"), uuid.UUID("12345678123456781234567812345678"))
+print(uuid.uuid1().version, {u: 1}[uuid.UUID(str(u))], uuid.UUID(bytes=u.bytes) == u, uuid.UUID(int=255).urn, u.variant)
+import secrets, random
+random.seed(3)
+a = secrets.token_hex(8)
+random.seed(3)
+print(len(a), a != secrets.token_hex(8), len(secrets.token_urlsafe(32)), len(secrets.token_bytes(5)), secrets.compare_digest("ab", "ab"), secrets.compare_digest("ab", "ac"))
+
+import http
+print(http.quote("a b/ç?"), http.unquote("a%20b%2F%C3%A7"), http.urlencode({"q": "x y", "n": 1}), http.urlparse("https://ex.com/p?a=1#f")["path"], http.parse_qs("a=1&a=2&b=x+y"))
+r = http._parse("HTTP/1.1 301 Moved\r\nLocation: http://b\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody text", "http://a")
+print(r, r.status_code, r.ok, r.headers, r.text, r.url)
+bad = http._parse("HTTP/1.1 404 Not Found\r\n\r\n{\"error\": \"nope\"}", "http://x/y")
+print(bad.ok, bad.reason, bad.json())
+try:
+    bad.raise_for_status()
+except http.HTTPError as e:
+    print("HTTPError:", e)

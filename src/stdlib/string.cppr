@@ -1,0 +1,42 @@
+# string: character classes and Template
+
+ascii_lowercase = "abcdefghijklmnopqrstuvwxyz"
+ascii_uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ascii_letters = ascii_lowercase + ascii_uppercase
+digits = "0123456789"
+hexdigits = "0123456789abcdefABCDEF"
+octdigits = "01234567"
+punctuation = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+whitespace = " \t\n\r\x0b\x0c"
+printable = digits + ascii_letters + punctuation + whitespace
+
+def capwords(s, sep=nil):
+    words = s.split(sep)
+    return (sep if sep != nil else " ").join([w.capitalize() for w in words])
+
+class Template:
+    """$name and ${name} placeholders; $$ is a dollar sign"""
+    def __init__(self, template):
+        self.template = template
+    def _sub(self, mapping, safe):
+        import re
+        def repl(m):
+            if m.group(1) == "$":
+                return "$"
+            name = m.group(2) if m.group(2) != nil else m.group(3)
+            if name in mapping:
+                return str(mapping[name])
+            if safe:
+                return m.group(0)
+            raise KeyError(name)
+        return re.sub(r"\$(?:(\$)|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})", repl, self.template)
+    def substitute(self, mapping=nil, **kwargs):
+        values = dict(mapping) if mapping != nil else {}
+        for k, v in kwargs.items():
+            values[k] = v
+        return self._sub(values, false)
+    def safe_substitute(self, mapping=nil, **kwargs):
+        values = dict(mapping) if mapping != nil else {}
+        for k, v in kwargs.items():
+            values[k] = v
+        return self._sub(values, true)

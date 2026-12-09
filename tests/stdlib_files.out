@@ -1,0 +1,18 @@
+notes.tar.gz notes.tar .gz ['.tar', '.gz'] sub true true true ['hello', 'world']
+a/b/c a/b.md a/z.py sub/notes.tar.gz
+['a.txt', 'b.py', 'sub'] ['a.txt'] ['notes.tar.gz']
+['a.txt', 'b.py', 'sub'] 4
+true false ['a.c', 'b.h']
+['a.txt', 'copy', 'dup.py', 'moved.py', 'sub'] true x
+. ['copy', 'sub'] ['a.txt', 'dup.py', 'moved.py']
+copy [] ['notes.tar.gz']
+sub [] ['notes.tar.gz']
+12 12 12 10 float 12 12
+[['name', 'note'], ['Ali', 'says "hi", ok'], ['Ayşe', 'multi\nline']]
+['Ali', 'Ayşe']
+'a,b\n1,2\n3,\n' [['x', 'y'], ['1', '2']]
+true ['x.txt']
+false
+['one', 'two'] true true
+false
+false

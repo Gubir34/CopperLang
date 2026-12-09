@@ -1,0 +1,80 @@
+# the parts of os written in CopperLang (run inside the os module)
+
+class _Environ:
+    """os.environ: reads and writes the process environment"""
+    def __getitem__(self, key):
+        v = getenv(key)
+        if v == nil:
+            raise KeyError(key)
+        return v
+    def __setitem__(self, key, value):
+        putenv(key, str(value))
+    def __delitem__(self, key):
+        unsetenv(key)
+    def __contains__(self, key):
+        return getenv(key) != nil
+    def get(self, key, default=nil):
+        v = getenv(key)
+        return default if v == nil else v
+    def keys(self):
+        return list(_environ().keys())
+    def values(self):
+        return list(_environ().values())
+    def items(self):
+        return list(_environ().items())
+    def copy(self):
+        return _environ()
+    def __iter__(self):
+        return iter(self.keys())
+    def __len__(self):
+        return len(_environ())
+    def __repr__(self):
+        return "environ(" + repr(_environ()) + ")"
+
+environ = _Environ()
+
+def walk(top, topdown=True):
+    """yields (dirpath, dirnames, filenames) for top and every directory below it"""
+    try:
+        names = listdir(top)
+    except Exception:
+        return
+    dirs = []
+    files = []
+    for name in names:
+        if isdir(path.join(top, name)):
+            dirs.append(name)
+        else:
+            files.append(name)
+    if topdown:
+        yield top, dirs, files
+    for d in dirs:
+        yield from walk(path.join(top, d), topdown)
+    if not topdown:
+        yield top, dirs, files
+
+def removedirs(name):
+    rmdir(name)
+
+
+class stat_result:
+    """what os.stat returns: st_size, st_mtime, ... as attributes, or by index as in Python"""
+    _fields = ["st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime"]
+    def __init__(self, info):
+        for k in info:
+            setattr(self, k, info[k])
+    def __getitem__(self, i):
+        if isinstance(i, str):
+            return getattr(self, i)
+        name = stat_result._fields[i]
+        v = getattr(self, name)
+        return int(v) if name.endswith("time") else v
+    def __len__(self):
+        return len(stat_result._fields)
+    def __iter__(self):
+        return iter([self[i] for i in range(len(stat_result._fields))])
+    def __repr__(self):
+        return "os.stat_result(" + ", ".join([f + "=" + repr(self[i]) for i, f in enumerate(stat_result._fields)]) + ")"
+
+def stat(path):
+    return stat_result(_stat(str(path)))

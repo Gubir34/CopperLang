@@ -1,0 +1,66 @@
+# glob: file names matching shell patterns; ** with recursive=true crosses directories
+
+import os
+import fnmatch
+
+def has_magic(s):
+    return "*" in s or "?" in s or "[" in s
+
+def escape(pathname):
+    out = ""
+    for c in pathname:
+        out += "[" + c + "]" if c in "*?[" else c
+    return out
+
+def _split(path):
+    return path.replace("\\", "/").split("/") if os.name == "windows" else path.split("/")
+
+def _list(d):
+    try:
+        return os.listdir(d if d != "" else ".")
+    except Exception:
+        return []
+
+def _expand(base, parts, recursive, hidden):
+    if not parts:
+        yield base
+        return
+    part = parts[0]
+    rest = parts[1:]
+    if part == "**" and recursive:
+        yield from _expand(base, rest, recursive, hidden)
+        for name in _list(base):
+            if not hidden and name.startswith("."):
+                continue
+            full = os.path.join(base, name) if base != "" else name
+            if os.path.isdir(full):
+                yield from _expand(full, parts, recursive, hidden)
+        return
+    if not has_magic(part):
+        full = os.path.join(base, part) if base != "" else part
+        if os.path.exists(full) or (part == "" and base == ""):
+            yield from _expand(full, rest, recursive, hidden)
+        return
+    for name in _list(base):
+        if not hidden and name.startswith(".") and not part.startswith("."):
+            continue
+        if fnmatch.fnmatch(name, part):
+            full = os.path.join(base, name) if base != "" else name
+            if rest and not os.path.isdir(full):
+                continue
+            yield from _expand(full, rest, recursive, hidden)
+
+def iglob(pathname, recursive=false, include_hidden=false):
+    parts = _split(pathname)
+    base = ""
+    if parts and parts[0] == "":
+        base = "/"
+        parts = parts[1:]
+    seen = {}
+    for p in _expand(base, parts, recursive, include_hidden):
+        if p not in seen:
+            seen[p] = true
+            yield p
+
+def glob(pathname, recursive=false, include_hidden=false):
+    return list(iglob(pathname, recursive, include_hidden))

@@ -1,0 +1,30 @@
+import re
+m = re.match(r"(\w+)@(\w+)\.com", "ali@mail.com ok")
+print(m, m.group(), m.group(1), m.group(2), m.groups(), m.span(), m[2], m.start(2), m.end())
+print(re.search(r"\d+", "abc 123 def 45").group(), re.search("x", "abc"))
+print(re.findall(r"\d+", "a1 b22 c333"), re.findall(r"(\w)(\d)", "a1 b2"), re.findall(r"(\d+)", "x9y88"))
+print(re.sub(r"\s+", " ", "a   b \t c"), re.sub(r"(\w+) (\w+)", r"\2 \1", "hello world"), re.subn("a", "b", "aaa"))
+print(re.sub(r"\d", lambda m: str(int(m.group()) * 2), "a1b2c3"))
+print(re.split(r"[,;]\s*", "a, b;c ,d"), re.split(r"(,)", "a,b"), re.split(r"\s", "a b c", 1))
+p = re.compile(r"(?P<year>\d{4})-(?P<month>\d\d)-(?P<day>\d\d)")
+d = p.search("on 2024-03-15!")
+print(p, p.groups, p.groupindex, d.groupdict(), d.group("year"), d["month"], d.lastgroup, d.lastindex)
+print(re.fullmatch(r"\d+", "123"), re.fullmatch(r"\d+", "123a"), re.match(r"a|ab", "ab").group())
+print(re.findall(r"a*?b", "aab ab b"), re.findall(r"<.+?>", "<a><b>"), re.findall(r"<.+>", "<a><b>"))
+print(re.findall("x*", "axb"), re.sub("x*", "-", "abxd"), re.findall("|a", "a"), re.split(r"\b", "a b"))
+print(re.match(r"(?i)hello", "HeLLo").group(), re.findall(r"^\w+", "one\ntwo", re.M), re.match(r"a.b", "a\nb", re.S).group() == "a\nb")
+print(re.findall(r"(\w)\1", "aabbcd"), re.search(r"(?<=\$)\d+", "cost $42").group(), re.findall(r"\b\w+(?=ing\b)", "going singing sing"))
+print(re.findall(r"(?<!\d)\d{2}(?!\d)", "1 22 333 44"), re.match(r"(a)|b", "b").groups(), re.match(r"(a)?b", "b").group(1))
+print(re.escape("a.b*c"), re.findall(r"[^\W\d]+", "abc123def"), re.findall(r"[a-cx-z]", "abcdxyz"))
+print(re.findall(r"ğ\w+", "ağaç ğüzel ğüş"), re.sub(r"ü", "u", "üzüm"), re.search(r"z", "üzüm").span())
+print(re.findall(r"(a+)+$", "aaaa"), re.match(r"(a*)*", "aaa").group(), re.match(r"(a|b)*c", "ababc").group(1))
+print(re.compile(r"""
+    \d+   # number
+    \s*   # space
+    """, re.X).match("42  x").group())
+try:
+    re.compile("(abc")
+except re.error as e:
+    print("re.error:", e)
+print(re.sub(r"(?P<w>\w+)", r"<\g<w>>", "a bc"), re.match(r"\d{2,3}", "12345").group(), re.match(r"\d{2,}?", "12345").group())
+print([m.span() for m in re.finditer(r"\w+", "ab cd ef")], len(re.findall(".", "héllo")))

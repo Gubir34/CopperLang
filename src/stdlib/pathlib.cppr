@@ -1,0 +1,194 @@
+# pathlib: paths as objects
+
+import os
+
+def _parts_of(s):
+    if os.name == "windows":
+        s = s.replace("\\", "/")
+    return s
+
+class Path:
+    """a file system path; p / "name" joins"""
+    def __init__(self, *segments):
+        path = ""
+        for seg in segments:
+            seg = str(seg)
+            if seg == "":
+                continue
+            if os.path.isabs(seg) or path == "":
+                path = seg
+            else:
+                path = path.rstrip("/\\") + os.sep + seg if path not in ("/", "\\") else path + seg
+        if path == "":
+            path = "."
+        while len(path) > 1 and (path.endswith("/") or path.endswith("\\")) and not (len(path) == 3 and path[1] == ":"):
+            path = path[:-1]
+        self._path = path
+
+    @classmethod
+    def cwd(cls):
+        return cls(os.getcwd())
+    @classmethod
+    def home(cls):
+        return cls(os.path.expanduser("~"))
+
+    def __str__(self):
+        return self._path
+    def __repr__(self):
+        return ("WindowsPath(" if os.name == "windows" else "PosixPath(") + repr(self._path) + ")"
+    def __fspath__(self):
+        return self._path
+    def as_posix(self):
+        return self._path.replace("\\", "/")
+    def __truediv__(self, other):
+        return Path(self, other)
+    def __div__(self, other):
+        return Path(self, other)
+    def __rtruediv__(self, other):
+        return Path(other, self)
+    def __eq__(self, other):
+        return isinstance(other, Path) and self._path == other._path
+    def __lt__(self, other):
+        return self._path < other._path
+    def __le__(self, other):
+        return self._path <= other._path
+    def __gt__(self, other):
+        return self._path > other._path
+    def __ge__(self, other):
+        return self._path >= other._path
+
+    @property
+    def parts(self):
+        s = _parts_of(self._path)
+        pieces = [p for p in s.split("/") if p != "" and p != "."]
+        if s.startswith("/"):
+            return tuple([os.sep] + pieces)
+        return tuple(pieces)
+    @property
+    def name(self):
+        return os.path.basename(self._path) if self._path != "." else ""
+    @property
+    def suffix(self):
+        n = self.name
+        i = n.rfind(".")
+        return n[i:] if i > 0 and i < len(n) - 1 else ""
+    @property
+    def suffixes(self):
+        n = self.name
+        if n.startswith("."):
+            n = n[1:]
+        pieces = n.split(".")
+        return ["." + p for p in pieces[1:]] if len(pieces) > 1 else []
+    @property
+    def stem(self):
+        n = self.name
+        s = self.suffix
+        return n[:len(n) - len(s)] if s else n
+    @property
+    def parent(self):
+        d = os.path.dirname(self._path)
+        return Path(d if d != "" else ".")
+    @property
+    def parents(self):
+        result = []
+        p = self.parent
+        while true:
+            result.append(p)
+            q = p.parent
+            if q == p:
+                break
+            p = q
+        return result
+    @property
+    def anchor(self):
+        return os.sep if self.is_absolute() else ""
+
+    def is_absolute(self):
+        return os.path.isabs(self._path)
+    def exists(self):
+        return os.path.exists(self._path)
+    def is_file(self):
+        return os.path.isfile(self._path)
+    def is_dir(self):
+        return os.path.isdir(self._path)
+    def stat(self):
+        return os.stat(self._path)
+    def joinpath(self, *others):
+        return Path(self, *others)
+    def with_name(self, name):
+        return self.parent / name
+    def with_suffix(self, suffix):
+        return self.parent / (self.stem + suffix)
+    def with_stem(self, stem):
+        return self.parent / (stem + self.suffix)
+    def absolute(self):
+        return Path(os.path.abspath(self._path))
+    def resolve(self):
+        return Path(os.path.abspath(self._path))
+    def expanduser(self):
+        return Path(os.path.expanduser(self._path))
+    def relative_to(self, other):
+        a = self.absolute().parts
+        b = Path(other).absolute().parts
+        if a[:len(b)] != b:
+            raise ValueError(repr(str(self)) + " is not in the subpath of " + repr(str(other)))
+        rest = a[len(b):]
+        return Path(*rest) if rest else Path(".")
+    def match(self, pattern):
+        import fnmatch
+        return fnmatch.fnmatch(self.name, pattern)
+
+    def read_text(self, encoding=nil):
+        return read_file(self._path)
+    def write_text(self, data, encoding=nil):
+        write_file(self._path, data)
+        return len(data)
+    def read_bytes(self):
+        return read_file(self._path)
+    def write_bytes(self, data):
+        write_file(self._path, data)
+        return len(data)
+    def open(self, mode="r", encoding=nil):
+        return open(self._path, mode)
+    def touch(self, exist_ok=true):
+        if self.exists():
+            if not exist_ok:
+                raise FileExistsError("[Errno 17] File exists: '" + self._path + "'")
+            return
+        write_file(self._path, "")
+    def mkdir(self, mode=511, parents=false, exist_ok=false):
+        if self.exists():
+            if exist_ok and self.is_dir():
+                return
+            raise FileExistsError("[Errno 17] File exists: '" + self._path + "'")
+        if parents:
+            os.makedirs(self._path, exist_ok=true)
+        else:
+            os.mkdir(self._path)
+    def rmdir(self):
+        os.rmdir(self._path)
+    def unlink(self, missing_ok=false):
+        if not self.exists():
+            if missing_ok:
+                return
+            raise FileNotFoundError("[Errno 2] No such file or directory: '" + self._path + "'")
+        os.remove(self._path)
+    def rename(self, target):
+        os.rename(self._path, str(target))
+        return Path(target)
+    def replace(self, target):
+        return self.rename(target)
+    def iterdir(self):
+        for name in os.listdir(self._path):
+            yield self / name
+    def glob(self, pattern):
+        import glob
+        base = self._path
+        for p in glob.glob(os.path.join(base, pattern) if base != "." else pattern, recursive=true):
+            yield Path(p)
+    def rglob(self, pattern):
+        yield from self.glob("**/" + pattern)
+
+PurePath = Path
+PosixPath = Path
+WindowsPath = Path

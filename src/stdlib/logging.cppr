@@ -1,0 +1,104 @@
+# logging: leveled messages to stderr (or a file)
+
+import sys
+import time as _time
+
+CRITICAL = 50
+FATAL = 50
+ERROR = 40
+WARNING = 30
+WARN = 30
+INFO = 20
+DEBUG = 10
+NOTSET = 0
+
+_NAMES = {50: "CRITICAL", 40: "ERROR", 30: "WARNING", 20: "INFO", 10: "DEBUG", 0: "NOTSET"}
+_config = {"level": WARNING, "format": "%(levelname)s:%(name)s:%(message)s", "stream": nil, "datefmt": "%Y-%m-%d %H:%M:%S"}
+
+def getLevelName(level):
+    return _NAMES.get(level, "Level " + str(level))
+
+def _format(fmt, name, level, msg):
+    s = fmt.replace("%(levelname)s", getLevelName(level)).replace("%(name)s", name)
+    s = s.replace("%(levelno)s", str(level))
+    if "%(asctime)s" in s:
+        s = s.replace("%(asctime)s", _time.strftime(_config["datefmt"]))
+    return s.replace("%(message)s", msg)
+
+class Logger:
+    def __init__(self, name):
+        self.name = name
+        self.level = NOTSET
+        self.disabled = false
+    def setLevel(self, level):
+        self.level = level
+    def getEffectiveLevel(self):
+        return self.level if self.level != NOTSET else _config["level"]
+    def isEnabledFor(self, level):
+        return level >= self.getEffectiveLevel()
+    def log(self, level, msg, *args):
+        if self.disabled or not self.isEnabledFor(level):
+            return
+        text = str(msg)
+        if args:
+            text = text.replace("%s", "{}").replace("%d", "{}").format(*args)
+        line = _format(_config["format"], self.name, level, text)
+        stream = _config["stream"] if _config["stream"] != nil else sys.stderr
+        stream.write(line + "\n")
+    def debug(self, msg, *args):
+        self.log(DEBUG, msg, *args)
+    def info(self, msg, *args):
+        self.log(INFO, msg, *args)
+    def warning(self, msg, *args):
+        self.log(WARNING, msg, *args)
+    def warn(self, msg, *args):
+        self.log(WARNING, msg, *args)
+    def error(self, msg, *args):
+        self.log(ERROR, msg, *args)
+    def critical(self, msg, *args):
+        self.log(CRITICAL, msg, *args)
+    def exception(self, msg, *args):
+        self.log(ERROR, msg, *args)
+
+_loggers = {}
+root = Logger("root")
+
+def getLogger(name=nil):
+    if name == nil or name == "root":
+        return root
+    if name not in _loggers:
+        _loggers[name] = Logger(name)
+    return _loggers[name]
+
+def basicConfig(level=nil, format=nil, filename=nil, filemode="a", stream=nil, datefmt=nil):
+    if level != nil:
+        _config["level"] = level
+    if format != nil:
+        _config["format"] = format
+    if datefmt != nil:
+        _config["datefmt"] = datefmt
+    if filename != nil:
+        _config["stream"] = open(filename, filemode)
+    elif stream != nil:
+        _config["stream"] = stream
+
+def debug(msg, *args):
+    root.debug(msg, *args)
+
+def info(msg, *args):
+    root.info(msg, *args)
+
+def warning(msg, *args):
+    root.warning(msg, *args)
+
+def error(msg, *args):
+    root.error(msg, *args)
+
+def critical(msg, *args):
+    root.critical(msg, *args)
+
+def exception(msg, *args):
+    root.exception(msg, *args)
+
+def disable(level=CRITICAL):
+    _config["level"] = level + 1

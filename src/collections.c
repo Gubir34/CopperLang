@@ -249,7 +249,7 @@ NATIVE(set_isdisjoint) { UNUSED; return relation(args, result, 2); }
 static bool raiseStop(Value value) {
     ObjInstance* e = newInstance(vm.stopIteration);
     vm_pushRoot(OBJ_VAL(e));
-    tableSetStr(&e->fields, cstr("message"), OBJ_VAL(cstr("")));
+    defineValue(&e->fields, "message", OBJ_VAL(cstr("")));
     tableSetStr(&e->fields, cstr("value"), value);
     vm_popRoot();
     return vm_raiseValue(OBJ_VAL(e));
