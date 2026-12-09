@@ -2316,8 +2316,8 @@ def build(path, target="host", out=nil, emit_c=nil, mcu="atmega328p", f_cpu=1600
         main_dir = _os.path.join(folder, "main")
         _os.makedirs(main_dir, exist_ok=true)
         write_file(_os.path.join(folder, "CMakeLists.txt"),
-                   "cmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n" +
-                   "project(" + name + ")\n")
+                   "cmake_minimum_required(VERSION 3.16)\n# only the components the sketch needs (a faster build)\n" +
+                   "set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(" + name + ")\n")
         write_file(_os.path.join(main_dir, "CMakeLists.txt"),
                    "idf_component_register(SRCS \"main.c\" INCLUDE_DIRS \".\" PRIV_REQUIRES driver esp_adc esp_timer)\n")
         write_file(_os.path.join(main_dir, "main.c"), code)
