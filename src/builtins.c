@@ -1080,7 +1080,12 @@ NATIVE(n_error_init) {
         if (!s) return false;
         msg = OBJ_VAL(s);
     }
-    tableSetStr(&self->fields, cstr("message"), msg);
+    vm_pushRoot(msg);   /* the key below is a new string: an allocation that can collect */
+    ObjString* key = cstr("message");
+    vm_pushRoot(OBJ_VAL(key));
+    tableSetStr(&self->fields, key, msg);
+    vm_popRoot();
+    vm_popRoot();
     RETURN(NIL_VAL);
 }
 
