@@ -20,6 +20,10 @@ void* reallocate(void* pointer, size_t oldSize, size_t newSize) {
         return NULL;
     }
     void* result = realloc(pointer, newSize);
+    if (result == NULL && newSize > oldSize) {
+        collectGarbage();   /* small boards: free what can be freed, then try again */
+        result = realloc(pointer, newSize);
+    }
     if (result == NULL) {
         fprintf(stderr, "copper: out of memory\n");
         exit(70);
@@ -267,7 +271,7 @@ void collectGarbage(void) {
     tableRemoveWhite(&vm.strings);
     sweep();
     vm.nextGC = vm.bytesAllocated * GC_HEAP_GROW_FACTOR;
-    if (vm.nextGC < 1024 * 1024) vm.nextGC = 1024 * 1024;
+    if (vm.nextGC < GC_MIN_HEAP) vm.nextGC = GC_MIN_HEAP;
     gcRunning = false;
 }
 

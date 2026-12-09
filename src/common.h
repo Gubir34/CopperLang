@@ -24,7 +24,9 @@
   #define CURRENT_STACK_POS() copperStackPos()
 #endif
 
-#if defined(_WIN32)
+#if defined(ESP_PLATFORM)
+  #define COPPER_OS "esp32"
+#elif defined(_WIN32)
   #define COPPER_OS "windows"
 #elif defined(__APPLE__)
   #define COPPER_OS "macos"

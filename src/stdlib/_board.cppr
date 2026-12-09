@@ -1,0 +1,63 @@
+# The CopperLang part of the board module on a microcontroller running the full virtual
+# machine (the ESP32 port); the hardware functions are C (ports/esp32/main/board.c). On a PC
+# the board module is board.cppr, which simulates the same API.
+
+
+class _Stop(Exception):
+    pass
+
+
+def stop():
+    """Ends run() (the loop of the sketch)."""
+    raise _Stop()
+
+
+def run(setup, loop, loops=nil, realtime=true):
+    """setup() once, then loop() forever (or loops times), until stop()."""
+    try:
+        setup()
+        n = 0
+        while loops is nil or n < loops:
+            loop()
+            n += 1
+    except _Stop:
+        pass
+
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def _cdiv(a, b):
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+
+def map_range(x, in_lo, in_hi, out_lo, out_hi):
+    """Arduino's map(): integer arithmetic, rounding toward zero"""
+    return _cdiv((x - in_lo) * (out_hi - out_lo), in_hi - in_lo) + out_lo
+
+
+_rng = [2463534242]
+
+
+def random_seed(seed):
+    _rng[0] = (seed & 0xFFFFFFFF) or 2463534242
+
+
+def _next():
+    x = _rng[0]
+    x ^= (x << 13) & 0xFFFFFFFF
+    x ^= x >> 17
+    x ^= (x << 5) & 0xFFFFFFFF
+    _rng[0] = x
+    return x
+
+
+def random_int(lo, hi):
+    """lo <= n <= hi (the same sequence as the simulation and compiled sketches)"""
+    return lo + _next() % (hi - lo + 1)
+
+
+def random():
+    return (_next() >> 8) / 16777216.0

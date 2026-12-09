@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,9 +18,13 @@ typedef struct {
 static void push(Lexer* L, TokenType type, const char* start, int length, int line) {
     TokenList* t = L->out;
     if (t->count + 1 > t->capacity) {
-        t->capacity = t->capacity < 64 ? 64 : t->capacity * 2;
+        /* 1.5x: small boards hold the old and the new array at once while it grows */
+        t->capacity = t->capacity < 64 ? 64 : t->capacity + t->capacity / 2;
         t->tokens = (Token*)realloc(t->tokens, sizeof(Token) * t->capacity);
-        if (!t->tokens) exit(70);
+        if (!t->tokens) {
+            fprintf(stderr, "copper: out of memory (the source is too large)\n");
+            exit(70);
+        }
     }
     Token* tk = &t->tokens[t->count++];
     tk->type = type;
@@ -109,9 +114,11 @@ void tokenize(const char* source, TokenList* out, int firstLine) {
     L.indentCount = 1;
     L.atLineStart = true;
     L.out = out;
-    out->tokens = NULL;
+    /* about one token per five characters of source: one allocation for most files */
+    out->capacity = (int)(strlen(source) / 5) + 64;
+    out->tokens = (Token*)malloc(sizeof(Token) * (size_t)out->capacity);
     out->count = 0;
-    out->capacity = 0;
+    if (!out->tokens) out->capacity = 0;
 
     for (;;) {
         if (L.atLineStart && L.depth == 0) {

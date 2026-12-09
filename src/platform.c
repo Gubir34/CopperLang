@@ -23,6 +23,15 @@
   #include <direct.h>
   #include <io.h>
   #include <sys/stat.h>
+#elif defined(ESP_PLATFORM)   /* ESP-IDF: newlib with a POSIX-like VFS, FreeRTOS */
+  #include <dirent.h>
+  #include <sys/stat.h>
+  #include <sys/time.h>
+  #include <unistd.h>
+  #include "esp_random.h"
+  #include "esp_system.h"
+  #include "freertos/FreeRTOS.h"
+  #include "freertos/task.h"
 #else
   #include <dirent.h>
   #include <poll.h>
@@ -113,7 +122,7 @@ bool platform_remove(const char* path) {
     DWORD attrs = GetFileAttributesA(path);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
         return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(path) != 0 : DeleteFileA(path) != 0;
-#else
+#elif !defined(ESP_PLATFORM)
     struct stat st;
     if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) return unlink(path) == 0;
 #endif
@@ -128,7 +137,9 @@ bool platform_remove(const char* path) {
 }
 
 char* platform_exePath(void) {
-#ifdef _WIN32
+#if defined(ESP_PLATFORM)
+    return NULL;   /* no executable file on a board */
+#elif defined(_WIN32)
     char buf[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return NULL;
@@ -176,7 +187,7 @@ char* platform_dirname(const char* path) {
 }
 
 bool platform_makeExecutable(const char* path) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(ESP_PLATFORM)
     (void)path;
     return true;
 #else
@@ -198,7 +209,10 @@ double platform_time(void) {
 }
 
 bool platform_random(unsigned char* buf, size_t n) {
-#if defined(_WIN32)
+#if defined(ESP_PLATFORM)
+    esp_fill_random(buf, n);   /* the hardware random number generator */
+    return true;
+#elif defined(_WIN32)
     for (size_t i = 0; i < n;) {
         unsigned int v;
         if (rand_s(&v) != 0) return false;
@@ -248,6 +262,10 @@ void platform_sleep(double seconds) {
     if (seconds <= 0) return;
 #ifdef _WIN32
     Sleep((DWORD)(seconds * 1000));
+#elif defined(ESP_PLATFORM)
+    TickType_t ticks = (TickType_t)(seconds * 1000.0 / portTICK_PERIOD_MS);
+    if (ticks > 0) vTaskDelay(ticks);
+    else usleep((useconds_t)(seconds * 1e6));
 #else
     struct timespec ts;
     ts.tv_sec = (time_t)seconds;
@@ -269,7 +287,11 @@ void platform_enableAnsi(void) {
 }
 
 bool platform_termSize(int* cols, int* rows) {
-#ifdef _WIN32
+#if defined(ESP_PLATFORM)
+    *cols = 80;
+    *rows = 24;
+    return false;
+#elif defined(_WIN32)
     CONSOLE_SCREEN_BUFFER_INFO info;
     if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) { *cols = 80; *rows = 24; return false; }
     *cols = info.srWindow.Right - info.srWindow.Left + 1;
@@ -288,7 +310,8 @@ bool platform_termSize(int* cols, int* rows) {
 #endif
 }
 
-#ifndef _WIN32
+#if defined(ESP_PLATFORM)
+#elif !defined(_WIN32)
 static struct termios origTermios;
 static bool rawEnabled = false;
 #else
@@ -297,7 +320,9 @@ static bool rawEnabled = false;
 #endif
 
 void platform_rawMode(bool enable) {
-#ifdef _WIN32
+#if defined(ESP_PLATFORM)
+    (void)enable;   /* the board's serial console is raw already */
+#elif defined(_WIN32)
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     if (enable && !rawEnabled) {
         GetConsoleMode(in, &origInMode);
@@ -326,7 +351,15 @@ void platform_rawMode(bool enable) {
 }
 
 int platform_readByte(int timeoutMs) {
-#ifdef _WIN32
+#if defined(ESP_PLATFORM)
+    for (int waited = 0;; waited += 10) {
+        int c = getchar();
+        if (c != EOF) return c;
+        clearerr(stdin);
+        if (timeoutMs >= 0 && waited >= timeoutMs) return -1;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+#elif defined(_WIN32)
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD wait = timeoutMs < 0 ? INFINITE : (DWORD)timeoutMs;
     for (;;) {
@@ -363,9 +396,27 @@ int platform_readByte(int timeoutMs) {
 #endif
 }
 
+void platform_exit(int code) {
+    fflush(stdout);
+    fflush(stderr);
+#ifdef ESP_PLATFORM
+    printf("\n[exit(%d): restarting]\n", code);
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+#else
+    exit(code);
+#endif
+}
+
 int platform_system(const char* cmd) {
     fflush(stdout);
+#ifdef ESP_PLATFORM
+    (void)cmd;
+    return -1;   /* no shell on a board */
+#else
     return system(cmd);
+#endif
 }
 
 #ifdef _WIN32
@@ -374,6 +425,11 @@ size_t platform_stackAvailable(void) {
     char here = 0;
     if (VirtualQuery(&here, &mbi, sizeof mbi) == 0) return (size_t)1 << 20;
     return (size_t)(&here - (char*)mbi.AllocationBase);   /* the stack's reservation starts there */
+}
+#elif defined(ESP_PLATFORM)
+size_t platform_stackAvailable(void) {
+    /* what is left of this FreeRTOS task's stack (the high-water mark, in bytes) */
+    return (size_t)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
 }
 #else
 #include <sys/resource.h>

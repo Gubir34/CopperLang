@@ -3560,7 +3560,7 @@ void initVM(int argc, char** argv) {
     resetStack();
     vm.objects = NULL;
     vm.bytesAllocated = 0;
-    vm.nextGC = 1024 * 1024;
+    vm.nextGC = GC_MIN_HEAP;
     vm.grayCount = 0;
     vm.grayCapacity = 0;
     vm.grayStack = NULL;

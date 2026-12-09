@@ -1,0 +1,124 @@
+# The CopperLang part of the machine module on the ESP32: pins, analog inputs and PWM in the
+# style of MicroPython, on top of the board module (and a few C functions of machine).
+import board as _b
+
+
+class Pin:
+    IN = 1
+    OUT = 3
+    PULL_UP = 2
+    PULL_DOWN = 1
+
+    def __init__(self, id, mode=nil, pull=nil, value=nil):
+        self.id = id
+        if mode is not nil or pull is not nil:
+            self.init(mode, pull)
+        if value is not nil:
+            self.value(value)
+
+    def init(self, mode=nil, pull=nil):
+        if mode == Pin.OUT:
+            _b.pin_mode(self.id, _b.OUTPUT)
+        elif pull == Pin.PULL_UP:
+            _b.pin_mode(self.id, _b.INPUT_PULLUP)
+        elif pull == Pin.PULL_DOWN:
+            _b.pin_mode(self.id, _b.INPUT_PULLDOWN)
+        else:
+            _b.pin_mode(self.id, _b.INPUT)
+
+    def value(self, v=nil):
+        if v is nil:
+            return _b.digital_read(self.id)
+        _b.digital_write(self.id, 1 if v else 0)
+
+    def __call__(self, v=nil):
+        return self.value(v)
+
+    def on(self):
+        _b.digital_write(self.id, 1)
+
+    def off(self):
+        _b.digital_write(self.id, 0)
+
+    def toggle(self):
+        _b.digital_write(self.id, 1 - _b.digital_read(self.id))
+
+    def __repr__(self):
+        return "Pin(" + str(self.id) + ")"
+
+
+def _pin_id(pin):
+    return pin.id if isinstance(pin, Pin) else pin
+
+
+class ADC:
+    """An analog input: read() gives 0-4095, read_u16() 0-65535."""
+
+    def __init__(self, pin):
+        self.pin = _pin_id(pin)
+
+    def read(self):
+        return _b.analog_read(self.pin)
+
+    def read_u16(self):
+        return self.read() * 65535 // 4095
+
+    def __repr__(self):
+        return "ADC(" + str(self.pin) + ")"
+
+
+class PWM:
+    """PWM(pin, freq=5000, duty=0): duty 0-1023 (duty_u16: 0-65535)."""
+
+    def __init__(self, pin, freq=5000, duty=0):
+        self.pin = _pin_id(pin)
+        self._freq = freq
+        self._duty = duty
+        _pwm(self.pin, self._freq, self._duty)
+
+    def freq(self, f=nil):
+        if f is nil:
+            return self._freq
+        self._freq = f
+        _pwm(self.pin, self._freq, self._duty)
+
+    def duty(self, d=nil):
+        if d is nil:
+            return self._duty
+        self._duty = d
+        _pwm(self.pin, self._freq, self._duty)
+
+    def duty_u16(self, d=nil):
+        if d is nil:
+            return self._duty * 65535 // 1023
+        self.duty(d * 1023 // 65535)
+
+    def deinit(self):
+        _pwm_stop(self.pin)
+
+    def __repr__(self):
+        return "PWM(" + str(self.pin) + ", freq=" + str(self._freq) + ", duty=" + str(self._duty) + ")"
+
+
+def sleep(seconds):
+    _b.delay(seconds * 1000)
+
+
+def sleep_ms(ms):
+    _b.delay(ms)
+
+
+def sleep_us(us):
+    _b.delay_us(us)
+
+
+def ticks_ms():
+    return _b.millis()
+
+
+def ticks_us():
+    return _b.micros()
+
+
+def ticks_diff(a, b):
+    return a - b

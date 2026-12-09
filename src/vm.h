@@ -6,9 +6,20 @@
 #include "table.h"
 #include "value.h"
 
+/* limits: small boards (COPPER_EMBEDDED builds) define smaller ones */
+#ifndef FRAMES_MAX
 #define FRAMES_MAX 2048
+#endif
+#ifndef STACK_MAX
 #define STACK_MAX (FRAMES_MAX * 64)
+#endif
+#ifndef HANDLERS_MAX
 #define HANDLERS_MAX 512
+#endif
+/* the heap may grow to this before the first collection */
+#ifndef GC_MIN_HEAP
+#define GC_MIN_HEAP (1024 * 1024)
+#endif
 
 typedef struct {
     ObjClosure* closure;

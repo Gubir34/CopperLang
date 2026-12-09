@@ -996,7 +996,7 @@ NATIVE(n_exit) {
     int64_t code = 0;
     if (argc > 0 && IS_INT(args[0])) code = AS_INT(args[0]);
     fflush(stdout);
-    exit((int)code);
+    platform_exit((int)code);
     RETURN(NIL_VAL);
 }
 

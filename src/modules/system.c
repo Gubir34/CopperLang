@@ -1008,13 +1008,13 @@ static ObjModule* initSubprocessCore(void) {
 
 NATIVE(sys_exit) {
     fflush(stdout);
-    if (argc > 0 && IS_INT(args[0])) exit((int)AS_INT(args[0]));
+    if (argc > 0 && IS_INT(args[0])) platform_exit((int)AS_INT(args[0]));
     if (argc > 0 && !IS_NIL(args[0])) {
         ObjString* s = vm_toString(args[0]);
         if (s) fprintf(stderr, "%s\n", s->chars);
-        exit(1);
+        platform_exit(1);
     }
-    exit(0);
+    platform_exit(0);
     RETURN(NIL_VAL);
 }
 
@@ -1026,6 +1026,8 @@ static ObjModule* initSys(void) {
     Table* g = &m->globals;
 #ifdef _WIN32
     const char* platform = "win32";
+#elif defined(ESP_PLATFORM)
+    const char* platform = "esp32";
 #elif defined(__APPLE__)
     const char* platform = "darwin";
 #else
@@ -1509,6 +1511,8 @@ void systemExtendOs(ObjModule* m) {
 }
 
 void registerSystem(void) {
+#ifndef COPPER_EMBEDDED   /* no processes on a board */
     registerNativeModule("_subprocess", initSubprocessCore);
+#endif
     registerNativeModule("sys", initSys);
 }

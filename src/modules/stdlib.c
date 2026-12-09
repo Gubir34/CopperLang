@@ -943,10 +943,12 @@ void registerStdlib(void) {
     registerRe();
     registerHashing();
     registerSystem();
+#ifndef COPPER_EMBEDDED   /* boards have no shared libraries, Python, serial devices or sockets yet */
     registerFfi();
     registerPython();
-    registerBinary();
     registerSerial();
     registerNet();
+#endif
+    registerBinary();
     registerTensor();
 }

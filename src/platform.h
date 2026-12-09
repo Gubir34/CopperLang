@@ -42,6 +42,8 @@ void platform_rawMode(bool enable);
 int platform_readByte(int timeoutMs);
 
 int platform_system(const char* cmd);
+/* ends the program (on a board: restarts it) */
+void platform_exit(int code);
 
 /* roughly how many bytes of C stack the calling thread has left */
 size_t platform_stackAvailable(void);
