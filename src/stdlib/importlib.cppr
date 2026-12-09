@@ -1,0 +1,10 @@
+# importlib: importing modules by name at run time
+
+
+def import_module(name, package=nil):
+    """The module called name (package.name when name starts with '.')."""
+    if name.startswith("."):
+        if package is nil:
+            raise TypeError("a relative import needs the package argument")
+        name = package + name
+    return __import__(name)

@@ -32,7 +32,37 @@ char* modpath_userPackages(void) {
     return r;
 }
 
-/* tries dir/a/b.cppr, dir/a/b/__init__.cppr and dir/a/b/b.cppr */
+/* the "main" entry of a package's copper.json (a path inside the package), if any */
+static bool manifestMain(const char* manifest, char* out, size_t size) {
+    char* text = platform_readFile(manifest, NULL);
+    if (!text) return false;
+    bool found = false;
+    const char* p = strstr(text, "\"main\"");
+    if (p) {
+        p += 6;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == ':') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p == '"') {
+                p++;
+                size_t n = 0;
+                while (*p && *p != '"' && n + 1 < size) {
+                    if (*p == '\\' && p[1]) p++;
+                    out[n++] = *p == '/' ? PATH_SEP : *p;
+                    p++;
+                }
+                out[n] = '\0';
+                found = *p == '"' && n > 0 && !strstr(out, "..");
+            }
+        }
+    }
+    free(text);
+    return found;
+}
+
+/* tries dir/a/b.cppr, dir/a/b/__init__.cppr, dir/a/b/b.cppr and the "main" of
+   dir/a/b/copper.json (an installed package) */
 static char* tryDir(const char* dir, const char* rel, const char* last) {
     if (!dir || !*dir) return NULL;
     char full[4096];
@@ -41,7 +71,13 @@ static char* tryDir(const char* dir, const char* rel, const char* last) {
         snprintf(full, sizeof full, "%s%c%s%c__init__%s", dir, PATH_SEP, rel, PATH_SEP, COPPER_EXT);
         if (!platform_fileExists(full)) {
             snprintf(full, sizeof full, "%s%c%s%c%s%s", dir, PATH_SEP, rel, PATH_SEP, last, COPPER_EXT);
-            if (!platform_fileExists(full)) return NULL;
+            if (!platform_fileExists(full)) {
+                char manifest[4096], main[1024];
+                snprintf(manifest, sizeof manifest, "%s%c%s%ccopper.json", dir, PATH_SEP, rel, PATH_SEP);
+                if (!platform_fileExists(manifest) || !manifestMain(manifest, main, sizeof main)) return NULL;
+                snprintf(full, sizeof full, "%s%c%s%c%s", dir, PATH_SEP, rel, PATH_SEP, main);
+                if (!platform_fileExists(full) || platform_isDir(full)) return NULL;
+            }
         }
     }
     char* r = (char*)malloc(strlen(full) + 1);

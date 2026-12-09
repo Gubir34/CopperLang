@@ -46,6 +46,7 @@ copper                         # interactive REPL
 copper script.cppr [args...]   # run a script
 copper check script.cppr       # syntax check only
 copper build script.cppr       # standalone executable (see below)
+copper install user/repo       # install a package (see Packages)
 ```
 
 ### copper build
@@ -179,7 +180,30 @@ Built-in functions include `print`, `input`, `open`, `len`, `range`, `enumerate`
 Your own modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` and
 `import pkg.mod` loads `pkg/mod.cppr` (or `pkg/mod/__init__.cppr`). They are looked up in
 the importing file's directory, the main script's directory, the current directory, the
-directories in `COPPER_PATH`, `copper_modules/` and `~/.copper/packages/`.
+directories in `COPPER_PATH`, `copper_modules/` and `~/.copper/packages/` (see Packages);
+`__import__(name)` and `importlib.import_module(name)` import by name at run time.
+
+## Packages
+
+`copper` installs CopperLang packages into `copper_modules/`, where `import` finds them:
+
+```sh
+copper init                          # copper.json (name, version, main, dependencies)
+copper install user/repo             # from GitHub; also user/repo@v1.2 (tag, branch, commit)
+copper install https://git.example.org/lib.git
+copper install git+../local-repo@dev # a local git repository
+copper install ../my-lib             # a local directory (copied)
+copper install https://example.org/lib.tar.gz
+copper install                       # everything copper.json lists, at copper.lock's commits
+copper list | copper update [name] | copper remove name
+copper install -g user/repo          # into ~/.copper/packages, for every project
+```
+
+A package is a directory of `.cppr` files with a `copper.json`; `import name` loads its
+`__init__.cppr`, `name.cppr` or the file `"main"` names. Dependencies of packages are
+installed next to them, and `copper.lock` records the exact commit of every git package,
+so a fresh `copper install` gets the same code. Git sources need `git`, archives `curl` and
+`tar` (all present on current Windows, macOS and Linux).
 
 ## ffi: C libraries
 
@@ -376,8 +400,8 @@ examples/       demo programs
 
 ## Status
 
-* Done: interpreter, REPL, standard library, tui, gui, `copper build` (bytecode bundles, and
-  native code through the system C compiler or LLVM).
+* Done: interpreter, REPL, standard library, packages, ffi, the python bridge, tui, gui,
+  `copper build` (bytecode bundles, and native code through the system C compiler or LLVM).
 * Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License

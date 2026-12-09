@@ -1,0 +1,393 @@
+# copper init / install / remove / list / update: CopperLang packages in copper_modules/
+#
+# A package is a directory of .cppr files with a copper.json ({"name", "version", "main",
+# "dependencies"}). It comes from GitHub (user/repo, user/repo@tag), any git URL (also
+# git+<path> for a local repository), a .tar.gz URL, or a local directory. Packages are
+# installed flat into copper_modules/<name> (with -g into ~/.copper/packages), where
+# `import name` finds them; copper.lock records the exact commit or file each one came from.
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MANIFEST = "copper.json"
+LOCK = "copper.lock"
+MODULES = "copper_modules"
+
+
+class PackageError(Exception):
+    pass
+
+
+def _read_json(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        return json.loads(read_file(path))
+    except ValueError as e:
+        raise PackageError("cannot read " + path + ": " + str(e))
+
+
+def _write_json(path, data):
+    write_file(path, json.dumps(data, indent=2) + "\n")
+
+
+def _project_root(start):
+    d = os.path.abspath(start)
+    while true:
+        if os.path.exists(os.path.join(d, MANIFEST)):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d or parent == "":
+            return os.path.abspath(start)
+        d = parent
+
+
+def _global_dir():
+    home = os.environ.get("COPPER_HOME")
+    if home:
+        return os.path.join(home, "packages")
+    return os.path.join(os.path.expanduser("~"), ".copper", "packages")
+
+
+def _module_name(name):
+    out = ""
+    for ch in name.replace("-", "_").replace(".", "_"):
+        out += ch if ch.isalnum() or ch == "_" else ""
+    if out == "" or out[0].isdigit():
+        raise PackageError("'" + name + "' cannot be a package name")
+    return out
+
+
+# ------------------------------------------------------------------ sources
+
+def _is_local_path(s):
+    return (s.startswith(".") or s.startswith("/") or s.startswith("~") or s.startswith("\\") or
+            (len(s) > 2 and s[1] == ":" and s[2] in "/\\") or os.path.isdir(s))
+
+
+def parse_spec(spec, base="."):
+    """What a dependency spec points at: kind (git, path or tar), source, ref and a name."""
+    s = spec.strip()
+    if s == "":
+        raise PackageError("empty package spec")
+    if s.startswith("file:"):
+        s = s[5:]
+    if s.startswith("git+"):
+        url, ref = _split_ref(s[4:])
+        if _is_local_path(url):
+            url = os.path.abspath(os.path.join(base, os.path.expanduser(url)))
+        return {"kind": "git", "source": url, "ref": ref, "name": _repo_name(url)}
+    if s.endswith(".tar.gz") or s.endswith(".tgz"):
+        name = os.path.basename(s).replace(".tar.gz", "").replace(".tgz", "")
+        if not ("://" in s):
+            s = os.path.abspath(os.path.join(base, os.path.expanduser(s)))
+        return {"kind": "tar", "source": s, "ref": nil, "name": name}
+    if _is_local_path(s):
+        path = os.path.abspath(os.path.join(base, os.path.expanduser(s)))
+        return {"kind": "path", "source": path, "ref": nil, "name": os.path.basename(path.rstrip("/\\"))}
+    url, ref = _split_ref(s)
+    if url.startswith("github:"):
+        url = url[7:]
+    if "://" not in url and not url.startswith("git@") and url.count("/") == 1:
+        url = "https://github.com/" + url + ".git"
+    return {"kind": "git", "source": url, "ref": ref, "name": _repo_name(url)}
+
+
+def _split_ref(s):
+    """user/repo@v1 -> (user/repo, v1); the @ of git@host:... is not a ref"""
+    at = s.rfind("@")
+    if at > 0 and at > max(s.rfind("/"), s.rfind(":")):
+        return s[:at], s[at + 1:]
+    return s, nil
+
+
+def _repo_name(url):
+    name = url.rstrip("/\\").replace("\\", "/").split("/")[-1].split(":")[-1]
+    return name[:-4] if name.endswith(".git") else name
+
+
+def _run(args, cwd=nil):
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=true)
+    except OSError:
+        raise PackageError("'" + args[0] + "' is needed for this; install it and try again")
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()
+        raise PackageError(" ".join(args[:3]) + " failed" + (": " + detail[-1] if detail else ""))
+    return r.stdout.strip()
+
+
+def _git_fetch(url, ref, commit, dest):
+    if subprocess.which("git") is nil:
+        raise PackageError("installing from git needs git on PATH")
+    if commit:
+        # exactly the locked commit
+        os.makedirs(dest)
+        _run(["git", "init", "-q"], dest)
+        _run(["git", "remote", "add", "origin", url], dest)
+        try:
+            _run(["git", "fetch", "-q", "--depth", "1", "origin", commit], dest)
+            _run(["git", "checkout", "-q", "FETCH_HEAD"], dest)
+        except PackageError:
+            shutil.rmtree(dest, ignore_errors=true)
+            _run(["git", "clone", "-q", url, dest])
+            _run(["git", "checkout", "-q", commit], dest)
+        return
+    args = ["git", "clone", "-q", "--depth", "1"]
+    if ref:
+        args += ["--branch", ref]
+    try:
+        _run(args + [url, dest])
+    except PackageError:
+        if not ref:
+            raise
+        # a commit hash rather than a branch or tag
+        shutil.rmtree(dest, ignore_errors=true)
+        _run(["git", "clone", "-q", url, dest])
+        _run(["git", "checkout", "-q", ref], dest)
+
+
+def _fetch(info, locked, workdir):
+    """Puts the package's files into workdir/src; returns (directory, resolved)."""
+    dest = os.path.join(workdir, "src")
+    kind = info["kind"]
+    if kind == "path":
+        if not os.path.isdir(info["source"]):
+            raise PackageError("no directory " + info["source"])
+        shutil.copytree(info["source"], dest, ignore=_skip_copied)
+        return dest, "path"
+    if kind == "tar":
+        archive = info["source"]
+        if "://" in archive:
+            archive = os.path.join(workdir, "package.tar.gz")
+            _run(["curl", "-fsSL", "-o", archive, info["source"]])
+        os.makedirs(dest)
+        _run(["tar", "-xzf", archive, "-C", dest])
+        entries = os.listdir(dest)
+        if len(entries) == 1 and os.path.isdir(os.path.join(dest, entries[0])):
+            return os.path.join(dest, entries[0]), "tar"   # github archives: one top directory
+        return dest, "tar"
+    commit = locked.get("resolved") if locked else nil
+    _git_fetch(info["source"], info["ref"], commit, dest)
+    return dest, _run(["git", "rev-parse", "HEAD"], dest)
+
+
+def _skip_copied(directory, names):
+    return [n for n in names if n in (".git", MODULES, "__pycache__")]
+
+
+# ------------------------------------------------------------------ installing
+
+class Installer:
+    def __init__(self, root, target, lock, out):
+        self.root = root
+        self.target = target
+        self.lock = lock
+        self.out = out
+        self.done = {}
+
+    def install(self, spec, base=".", parent=nil):
+        info = parse_spec(spec, base)
+        workdir = tempfile.mkdtemp(prefix="copper_pkg_")
+        try:
+            locked = nil   # the lock is keyed by installed name: find the entry by its source
+            for entry in self.lock.values():
+                if entry.get("source") == info["source"] and entry.get("ref") == info["ref"]:
+                    locked = entry
+            pkgdir, resolved = _fetch(info, locked, workdir)
+            manifest = _read_json(os.path.join(pkgdir, MANIFEST), {})
+            name = _module_name(manifest.get("name") or info["name"])
+            version = str(manifest.get("version", ""))
+            dest = os.path.join(self.target, name)
+            if os.path.exists(dest):
+                shutil.rmtree(dest)
+            os.makedirs(self.target, exist_ok=true)
+            shutil.copytree(pkgdir, dest, ignore=_skip_copied)
+            self.lock[name] = {"source": info["source"], "ref": info["ref"], "resolved": resolved, "version": version}
+            self.done[name] = info["source"]
+            self.out("installed " + name + (" " + version if version else "") +
+                     (" (for " + parent + ")" if parent else ""))
+            # its own dependencies, next to it; local paths count from where it came from
+            source_dir = info["source"] if info["kind"] == "path" else pkgdir
+            for dep, dep_spec in manifest.get("dependencies", {}).items():
+                dep_name = _module_name(dep)
+                if dep_name in self.done or os.path.exists(os.path.join(self.target, dep_name)):
+                    continue
+                self.install(dep_spec, source_dir, name)
+            return name, info, version
+        finally:
+            shutil.rmtree(workdir, ignore_errors=true)
+
+
+def _saved_spec(spec, info, root, cwd):
+    # local paths as typed when typed from the project root, absolute otherwise
+    if info["kind"] == "path" and os.path.abspath(cwd) != os.path.abspath(root):
+        return info["source"]
+    return spec
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_init(args, cwd, out):
+    path = os.path.join(cwd, MANIFEST)
+    if os.path.exists(path):
+        raise PackageError(MANIFEST + " already exists")
+    name = args[0] if args else os.path.basename(os.path.abspath(cwd).rstrip("/\\")) or "project"
+    main = "main.cppr"
+    _write_json(path, {"name": name, "version": "0.1.0", "description": "", "main": main, "dependencies": {}})
+    if not os.path.exists(os.path.join(cwd, main)):
+        write_file(os.path.join(cwd, main), "print(\"hello from " + name + "\")\n")
+    out("created " + MANIFEST + " for " + name)
+    return 0
+
+
+def _target(root, glob):
+    return _global_dir() if glob else os.path.join(root, MODULES)
+
+
+def cmd_install(args, cwd, out, glob=false, save=true):
+    root = _project_root(cwd)
+    manifest_path = os.path.join(root, MANIFEST)
+    manifest = _read_json(manifest_path, nil)
+    lock_path = os.path.join(_global_dir() if glob else root, LOCK)
+    lock = _read_json(lock_path, {}).get("packages", {})
+    inst = Installer(root, _target(root, glob), lock, out)
+    if not args:
+        if glob:
+            raise PackageError("copper install -g needs a package")
+        if manifest is nil:
+            raise PackageError("no " + MANIFEST + " here (copper init makes one)")
+        deps = manifest.get("dependencies", {})
+        if not deps:
+            out("nothing to install")
+        for dep, spec in deps.items():
+            inst.install(spec, root)
+    else:
+        for spec in args:
+            name, info, version = inst.install(spec, cwd)
+            if save and not glob and manifest is not nil:
+                manifest.setdefault("dependencies", {})[name] = _saved_spec(spec, info, root, cwd)
+        if save and not glob and manifest is not nil:
+            _write_json(manifest_path, manifest)
+    if glob:
+        os.makedirs(_global_dir(), exist_ok=true)
+    _write_json(lock_path, {"packages": {k: lock[k] for k in sorted(lock.keys())}})
+    return 0
+
+
+def cmd_remove(args, cwd, out, glob=false):
+    if not args:
+        raise PackageError("copper remove needs the names of packages")
+    root = _project_root(cwd)
+    target = _target(root, glob)
+    manifest_path = os.path.join(root, MANIFEST)
+    manifest = _read_json(manifest_path, nil)
+    lock_path = os.path.join(_global_dir() if glob else root, LOCK)
+    lock = _read_json(lock_path, {}).get("packages", {})
+    for arg in args:
+        name = _module_name(arg)
+        dest = os.path.join(target, name)
+        if not os.path.exists(dest):
+            raise PackageError(name + " is not installed")
+        shutil.rmtree(dest)
+        if name in lock:
+            lock.pop(name)
+        if manifest is not nil and not glob:
+            deps = manifest.get("dependencies", {})
+            for key in list(deps.keys()):
+                if _module_name(key) == name:
+                    deps.pop(key)
+        out("removed " + name)
+    if manifest is not nil and not glob:
+        _write_json(manifest_path, manifest)
+    if os.path.exists(lock_path) or lock:
+        _write_json(lock_path, {"packages": lock})
+    return 0
+
+
+def cmd_list(args, cwd, out, glob=false):
+    root = _project_root(cwd)
+    target = _target(root, glob)
+    lock = _read_json(os.path.join(_global_dir() if glob else root, LOCK), {}).get("packages", {})
+    names = sorted([n for n in (os.listdir(target) if os.path.isdir(target) else []) if os.path.isdir(os.path.join(target, n))])
+    if not names:
+        out("no packages installed")
+    for n in names:
+        manifest = _read_json(os.path.join(target, n, MANIFEST), {})
+        entry = lock.get(n, {})
+        source = entry.get("source", "?")
+        if entry.get("ref"):
+            source += "@" + entry["ref"]
+        version = str(manifest.get("version", entry.get("version", ""))) or "?"
+        out(n + " " + version + "  " + source)
+    return 0
+
+
+def cmd_update(args, cwd, out, glob=false):
+    root = _project_root(cwd)
+    lock_path = os.path.join(_global_dir() if glob else root, LOCK)
+    lock = _read_json(lock_path, {}).get("packages", {})
+    names = [_module_name(a) for a in args] if args else sorted(lock.keys())
+    inst = Installer(root, _target(root, glob), {}, out)
+    for name in names:
+        entry = lock.get(name)
+        if entry is nil:
+            raise PackageError(name + " is not installed")
+        spec = entry["source"]
+        if entry.get("ref") and (spec.startswith("http") or spec.startswith("git") or os.path.isdir(spec)) and entry["resolved"] not in ("path", "tar"):
+            spec = "git+" + spec + "@" + entry["ref"] if not spec.startswith("git+") else spec + "@" + entry["ref"]
+        elif entry["resolved"] not in ("path", "tar"):
+            spec = "git+" + spec
+        inst.install(spec, root)
+        lock[name] = inst.lock[name]
+    _write_json(lock_path, {"packages": {k: lock[k] for k in sorted(lock.keys())}})
+    return 0
+
+
+USAGE = """usage:
+  copper init [name]               create copper.json (and main.cppr)
+  copper install                   install what copper.json lists
+  copper install <package>...      install and add to copper.json:
+                                     user/repo, user/repo@tag, a git URL, git+<path>,
+                                     a .tar.gz URL or file, a local directory
+  copper remove <name>...          uninstall
+  copper list                      show installed packages
+  copper update [name...]          fetch git packages again
+  -g / --global                    use ~/.copper/packages instead of ./copper_modules"""
+
+
+def _stderr(line):
+    print(line, file=sys.stderr)
+
+
+def run(argv, cwd=nil, out=print, err=_stderr):
+    """Runs one package command (argv[0] is the command); returns the exit status.
+    Progress goes to out(line), problems to err(line)."""
+    cwd = cwd or os.getcwd()
+    args = [a for a in argv[1:] if a not in ("-g", "--global", "--no-save")]
+    glob = "-g" in argv or "--global" in argv
+    save = "--no-save" not in argv
+    command = argv[0] if argv else "help"
+    try:
+        if command == "init":
+            return cmd_init(args, cwd, out)
+        if command in ("install", "add", "i"):
+            return cmd_install(args, cwd, out, glob, save)
+        if command in ("remove", "uninstall", "rm"):
+            return cmd_remove(args, cwd, out, glob)
+        if command in ("list", "ls"):
+            return cmd_list(args, cwd, out, glob)
+        if command in ("update", "upgrade"):
+            return cmd_update(args, cwd, out, glob)
+        print(USAGE)
+        return 0 if command in ("help", "-h", "--help") else 2
+    except PackageError as e:
+        err("copper: " + str(e))
+        return 1
+
+
+def main():
+    sys.exit(run(sys.argv))

@@ -22,9 +22,20 @@ static void usage(void) {
         "                                 build a standalone executable (native code\n"
         "                                 when a C compiler is installed; see build --help)\n"
         "  copper check <file.cppr>       compile only, report syntax errors\n"
+        "  copper init                    start a project (copper.json)\n"
+        "  copper install [package]       install packages into copper_modules/\n"
+        "                                 (user/repo, git URL, .tar.gz, local path)\n"
+        "  copper remove|list|update      manage installed packages\n"
         "  copper version                 print version\n"
         "  copper help                    show this help\n",
         COPPER_VERSION);
+}
+
+static bool isPackageCommand(const char* c) {
+    static const char* const commands[] = {"init", "install", "add", "remove", "uninstall", "list", "update", NULL};
+    for (int i = 0; commands[i]; i++)
+        if (strcmp(c, commands[i]) == 0) return true;
+    return false;
 }
 
 static void setMainDir(const char* path) {
@@ -155,6 +166,13 @@ int main(int argc, char** argv) {
         registerTui();
         registerGui();
         code = build_command(argc - 2, argv + 2, exe);
+        freeVM();
+    } else if (argc >= 2 && isPackageCommand(argv[1])) {
+        /* the package manager is CopperLang code in the standard library (_packages) */
+        initVM(argc - 1, argv + 1);
+        registerStdlib();
+        InterpretResult r = interpret("import _packages\n_packages.main()\n", "<copper>");
+        code = r == INTERPRET_OK ? 0 : 70;
         freeVM();
     } else if (argc >= 3 && strcmp(argv[1], "check") == 0) {
         initVM(0, NULL);

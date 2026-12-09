@@ -922,6 +922,16 @@ NATIVE(slice_eq) {
     RETURN(BOOL_VAL(true));
 }
 
+/* __import__(name): imports a module by name at run time and returns it */
+NATIVE(n_import) {
+    UNUSED;
+    ObjString* name;
+    if (!argString(args[0], "__import__", 1, &name)) return false;
+    ObjModule* m = vm_importFrom(name, vm.mainDir);
+    if (!m) return false;
+    RETURN(OBJ_VAL(m));
+}
+
 NATIVE(n_hash) {
     UNUSED;
     if (!isHashable(args[0])) return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(args[0]));
@@ -2075,6 +2085,7 @@ void initBuiltins(void) {
     defineNative(&vm.sliceClass->methods, "__repr__", slice_repr, 1, 1);
     defineNative(&vm.sliceClass->methods, "__eq__", slice_eq, 2, 2);
     defineNative(b, "__copper_slice__", n_copper_slice, 3, 3);
+    defineNative(b, "__import__", n_import, 1, 1);
     vm.propertyClass = defineNativeClass(b, "property", NULL);
     defineNative(&vm.propertyClass->methods, "__init__", p_init, 1, 3);
     defineNative(&vm.propertyClass->methods, "setter", p_setter, 2, 2);

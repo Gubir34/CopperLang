@@ -108,6 +108,15 @@ bool platform_mkdir(const char* path) {
 }
 
 bool platform_remove(const char* path) {
+    /* a symbolic link goes away itself; what it points to is left alone */
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(path) != 0 : DeleteFileA(path) != 0;
+#else
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) return unlink(path) == 0;
+#endif
     if (platform_isDir(path)) {
 #ifdef _WIN32
         return _rmdir(path) == 0;

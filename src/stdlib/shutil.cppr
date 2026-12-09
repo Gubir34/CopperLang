@@ -34,14 +34,30 @@ def copytree(src, dst, dirs_exist_ok=false, ignore=nil):
             copyfile(s, d)
     return dst
 
-def rmtree(path, ignore_errors=false):
+def _remove_file(full):
     try:
+        os.remove(full)
+    except OSError:
+        os.chmod(full, 0o666)   # read-only files (git objects on Windows)
+        os.remove(full)
+
+
+def rmtree(path, ignore_errors=false):
+    """Deletes a directory tree. A symlink inside is removed, never followed."""
+    try:
+        if os.path.islink(path):
+            raise OSError("Cannot call rmtree on a symbolic link: '" + path + "'")
         for name in os.listdir(path):
             full = os.path.join(path, name)
-            if os.path.isdir(full):
+            if os.path.islink(full):
+                try:
+                    os.remove(full)
+                except OSError:
+                    os.rmdir(full)   # a directory link on Windows
+            elif os.path.isdir(full):
                 rmtree(full, ignore_errors)
             else:
-                os.remove(full)
+                _remove_file(full)
         os.rmdir(path)
     except Exception as e:
         if not ignore_errors:

@@ -513,7 +513,11 @@ NATIVE(o_join) {
     for (int i = 0; i < argc; i++) {
         ObjString* p;
         if (!argString(args[i], "join", i + 1, &p)) { sb_free(&sb); return false; }
-        if (i > 0 && sb.length > 0 && sb.data[sb.length - 1] != '/' && sb.data[sb.length - 1] != '\\') sb_putc(&sb, PATH_SEP);
+        /* an absolute part starts over, as in Python: join("a", "/b") is "/b" */
+        bool absolute = p->length > 0 && (p->chars[0] == '/' || (PATH_SEP == '\\' && p->chars[0] == '\\'));
+        if (PATH_SEP == '\\' && p->length >= 2 && p->chars[1] == ':') absolute = true;
+        if (absolute) sb.length = 0;
+        else if (i > 0 && sb.length > 0 && sb.data[sb.length - 1] != '/' && sb.data[sb.length - 1] != '\\') sb_putc(&sb, PATH_SEP);
         sb_append(&sb, p->chars, p->length);
     }
     ObjString* r = copyString(sb.data ? sb.data : "", sb.length);

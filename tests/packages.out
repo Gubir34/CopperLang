@@ -1,0 +1,35 @@
+created copper.json for demo
+0 ['copper.json', 'main.cppr']
+installed greet 1.2.0
+installed helper 0.3.0 (for greet)
+installed git_pkg 1.0.0
+0 0
+git_pkg 1.0.0  <tmp>/gitrepo@v1.0
+greet 1.2.0  <tmp>/greet
+helper 0.3.0  <tmp>/helper
+0
+{'greet': '../greet', 'git_pkg': 'git+../gitrepo@v1.0'}
+HELLO ALI! one
+['git_pkg', 'greet', 'helper'] v1.0 40 path
+installed git_pkg 1.0.0
+0
+installed greet 1.2.0
+installed helper 0.3.0 (for greet)
+installed git_pkg 1.0.0
+0
+VALUE = "two"
+installed git_pkg 1.0.0
+0 VALUE = "three"
+removed greet
+0 ['git_pkg', 'helper']
+['git_pkg']
+copper: nothing_here is not installed
+copper: no directory <tmp>/no-such-dir
+copper: copper.json already exists
+1 1 1
+installed helper 0.3.0
+helper 0.3.0  <tmp>/helper
+removed helper
+no packages installed
+0 0 0 0
+https://github.com/user/repo.git v2 r tar

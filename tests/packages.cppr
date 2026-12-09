@@ -1,0 +1,63 @@
+import os, sys, subprocess, tempfile, shutil, json
+import _packages
+
+if subprocess.which("git") is nil:
+    print("SKIPPED: git is not installed")
+else:
+    root = tempfile.mkdtemp(prefix="copper_pkgs_")
+    os.environ["COPPER_HOME"] = os.path.join(root, "home")   # global installs stay in here
+    def out(line):
+        print(line.replace(root, "<tmp>").replace("\\", "/"))
+    def run(*argv):
+        return _packages.run(list(argv), project, out, out)
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t"] + list(args), cwd=repo, capture_output=true, check=true)
+    def make(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=true)
+        write_file(path, text)
+
+    # two local packages (greet needs helper) and a git repository with a tag
+    make(os.path.join(root, "helper", "copper.json"), '{"name": "helper", "version": "0.3.0", "main": "src/main.cppr"}')
+    make(os.path.join(root, "helper", "src", "main.cppr"), 'def shout(s):\n    return s.upper() + "!"\n')
+    make(os.path.join(root, "greet", "copper.json"), '{"name": "greet", "version": "1.2.0", "dependencies": {"helper": "../helper"}}')
+    make(os.path.join(root, "greet", "__init__.cppr"), 'import helper\ndef hello(name):\n    return helper.shout("hello " + name)\n')
+    repo = os.path.join(root, "gitrepo")
+    make(os.path.join(repo, "copper.json"), '{"name": "git-pkg", "version": "1.0.0"}')
+    make(os.path.join(repo, "git_pkg.cppr"), 'VALUE = "one"\n')
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "one")
+    git("tag", "v1.0")
+    make(os.path.join(repo, "git_pkg.cppr"), 'VALUE = "two"\n')
+    git("commit", "-qam", "two")
+
+    project = os.path.join(root, "proj")
+    os.makedirs(project)
+    print(run("init", "demo"), sorted(os.listdir(project)))
+    print(run("install", "../greet"), run("install", "git+../gitrepo@v1.0"))
+    print(run("list"))
+    print(json.loads(read_file(os.path.join(project, "copper.json")))["dependencies"])
+    os.chdir(project)
+    greet = __import__("greet")
+    git_pkg = __import__("git_pkg")
+    print(greet.hello("ali"), git_pkg.VALUE)
+
+    # a fresh install follows copper.lock; update moves on
+    lock = json.loads(read_file(os.path.join(project, "copper.lock")))["packages"]
+    print(sorted(lock.keys()), lock["git_pkg"]["ref"], len(lock["git_pkg"]["resolved"]), lock["greet"]["resolved"])
+    print(run("install", "git+../gitrepo"))
+    make(os.path.join(repo, "git_pkg.cppr"), 'VALUE = "three"\n')
+    git("commit", "-qam", "three")
+    shutil.rmtree(os.path.join(project, "copper_modules"))
+    print(run("install"))
+    print(read_file(os.path.join(project, "copper_modules", "git_pkg", "git_pkg.cppr")).strip())
+    print(run("update", "git_pkg"), read_file(os.path.join(project, "copper_modules", "git_pkg", "git_pkg.cppr")).strip())
+
+    print(run("remove", "greet"), sorted(os.listdir(os.path.join(project, "copper_modules"))))
+    print(sorted(json.loads(read_file(os.path.join(project, "copper.json")))["dependencies"].keys()))
+    print(run("remove", "nothing-here"), run("install", "../no-such-dir"), run("init"))
+    print(run("install", "-g", "../helper"), run("list", "-g"), run("remove", "-g", "helper"), run("list", "-g"))
+    print(_packages.parse_spec("user/repo@v2")["source"], _packages.parse_spec("user/repo@v2")["ref"],
+          _packages.parse_spec("git@github.com:u/r.git")["name"], _packages.parse_spec("https://x.org/a/b.tar.gz")["kind"])
+    os.chdir(root)
+    shutil.rmtree(root, ignore_errors=true)

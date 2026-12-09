@@ -752,6 +752,35 @@ NATIVE(op_isdir) {
     RETURN(BOOL_VAL(platform_isDir(p->chars)));
 }
 
+/* os.path.islink: a symbolic link (or, on Windows, any reparse point such as a junction) */
+NATIVE(op_islink) {
+    UNUSED;
+    ObjString* p;
+    if (!argString(args[0], "islink", 1, &p)) return false;
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(p->chars);
+    RETURN(BOOL_VAL(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)));
+#else
+    struct stat st;
+    RETURN(BOOL_VAL(lstat(p->chars, &st) == 0 && S_ISLNK(st.st_mode)));
+#endif
+}
+
+/* os.chmod(path, mode); on Windows only the write permission bit counts */
+NATIVE(o_chmod) {
+    UNUSED;
+    ObjString* p;
+    if (!argString(args[0], "chmod", 1, &p)) return false;
+    if (!IS_INT(args[1])) return vm_raise(vm.typeError, "chmod() mode must be an int");
+#ifdef _WIN32
+    int mode = (AS_INT(args[1]) & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD;
+    if (_chmod(p->chars, mode) != 0) return raiseOs("chmod", p->chars);
+#else
+    if (chmod(p->chars, (mode_t)AS_INT(args[1])) != 0) return raiseOs("chmod", p->chars);
+#endif
+    RETURN(NIL_VAL);
+}
+
 NATIVE(op_isfile) {
     UNUSED;
     ObjString* p;
@@ -920,6 +949,7 @@ void systemExtendOs(ObjModule* m) {
     defineNative(g, "getpid", o_getpid, 0, 0);
     defineNative(g, "cpu_count", o_cpu_count, 0, 0);
     defineNative(g, "urandom", o_urandom, 1, 1);
+    defineNative(g, "chmod", o_chmod, 2, 2);
     defineNative(g, "putenv", o_putenv, 2, 2);
     defineNative(g, "unsetenv", o_unsetenv, 1, 1);
     defineNative(g, "_environ", o_environ, 0, 0);
@@ -936,6 +966,7 @@ void systemExtendOs(ObjModule* m) {
     defineNative(p, "exists", op_exists, 1, 1);
     defineNative(p, "isdir", op_isdir, 1, 1);
     defineNative(p, "isfile", op_isfile, 1, 1);
+    defineNative(p, "islink", op_islink, 1, 1);
     defineNative(p, "basename", op_basename, 1, 1);
     defineNative(p, "dirname", op_dirname, 1, 1);
     defineNative(p, "split", op_split, 1, 1);
