@@ -19,6 +19,7 @@ jobs:
             gui_smoke: "1"
             gui_runner: xvfb-run -a
             llvm_smoke: "1"
+            avr: "1"
           - name: Linux (no GUI)
             os: ubuntu-latest
             cmake_args: -DCOPPER_GUI=OFF
@@ -44,6 +45,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev xvfb
+
+      # the AVR compiler and simulator run the firmware test (tests/mcu_avr.cppr)
+      - name: Install the AVR toolchain
+        if: matrix.avr == '1'
+        run: sudo apt-get install -y gcc-avr avr-libc simavr
 
       # puts cl on PATH, so that copper build --native uses MSVC as well
       - name: Set up the MSVC environment

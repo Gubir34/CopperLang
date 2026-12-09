@@ -46,6 +46,7 @@ copper                         # interactive REPL
 copper script.cppr [args...]   # run a script
 copper check script.cppr       # syntax check only
 copper build script.cppr       # standalone executable (see below)
+copper build --target avr sketch.cppr   # firmware for a microcontroller (see Microcontrollers)
 copper install user/repo       # install a package (see Packages)
 ```
 
@@ -144,6 +145,7 @@ follow their Python namesakes:
 | time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
 | binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
+| boards | `board` (Arduino-style API, simulated on a PC), `mcu` (the compiler; see Microcontrollers) |
 | network | `http` (requests-style client), `web` (Flask-style server), `socket`, `select` (see Web APIs) |
 | AI | `llm` (Claude and OpenAI-compatible models, tools, streaming), `tensor`, `nn` (see the sections below) |
 | other | `uuid`, `logging` |
@@ -384,6 +386,55 @@ with serial.Serial(port, 115200, timeout=1) as board:
   poly, ...)` for any other, `checksum8`, `xor8`, `nmea_checksum`, COBS `cobs_encode`/`cobs_decode`;
   `binascii`: `crc32`, `crc_hqx`, `hexlify`, `unhexlify`.
 
+## Microcontrollers: CopperLang on the board
+
+A sketch written for the `board` module runs on a PC, with the board simulated, and
+`copper build --target` compiles it to C for the board itself: AVR boards (Arduino Uno and
+Nano, ATmega328P) through avr-gcc, ESP32 through ESP-IDF, or `--target host` to run the
+compiled program on this computer.
+
+```python
+from board import *
+
+THRESHOLD = 600
+
+def setup():
+    pin_mode(LED_BUILTIN, OUTPUT)
+    serial_begin(9600)
+
+def loop():
+    level = analog_read(A0)
+    digital_write(LED_BUILTIN, HIGH if level > THRESHOLD else LOW)
+    print(f"light: {level:4d} ({level * 100 // 1023}%)")
+    delay(500)
+
+run(setup, loop)        # on a PC: simulated (board.set_analog(A0, 700) changes the input)
+```
+
+```sh
+copper light.cppr                                                  # simulate it here
+copper build --target avr light.cppr --flash --port /dev/ttyUSB0   # 1.6 KB of flash
+copper build --target esp32 light.cppr                             # an ESP-IDF project
+```
+
+* The subset: `int` and `float` (32-bit), `bool`, string literals, lists of numbers with a
+  fixed size (`[0] * 8`, `[1.5, 2.5]`), functions whose types come from annotations, default
+  values, assignments and calls, `if`/`elif`/`else`, `while`, `for` over `range()` or a list,
+  `global`, `print` with f-strings and format specs, `math`, and `min`, `max`, `sum`, `abs`,
+  `round`, `len`, `int`, `float`. `//`, `%` and `round` follow Python's rules, and the compiled
+  program prints what the simulation prints. Classes, dicts, building strings and exceptions
+  are outside the subset; the compiler says so, with the line.
+* `board`: `pin_mode`, `digital_write`, `digital_read`, `analog_read`, `analog_write` (PWM),
+  `delay`, `delay_us`, `millis`, `micros`, `serial_begin`, `serial_available`, `serial_read`,
+  `tone`, `random_int`, `map_range`, `clamp`, `stop`, and `HIGH`, `LOW`, `INPUT`, `OUTPUT`,
+  `INPUT_PULLUP`, `LED_BUILTIN`, `A0` to `A5`. In the simulation, `set_input`, `set_analog`,
+  `feed_serial`, `pin` and `trace` drive the inputs and show the outputs.
+* AVR builds need avr-gcc and avr-libc (`apt install gcc-avr avr-libc`, `brew install avr-gcc`,
+  or the copy in the Arduino IDE) and avrdude for `--flash`; `print` sends through an
+  interrupt-driven buffer, so it does not stall the sketch. ESP32 builds need ESP-IDF 5.
+* A neural network trained with `nn` runs on the board through `nn.to_c(model)` (see tensor
+  and nn).
+
 ## ffi: C libraries
 
 `ffi` calls functions in shared libraries (`.so`, `.dll`, `.dylib`) directly, with no
@@ -581,7 +632,7 @@ examples/       demo programs
 
 * Done: interpreter, REPL, standard library, packages, ffi, the python bridge, tui, gui,
   web APIs, serial ports, `llm`, `tensor` and `nn`, `copper build` (bytecode bundles, and
-  native code through the system C compiler or LLVM).
+  native code through the system C compiler or LLVM), and firmware for AVR and ESP32 boards.
 * Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License
