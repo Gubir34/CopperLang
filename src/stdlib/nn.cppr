@@ -1,0 +1,1115 @@
+# nn: neural networks on top of the tensor module: automatic differentiation (Var), layers,
+# losses, optimizers, mini-batches, saving, and C code generation for microcontrollers.
+#
+#     import tensor as T, nn
+#     model = nn.Sequential(nn.Linear(2, 16), nn.ReLU(), nn.Linear(16, 1))
+#     opt = nn.Adam(model.parameters(), lr=0.01)
+#     for epoch in range(200):
+#         loss = nn.mse_loss(model(X), y)
+#         opt.zero_grad()
+#         loss.backward()
+#         opt.step()
+#
+# Linear layers keep their weight as (in_features, out_features): y = x @ weight + bias.
+
+import math as _math
+import tensor as T
+
+_grad_enabled = [true]
+
+
+class no_grad:
+    """with nn.no_grad(): operations inside record nothing (faster inference, no memory kept)"""
+
+    def __enter__(self):
+        self.prev = _grad_enabled[0]
+        _grad_enabled[0] = false
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        _grad_enabled[0] = self.prev
+        return false
+
+
+def _data(x):
+    if isinstance(x, Var):
+        return x.data
+    if isinstance(x, T.Tensor):
+        return x
+    return T.tensor(x)
+
+
+def _var(x):
+    return x if isinstance(x, Var) else Var(x)
+
+
+def _make(data, parents, backward, op):
+    """The result of an operation: it records its parents only when one of them needs gradients."""
+    if _grad_enabled[0]:
+        for p in parents:
+            if p.requires_grad:
+                return Var(data, true, parents, backward, op)
+    return Var(data)
+
+
+def _unbroadcast(g, shape):
+    return g if g.shape == shape else T.sum_to(g, shape)
+
+
+def _axes(axis, ndim):
+    if axis is nil:
+        return list(range(ndim))
+    if isinstance(axis, int):
+        axis = [axis]
+    return sorted([a % ndim for a in axis])
+
+
+def _expand_back(g, shape, axis, keepdims):
+    """g (a reduction's gradient) broadcast back to the input's shape"""
+    if not keepdims:
+        if axis is nil:
+            g = g.reshape([1] * len(shape)) if len(shape) else g
+        else:
+            for a in _axes(axis, len(shape)):
+                g = g.unsqueeze(a)
+    return g.broadcast_to(shape) if g.shape != shape else g
+
+
+def _topo(root):
+    """The graph below root, every node after its parents (iterative: deep graphs are fine)."""
+    order = []
+    seen = set()
+    stack = [(root, false)]
+    while stack:
+        v, done = stack.pop()
+        if done:
+            order.append(v)
+            continue
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
+        stack.append((v, true))
+        for p in v._parents:
+            if p.requires_grad and id(p) not in seen:
+                stack.append((p, false))
+    return order
+
+
+class Var:
+    """A tensor that records the operations made with it: backward() then fills .grad of every
+    Var with requires_grad=true that the result depends on (gradients add up until zeroed)."""
+
+    def __init__(self, data, requires_grad=false, _parents=(), _backward=nil, _op=""):
+        self.data = data if isinstance(data, T.Tensor) else T.tensor(data)
+        self.requires_grad = requires_grad
+        self.grad = nil
+        self._parents = _parents
+        self._backward = _backward
+        self._op = _op
+
+    @property
+    def shape(self):
+        return self.data.shape
+
+    @property
+    def ndim(self):
+        return self.data.ndim
+
+    @property
+    def size(self):
+        return self.data.size
+
+    @property
+    def T(self):
+        return transpose(self)
+
+    def item(self):
+        return self.data.item()
+
+    def tolist(self):
+        return self.data.tolist()
+
+    def detach(self):
+        return Var(self.data)
+
+    def __float__(self):
+        return float(self.data)
+
+    def __len__(self):
+        return len(self.data)
+
+    def __repr__(self):
+        r = "Var(" + repr(self.data)
+        if self._op:
+            r += ", op=" + self._op
+        elif self.requires_grad:
+            r += ", requires_grad=true"
+        return r + ")"
+
+    def backward(self, grad=nil):
+        if grad is nil:
+            if self.data.size != 1:
+                raise ValueError("backward() without a gradient needs a result with one element (a loss)")
+            grad = T.ones_like(self.data)
+        else:
+            grad = _data(grad)
+        grads = {id(self): grad}
+        order = _topo(self)
+        for i in range(len(order) - 1, -1, -1):
+            v = order[i]
+            g = grads.pop(id(v), nil)
+            if g is nil:
+                continue
+            if v._backward is nil:
+                if v.requires_grad:
+                    v.grad = g if v.grad is nil else v.grad + g
+                continue
+            for p, pg in zip(v._parents, v._backward(g)):
+                if pg is nil or not p.requires_grad:
+                    continue
+                k = id(p)
+                prev = grads.get(k)
+                grads[k] = pg if prev is nil else prev + pg
+
+    def __add__(self, other):
+        return add(self, other)
+
+    def __radd__(self, other):
+        return add(other, self)
+
+    def __sub__(self, other):
+        return sub(self, other)
+
+    def __rsub__(self, other):
+        return sub(other, self)
+
+    def __mul__(self, other):
+        return mul(self, other)
+
+    def __rmul__(self, other):
+        return mul(other, self)
+
+    def __truediv__(self, other):
+        return div(self, other)
+
+    def __rtruediv__(self, other):
+        return div(other, self)
+
+    def __pow__(self, other):
+        return power(self, other)
+
+    def __neg__(self):
+        return neg(self)
+
+    def __matmul__(self, other):
+        return matmul(self, other)
+
+    def __rmatmul__(self, other):
+        return matmul(other, self)
+
+    def __getitem__(self, index):
+        return getitem(self, index)
+
+    def __lt__(self, other):
+        return self.data < _data(other)
+
+    def __le__(self, other):
+        return self.data <= _data(other)
+
+    def __gt__(self, other):
+        return self.data > _data(other)
+
+    def __ge__(self, other):
+        return self.data >= _data(other)
+
+    def sum(self, axis=nil, keepdims=false):
+        return sum(self, axis, keepdims)
+
+    def mean(self, axis=nil, keepdims=false):
+        return mean(self, axis, keepdims)
+
+    def max(self, axis=nil, keepdims=false):
+        return max(self, axis, keepdims)
+
+    def argmax(self, axis=nil):
+        return self.data.argmax(axis)
+
+    def reshape(self, *shape):
+        return reshape(self, *shape)
+
+    def view(self, *shape):
+        return reshape(self, *shape)
+
+    def flatten(self):
+        return reshape(self, -1)
+
+    def transpose(self, *axes):
+        return transpose(self, *axes)
+
+    def unsqueeze(self, axis):
+        return reshape(self, self.data.unsqueeze(axis).shape)
+
+    def squeeze(self, axis=nil):
+        return reshape(self, self.data.squeeze(axis).shape)
+
+    def exp(self):
+        return exp(self)
+
+    def log(self):
+        return log(self)
+
+    def log1p(self):
+        return log1p(self)
+
+    def sqrt(self):
+        return sqrt(self)
+
+    def abs(self):
+        return abs_(self)
+
+    def tanh(self):
+        return tanh(self)
+
+    def sigmoid(self):
+        return sigmoid(self)
+
+    def relu(self):
+        return relu(self)
+
+    def leaky_relu(self, slope=0.01):
+        return leaky_relu(self, slope)
+
+    def gelu(self):
+        return gelu(self)
+
+    def sin(self):
+        return sin(self)
+
+    def cos(self):
+        return cos(self)
+
+    def clip(self, lo=nil, hi=nil):
+        return clip(self, lo, hi)
+
+    def softmax(self, axis=-1):
+        return softmax(self, axis)
+
+    def log_softmax(self, axis=-1):
+        return log_softmax(self, axis)
+
+
+def param(data):
+    """A Var with requires_grad=true (a trainable parameter)."""
+    return Var(_data(data).copy() if isinstance(data, T.Tensor) else data, true)
+
+
+# ---------------------------------------------------------------- operations
+
+def add(a, b):
+    a, b = _var(a), _var(b)
+    return _make(a.data + b.data, (a, b),
+                 lambda g: [_unbroadcast(g, a.data.shape), _unbroadcast(g, b.data.shape)], "add")
+
+
+def sub(a, b):
+    a, b = _var(a), _var(b)
+    return _make(a.data - b.data, (a, b),
+                 lambda g: [_unbroadcast(g, a.data.shape), _unbroadcast(-g, b.data.shape)], "sub")
+
+
+def mul(a, b):
+    a, b = _var(a), _var(b)
+    return _make(a.data * b.data, (a, b),
+                 lambda g: [_unbroadcast(g * b.data, a.data.shape), _unbroadcast(g * a.data, b.data.shape)], "mul")
+
+
+def div(a, b):
+    a, b = _var(a), _var(b)
+
+    def back(g):
+        ga = g / b.data
+        return [_unbroadcast(ga, a.data.shape), _unbroadcast(-ga * a.data / b.data, b.data.shape)]
+    return _make(a.data / b.data, (a, b), back, "div")
+
+
+def neg(a):
+    a = _var(a)
+    return _make(-a.data, (a,), lambda g: [-g], "neg")
+
+
+def power(a, p):
+    a = _var(a)
+    if isinstance(p, Var):
+        out = a.data ** p.data
+
+        def back_v(g):
+            return [_unbroadcast(g * p.data * a.data ** (p.data - 1), a.data.shape),
+                    _unbroadcast(g * out * a.data.log(), p.data.shape)]
+        return _make(out, (a, p), back_v, "pow")
+    return _make(a.data ** p, (a,), lambda g: [g * p * a.data ** (p - 1)], "pow")
+
+
+def _matmul_back(A, B, g):
+    if A.ndim == 1 and B.ndim == 1:
+        return g * B, g * A
+    a1 = A.unsqueeze(0) if A.ndim == 1 else A
+    b1 = B.unsqueeze(1) if B.ndim == 1 else B
+    g1 = g.unsqueeze(-2) if A.ndim == 1 else g
+    g1 = g1.unsqueeze(-1) if B.ndim == 1 else g1
+    ga = T.sum_to(g1 @ b1.swapaxes(-1, -2), a1.shape)
+    gb = T.sum_to(a1.swapaxes(-1, -2) @ g1, b1.shape)
+    return ga.reshape(A.shape), gb.reshape(B.shape)
+
+
+def matmul(a, b):
+    a, b = _var(a), _var(b)
+    return _make(a.data @ b.data, (a, b), lambda g: list(_matmul_back(a.data, b.data, g)), "matmul")
+
+
+def sum(a, axis=nil, keepdims=false):
+    a = _var(a)
+    return _make(a.data.sum(axis, keepdims), (a,), lambda g: [_expand_back(g, a.data.shape, axis, keepdims)], "sum")
+
+
+def mean(a, axis=nil, keepdims=false):
+    a = _var(a)
+    count = 1
+    for ax in _axes(axis, a.data.ndim):
+        count *= a.data.shape[ax]
+    return _make(a.data.mean(axis, keepdims), (a,),
+                 lambda g: [_expand_back(g, a.data.shape, axis, keepdims) / count], "mean")
+
+
+def max(a, axis=nil, keepdims=false):
+    a = _var(a)
+    m = a.data.max(axis, true)
+    mask = a.data == m
+    mask = mask / mask.sum(axis, true)   # ties share the gradient
+    out = m if keepdims else (m.reshape([]) if axis is nil else a.data.max(axis, false))
+    return _make(out, (a,), lambda g: [_expand_back(g, a.data.shape, axis, keepdims) * mask], "max")
+
+
+def reshape(a, *shape):
+    a = _var(a)
+    return _make(a.data.reshape(*shape), (a,), lambda g: [g.reshape(a.data.shape)], "reshape")
+
+
+def transpose(a, *axes):
+    a = _var(a)
+    n = a.data.ndim
+    perm = list(axes) if axes else list(range(n - 1, -1, -1))
+    if len(perm) == 1 and isinstance(perm[0], (list, tuple)):
+        perm = list(perm[0])
+    perm = [p % n for p in perm]
+    inverse = [0] * n
+    for i, p in enumerate(perm):
+        inverse[p] = i
+    return _make(a.data.transpose(*perm), (a,), lambda g: [g.transpose(*inverse)], "transpose")
+
+
+def getitem(a, index):
+    a = _var(a)
+    out = a.data[index]
+    if not isinstance(out, T.Tensor):
+        out = T.tensor(out)
+
+    def back(g):
+        z = T.zeros(a.data.shape)
+        parts = index if isinstance(index, tuple) else (index,)
+        fancy = false
+        for p in parts:
+            if isinstance(p, list) or isinstance(p, T.Tensor):
+                fancy = true
+        if not fancy:
+            z[index] = g
+        else:
+            # repeated indices must add up: one position at a time along the first fancy axis
+            idx = parts[0]
+            rest = parts[1:]
+            for k, i in enumerate(idx.tolist() if isinstance(idx, T.Tensor) else idx):
+                where = (int(i),) + rest
+                z[where] = z[where] + g[k]
+        return [z]
+    return _make(out, (a,), back, "getitem")
+
+
+def _unary(a, fwd, grad_fn, op):
+    a = _var(a)
+    out = fwd(a.data)
+    return _make(out, (a,), lambda g: [grad_fn(g, a.data, out)], op)
+
+
+def exp(a):
+    return _unary(a, lambda x: x.exp(), lambda g, x, y: g * y, "exp")
+
+
+def log(a):
+    return _unary(a, lambda x: x.log(), lambda g, x, y: g / x, "log")
+
+
+def log1p(a):
+    return _unary(a, lambda x: x.log1p(), lambda g, x, y: g / (x + 1), "log1p")
+
+
+def sqrt(a):
+    return _unary(a, lambda x: x.sqrt(), lambda g, x, y: g * 0.5 / y, "sqrt")
+
+
+def abs_(a):
+    return _unary(a, lambda x: x.abs(), lambda g, x, y: g * x.sign(), "abs")
+
+
+def tanh(a):
+    return _unary(a, lambda x: x.tanh(), lambda g, x, y: g * (1 - y * y), "tanh")
+
+
+def sigmoid(a):
+    return _unary(a, lambda x: x.sigmoid(), lambda g, x, y: g * y * (1 - y), "sigmoid")
+
+
+def relu(a):
+    return _unary(a, lambda x: x.relu(), lambda g, x, y: g * (x > 0), "relu")
+
+
+def leaky_relu(a, slope=0.01):
+    return _unary(a, lambda x: x.leaky_relu(slope), lambda g, x, y: g * T.where(x > 0, 1.0, slope), "leaky_relu")
+
+
+def _gelu_grad(g, x, y):
+    c = 0.7978845608
+    u = c * (x + 0.044715 * x * x * x)
+    t = u.tanh()
+    return g * (0.5 * (1 + t) + 0.5 * x * (1 - t * t) * c * (1 + 3 * 0.044715 * x * x))
+
+
+def gelu(a):
+    return _unary(a, lambda x: x.gelu(), _gelu_grad, "gelu")
+
+
+def sin(a):
+    return _unary(a, lambda x: x.sin(), lambda g, x, y: g * x.cos(), "sin")
+
+
+def cos(a):
+    return _unary(a, lambda x: x.cos(), lambda g, x, y: -g * x.sin(), "cos")
+
+
+def clip(a, lo=nil, hi=nil):
+    def grad(g, x, y):
+        m = T.ones_like(x)
+        if lo is not nil:
+            m = m * (x >= lo)
+        if hi is not nil:
+            m = m * (x <= hi)
+        return g * m
+    return _unary(a, lambda x: x.clip(lo, hi), grad, "clip")
+
+
+def softmax(a, axis=-1):
+    a = _var(a)
+    s = T.softmax(a.data, axis)
+    return _make(s, (a,), lambda g: [s * (g - (g * s).sum(axis, true))], "softmax")
+
+
+def log_softmax(a, axis=-1):
+    a = _var(a)
+    out = T.log_softmax(a.data, axis)
+    return _make(out, (a,), lambda g: [g - out.exp() * g.sum(axis, true)], "log_softmax")
+
+
+def concatenate(items, axis=0):
+    items = [_var(v) for v in items]
+    out = T.concatenate([v.data for v in items], axis)
+    ax = axis % out.ndim
+
+    def back(g):
+        grads = []
+        start = 0
+        for v in items:
+            n = v.data.shape[ax]
+            grads.append(g[(slice(nil),) * ax + (slice(start, start + n),)])
+            start += n
+        return grads
+    return _make(out, tuple(items), back, "concatenate")
+
+
+def stack(items, axis=0):
+    items = [_var(v) for v in items]
+    out = T.stack([v.data for v in items], axis)
+    ax = axis % out.ndim
+    return _make(out, tuple(items), lambda g: [g[(slice(nil),) * ax + (i,)] for i in range(len(items))], "stack")
+
+
+def conv2d(x, weight, bias=nil, stride=1, padding=0):
+    """x (N, C, H, W), weight (O, C, KH, KW), bias (O,) -> (N, O, H', W')"""
+    x, weight = _var(x), _var(weight)
+    parents = (x, weight) if bias is nil else (x, weight, _var(bias))
+    out = T.conv2d(x.data, weight.data, nil if bias is nil else _data(bias), stride, padding)
+
+    def back(g):
+        dx, dw, db = T.conv2d_backward(x.data, weight.data, g, stride, padding)
+        return [dx, dw, db]
+    return _make(out, parents, back, "conv2d")
+
+
+def max_pool2d(x, kernel=2, stride=nil):
+    x = _var(x)
+    stride = stride or kernel
+    out = T.max_pool2d(x.data, kernel, stride)
+    return _make(out, (x,), lambda g: [T.max_pool2d_backward(x.data, g, kernel, stride)], "max_pool2d")
+
+
+def dropout(x, p=0.5, training=true):
+    """Zeroes a fraction p of the values while training (and scales the rest by 1 / (1 - p))."""
+    if not training or p == 0:
+        return _var(x)
+    x = _var(x)
+    keep = (T.rand(x.data.shape) >= p) / (1 - p)
+    return _make(x.data * keep, (x,), lambda g: [g * keep], "dropout")
+
+
+# ---------------------------------------------------------------- losses
+
+def one_hot(labels, classes):
+    """(N, classes) with a 1 at each label (labels: a list of ints or a 1-D tensor)."""
+    labels = labels.tolist() if isinstance(labels, T.Tensor) else list(labels)
+    z = T.zeros(len(labels), classes)
+    for i, c in enumerate(labels):
+        z[i, int(c)] = 1
+    return z
+
+
+def mse_loss(pred, target):
+    d = sub(pred, target)
+    return mean(mul(d, d))
+
+
+def l1_loss(pred, target):
+    return mean(abs_(sub(pred, target)))
+
+
+def cross_entropy(logits, labels):
+    """Softmax cross-entropy: logits (N, C); labels are class indices (a list or tensor of N
+    ints) or a (N, C) tensor of target probabilities."""
+    logits = _var(logits)
+    n = logits.data.shape[0]
+    target = labels.data if isinstance(labels, Var) else labels
+    if not (isinstance(target, T.Tensor) and target.shape == logits.data.shape):
+        target = one_hot(target, logits.data.shape[-1])
+    return neg(sum(mul(log_softmax(logits, -1), target)) / n)
+
+
+def binary_cross_entropy(prob, target, eps=1e-7):
+    p = clip(prob, eps, 1 - eps)
+    t = _var(target)
+    return neg(mean(add(mul(t, log(p)), mul(sub(1, t), log(sub(1, p))))))
+
+
+def bce_with_logits(logits, target):
+    """Binary cross-entropy on logits (stable: no sigmoid of large values)."""
+    x, t = _var(logits), _var(target)
+    return mean(add(sub(relu(x), mul(x, t)), log1p(exp(neg(abs_(x))))))
+
+
+def accuracy(logits, labels):
+    """The fraction of rows whose largest logit is at the label."""
+    pred = _data(logits).argmax(axis=-1)
+    labels = labels if isinstance(labels, T.Tensor) else T.tensor(labels)
+    return (pred == labels).sum().item() / pred.size
+
+
+# ---------------------------------------------------------------- modules
+
+class Module:
+    """Base of layers and models: forward(), parameters(), train()/eval(), save()/load()."""
+
+    training = true
+
+    def forward(self, *args):
+        raise NotImplementedError(type(self) + " has no forward()")
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    def children(self):
+        out = []
+        for name, value in vars(self).items():
+            if isinstance(value, Module):
+                out.append((name, value))
+            elif isinstance(value, list) or isinstance(value, tuple):
+                for i, item in enumerate(value):
+                    if isinstance(item, Module):
+                        out.append((name + "." + str(i), item))
+        return out
+
+    def named_parameters(self, prefix=""):
+        out = []
+        for name, value in vars(self).items():
+            if isinstance(value, Var) and value.requires_grad:
+                out.append((prefix + name, value))
+            elif isinstance(value, list) or isinstance(value, tuple):
+                for i, item in enumerate(value):
+                    if isinstance(item, Var) and item.requires_grad:
+                        out.append((prefix + name + "." + str(i), item))
+        for name, child in self.children():
+            out.extend(child.named_parameters(prefix + name + "."))
+        return out
+
+    def parameters(self):
+        return [p for name, p in self.named_parameters()]
+
+    def num_parameters(self):
+        n = 0
+        for p in self.parameters():
+            n += p.data.size
+        return n
+
+    def train(self, mode=true):
+        self.training = mode
+        for name, child in self.children():
+            child.train(mode)
+        return self
+
+    def eval(self):
+        return self.train(false)
+
+    def zero_grad(self):
+        for p in self.parameters():
+            p.grad = nil
+
+    def state_dict(self):
+        state = {}
+        for name, p in self.named_parameters():
+            state[name] = p.data
+        return state
+
+    def load_state_dict(self, state):
+        for name, p in self.named_parameters():
+            if name not in state:
+                raise KeyError("the saved state has no " + name)
+            if state[name].shape != p.data.shape:
+                raise ValueError(name + " has shape " + str(state[name].shape) + ", the model wants " +
+                                 str(p.data.shape))
+            p.data.copy_(state[name])
+        return self
+
+    def save(self, path):
+        T.save(path, self.state_dict())
+
+    def load(self, path):
+        return self.load_state_dict(T.load(path))
+
+    def __repr__(self):
+        kids = self.children()
+        if not kids:
+            return type(self) + "(" + self._extra() + ")"
+        lines = [type(self) + "("]
+        for name, child in kids:
+            lines.append("  (" + name + "): " + repr(child).replace("\n", "\n  "))
+        return "\n".join(lines) + "\n)"
+
+    def _extra(self):
+        return ""
+
+
+def _uniform(shape, bound):
+    return T.rand(shape) * (2 * bound) - bound
+
+
+class Linear(Module):
+    """y = x @ weight + bias, weight (in_features, out_features)."""
+
+    def __init__(self, in_features, out_features, bias=true):
+        bound = 1 / _math.sqrt(in_features)
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = Var(_uniform((in_features, out_features), bound), true)
+        self.bias = Var(_uniform((out_features,), bound), true) if bias else nil
+
+    def forward(self, x):
+        y = matmul(x, self.weight)
+        return add(y, self.bias) if self.bias is not nil else y
+
+    def _extra(self):
+        return str(self.in_features) + ", " + str(self.out_features)
+
+
+class Conv2d(Module):
+    """2-D convolution over (N, C, H, W) inputs."""
+
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, bias=true):
+        bound = 1 / _math.sqrt(in_channels * kernel_size * kernel_size)
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.stride = stride
+        self.padding = padding
+        self.weight = Var(_uniform((out_channels, in_channels, kernel_size, kernel_size), bound), true)
+        self.bias = Var(_uniform((out_channels,), bound), true) if bias else nil
+
+    def forward(self, x):
+        return conv2d(x, self.weight, self.bias, self.stride, self.padding)
+
+    def _extra(self):
+        return (str(self.in_channels) + ", " + str(self.out_channels) + ", kernel_size=" + str(self.kernel_size) +
+                ", stride=" + str(self.stride) + ", padding=" + str(self.padding))
+
+
+class MaxPool2d(Module):
+    def __init__(self, kernel_size=2, stride=nil):
+        self.kernel_size = kernel_size
+        self.stride = stride or kernel_size
+
+    def forward(self, x):
+        return max_pool2d(x, self.kernel_size, self.stride)
+
+    def _extra(self):
+        return str(self.kernel_size)
+
+
+class Embedding(Module):
+    """Rows of a (num_embeddings, dim) table for integer ids (any shape of ids)."""
+
+    def __init__(self, num_embeddings, dim):
+        self.num_embeddings = num_embeddings
+        self.dim = dim
+        self.weight = Var(T.randn(num_embeddings, dim), true)
+
+    def forward(self, ids):
+        data = ids.data if isinstance(ids, Var) else ids
+        data = data if isinstance(data, T.Tensor) else T.tensor(data)
+        flat = one_hot(data.reshape(-1), self.num_embeddings)
+        return reshape(matmul(flat, self.weight), *(list(data.shape) + [self.dim]))
+
+    def _extra(self):
+        return str(self.num_embeddings) + ", " + str(self.dim)
+
+
+class LayerNorm(Module):
+    """Normalizes the last dimension, then scales and shifts it."""
+
+    def __init__(self, dim, eps=1e-5):
+        self.dim = dim
+        self.eps = eps
+        self.weight = Var(T.ones(dim), true)
+        self.bias = Var(T.zeros(dim), true)
+
+    def forward(self, x):
+        mu = mean(x, -1, true)
+        d = sub(x, mu)
+        var = mean(mul(d, d), -1, true)
+        return add(mul(div(d, sqrt(add(var, self.eps))), self.weight), self.bias)
+
+    def _extra(self):
+        return str(self.dim)
+
+
+class ReLU(Module):
+    def forward(self, x):
+        return relu(x)
+
+
+class LeakyReLU(Module):
+    def __init__(self, slope=0.01):
+        self.slope = slope
+
+    def forward(self, x):
+        return leaky_relu(x, self.slope)
+
+
+class Sigmoid(Module):
+    def forward(self, x):
+        return sigmoid(x)
+
+
+class Tanh(Module):
+    def forward(self, x):
+        return tanh(x)
+
+
+class GELU(Module):
+    def forward(self, x):
+        return gelu(x)
+
+
+class Softmax(Module):
+    def __init__(self, axis=-1):
+        self.axis = axis
+
+    def forward(self, x):
+        return softmax(x, self.axis)
+
+
+class LogSoftmax(Module):
+    def __init__(self, axis=-1):
+        self.axis = axis
+
+    def forward(self, x):
+        return log_softmax(x, self.axis)
+
+
+class Flatten(Module):
+    """(N, ...) -> (N, everything else)"""
+
+    def forward(self, x):
+        x = _var(x)
+        return reshape(x, x.data.shape[0], -1)
+
+
+class Dropout(Module):
+    def __init__(self, p=0.5):
+        self.p = p
+
+    def forward(self, x):
+        return dropout(x, self.p, self.training)
+
+    def _extra(self):
+        return "p=" + str(self.p)
+
+
+class Identity(Module):
+    def forward(self, x):
+        return _var(x)
+
+
+class Sequential(Module):
+    """Layers applied one after another."""
+
+    def __init__(self, *layers):
+        self.layers = list(layers)
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+    def append(self, layer):
+        self.layers.append(layer)
+        return self
+
+    def __getitem__(self, i):
+        return self.layers[i]
+
+    def __len__(self):
+        return len(self.layers)
+
+    def children(self):
+        return [(str(i), layer) for i, layer in enumerate(self.layers)]
+
+
+# ---------------------------------------------------------------- optimizers
+
+class Optimizer:
+    def __init__(self, params, lr):
+        self.params = list(params)
+        self.lr = lr
+
+    def zero_grad(self):
+        for p in self.params:
+            p.grad = nil
+
+
+class SGD(Optimizer):
+    """Stochastic gradient descent, with optional momentum and weight decay."""
+
+    def __init__(self, params, lr=0.01, momentum=0.0, weight_decay=0.0):
+        super().__init__(params, lr)
+        self.momentum = momentum
+        self.weight_decay = weight_decay
+        self.buffers = [nil] * len(self.params)
+
+    def step(self):
+        for i, p in enumerate(self.params):
+            if p.grad is nil:
+                continue
+            g = p.grad
+            if self.weight_decay:
+                g = g + p.data * self.weight_decay
+            if self.momentum:
+                buf = self.buffers[i]
+                if buf is nil:
+                    buf = g.copy()
+                    self.buffers[i] = buf
+                else:
+                    buf.mul_(self.momentum).add_(g)
+                g = buf
+            p.data.add_(g, alpha=-self.lr)
+
+
+class Adam(Optimizer):
+    """Adam; weight_decay adds to the gradient (AdamW applies it to the weights instead)."""
+
+    def __init__(self, params, lr=0.001, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0):
+        super().__init__(params, lr)
+        self.b1, self.b2 = betas[0], betas[1]
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self.m = [nil] * len(self.params)
+        self.v = [nil] * len(self.params)
+        self.t = 0
+
+    def _decay(self, p, g):
+        return g + p.data * self.weight_decay if self.weight_decay else g
+
+    def step(self):
+        self.t += 1
+        c1 = 1 - self.b1 ** self.t
+        c2 = 1 - self.b2 ** self.t
+        for i, p in enumerate(self.params):
+            if p.grad is nil:
+                continue
+            g = self._decay(p, p.grad)
+            if self.m[i] is nil:
+                self.m[i] = T.zeros_like(p.data)
+                self.v[i] = T.zeros_like(p.data)
+            m = self.m[i].mul_(self.b1).add_(g, alpha=1 - self.b1)
+            v = self.v[i].mul_(self.b2).add_(g * g, alpha=1 - self.b2)
+            p.data.add_((m / c1) / ((v / c2).sqrt() + self.eps), alpha=-self.lr)
+
+
+class AdamW(Adam):
+    def __init__(self, params, lr=0.001, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01):
+        super().__init__(params, lr, betas, eps, weight_decay)
+
+    def _decay(self, p, g):
+        if self.weight_decay:
+            p.data.mul_(1 - self.lr * self.weight_decay)
+        return g
+
+
+def clip_grad_norm(params, max_norm):
+    """Scales the gradients down so that their total norm is at most max_norm; returns the norm."""
+    total = 0.0
+    params = [p for p in params if p.grad is not nil]
+    for p in params:
+        total += (p.grad * p.grad).sum().item()
+    norm = _math.sqrt(total)
+    if norm > max_norm:
+        scale = max_norm / (norm + 1e-6)
+        for p in params:
+            p.grad = p.grad * scale
+    return norm
+
+
+# ---------------------------------------------------------------- data
+
+class DataLoader:
+    """Mini-batches of (x, y) from a tensor (or list) of samples and their targets."""
+
+    def __init__(self, x, y=nil, batch_size=32, shuffle=true, drop_last=false):
+        self.x = x
+        self.y = y
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+
+    def _take(self, data, idx):
+        if isinstance(data, T.Tensor):
+            return data[idx]
+        return [data[i] for i in idx]
+
+    def __len__(self):
+        n = len(self.x)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        n = len(self.x)
+        order = T.permutation(n) if self.shuffle else list(range(n))
+        for start in range(0, n, self.batch_size):
+            idx = order[start:start + self.batch_size]
+            if self.drop_last and len(idx) < self.batch_size:
+                return
+            if self.y is nil:
+                yield self._take(self.x, idx)
+            else:
+                yield self._take(self.x, idx), self._take(self.y, idx)
+
+
+# ---------------------------------------------------------------- C code for microcontrollers
+
+def _c_float(v):
+    s = format(v, ".9g")
+    if "." not in s and "e" not in s:
+        s += ".0"
+    return s + "f"
+
+
+def _c_floats(t):
+    return ", ".join([_c_float(v) for v in t.flatten().tolist()])
+
+
+def to_c(model, name="model"):
+    """C source that runs a trained model without CopperLang: weights as const arrays (in flash
+    on AVR) and void <name>_forward(const float* input, float* output). The model is a
+    Sequential (or one layer) of Linear, ReLU, LeakyReLU, Sigmoid, Tanh, Softmax, Flatten,
+    Dropout and Identity layers; inputs are one sample of in_features floats."""
+    layers = model.layers if isinstance(model, Sequential) else [model]
+    width = 1
+    inputs = nil
+    for layer in layers:
+        if isinstance(layer, Linear):
+            if inputs is nil:
+                inputs = layer.in_features
+            width = width if width > layer.out_features else layer.out_features
+            width = width if width > layer.in_features else layer.in_features
+    if inputs is nil:
+        raise ValueError("to_c needs at least one Linear layer")
+    up = name.upper()
+    out = ["/* " + name + ": generated by CopperLang nn.to_c */", "#include <math.h>", "#include <string.h>", "",
+           "#ifdef __AVR__", "#include <avr/pgmspace.h>", "#define NN_CONST const PROGMEM",
+           "#define NN_READ(a) pgm_read_float(&(a))", "#else", "#define NN_CONST const", "#define NN_READ(a) (a)",
+           "#endif", ""]
+    body = []
+    size = inputs
+    k = 0
+    for layer in layers:
+        if isinstance(layer, Linear):
+            if layer.in_features != size:
+                raise ValueError("layer sizes do not line up: " + str(size) + " then " + str(layer.in_features))
+            w = name + "_w" + str(k)
+            out.append("static NN_CONST float " + w + "[" + str(layer.in_features * layer.out_features) + "] = {" +
+                       _c_floats(layer.weight.data) + "};")
+            bias = "0.0f"
+            if layer.bias is not nil:
+                b = name + "_b" + str(k)
+                out.append("static NN_CONST float " + b + "[" + str(layer.out_features) + "] = {" +
+                           _c_floats(layer.bias.data) + "};")
+                bias = "NN_READ(" + b + "[j])"
+            body.extend(["    /* linear " + str(layer.in_features) + " -> " + str(layer.out_features) + " */",
+                         "    for (int j = 0; j < " + str(layer.out_features) + "; j++) {",
+                         "        float s = " + bias + ";",
+                         "        for (int i = 0; i < " + str(layer.in_features) + "; i++) s += x[i] * NN_READ(" + w +
+                         "[i * " + str(layer.out_features) + " + j]);",
+                         "        y[j] = s;", "    }",
+                         "    t = x; x = y; y = t;"])
+            size = layer.out_features
+            k += 1
+        elif isinstance(layer, ReLU):
+            body.append("    for (int j = 0; j < " + str(size) + "; j++) if (x[j] < 0) x[j] = 0;")
+        elif isinstance(layer, LeakyReLU):
+            body.append("    for (int j = 0; j < " + str(size) + "; j++) if (x[j] < 0) x[j] *= " +
+                        _c_float(layer.slope) + ";")
+        elif isinstance(layer, Sigmoid):
+            body.append("    for (int j = 0; j < " + str(size) + "; j++) x[j] = 1.0f / (1.0f + expf(-x[j]));")
+        elif isinstance(layer, Tanh):
+            body.append("    for (int j = 0; j < " + str(size) + "; j++) x[j] = tanhf(x[j]);")
+        elif isinstance(layer, Softmax):
+            body.extend(["    { float m = x[0], s = 0;",
+                         "      for (int j = 1; j < " + str(size) + "; j++) if (x[j] > m) m = x[j];",
+                         "      for (int j = 0; j < " + str(size) + "; j++) { x[j] = expf(x[j] - m); s += x[j]; }",
+                         "      for (int j = 0; j < " + str(size) + "; j++) x[j] /= s; }"])
+        elif isinstance(layer, Flatten) or isinstance(layer, Dropout) or isinstance(layer, Identity):
+            pass
+        else:
+            raise ValueError("to_c cannot translate " + type(layer) + " layers")
+    out.extend(["", "#define " + up + "_INPUTS " + str(inputs), "#define " + up + "_OUTPUTS " + str(size), "",
+                "/* input: " + str(inputs) + " floats, output: " + str(size) + " floats */",
+                "void " + name + "_forward(const float* input, float* output) {",
+                "    static float b1[" + str(width) + "], b2[" + str(width) + "];",
+                "    float* x = b1;",
+                "    float* y = b2;",
+                "    float* t;",
+                "    memcpy(x, input, sizeof(float) * " + str(inputs) + ");"])
+    out.extend(body)
+    out.extend(["    memcpy(output, x, sizeof(float) * " + str(size) + ");", "}", ""])
+    return "\n".join(out)

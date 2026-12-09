@@ -948,4 +948,5 @@ void registerStdlib(void) {
     registerBinary();
     registerSerial();
     registerNet();
+    registerTensor();
 }

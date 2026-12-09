@@ -145,7 +145,7 @@ follow their Python namesakes:
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
 | binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
 | network | `http` (requests-style client), `web` (Flask-style server), `socket`, `select` (see Web APIs) |
-| AI | `llm` (Claude and OpenAI-compatible models, tools, streaming; see llm) |
+| AI | `llm` (Claude and OpenAI-compatible models, tools, streaming), `tensor`, `nn` (see the sections below) |
 | other | `uuid`, `logging` |
 | interfaces | `tui` (terminal UI), `gui` (native widgets), both described below |
 
@@ -311,6 +311,49 @@ print(local.ask("Hello!"), local.embed("vectors for search"))
 * Errors are `llm.AuthenticationError`, `RateLimitError`, `OverloadedError`, ... (all
   `llm.APIError`, with `.status`, `.type` and `.request_id`); 429 and 5xx answers are retried
   with backoff first.
+
+## tensor and nn: training models
+
+`tensor` is a numpy-style n-dimensional array of 32-bit floats written in C: broadcasting,
+`@`, reductions over axes, slicing and fancy indexing, reshaping, `conv2d`, `max_pool2d`,
+`softmax`, random numbers and `save`/`load`. `nn` adds automatic differentiation, layers,
+losses and optimizers on top of it, in the style of PyTorch.
+
+```python
+import tensor as T, nn
+
+X = T.rand(500, 2) * 2 - 1                         # points in a square
+labels = [int(x * y > 0) for x, y in X.tolist()]    # 1 in two of the quadrants
+
+model = nn.Sequential(nn.Linear(2, 16), nn.ReLU(), nn.Linear(16, 2))
+opt = nn.Adam(model.parameters(), lr=0.01)
+for epoch in range(50):
+    for xb, yb in nn.DataLoader(X, labels, batch_size=32):
+        loss = nn.cross_entropy(model(xb), yb)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+print(nn.accuracy(model(X), labels))                # 0.99 or so
+model.save("quadrants.bin")                         # model.load(...) reads it back
+```
+
+* `tensor`: `T.tensor(nested_lists)`, `zeros`, `ones`, `full`, `arange`, `linspace`, `eye`,
+  `rand`, `randn`, `randint`, `permutation`, `seed`; methods `sum`/`mean`/`max`/`min`/`argmax`
+  (`axis=`, `keepdims=`), `reshape`, `transpose`, `T`, `squeeze`, `unsqueeze`, `broadcast_to`,
+  `exp`, `log`, `sqrt`, `tanh`, `sigmoid`, `relu`, `gelu`, `clip`, `tolist`, `item`, in-place
+  `add_`, `mul_`, `fill_`, `copy_`; functions `concatenate`, `stack`, `where`, `maximum`,
+  `minimum`, `softmax`, `log_softmax`, `conv2d`, `max_pool2d`. Indexing gives a copy
+  (`t[1:, ::2]`, `t[:, 0]`, `t[[3, 1, 2]]`); a 512x512 matrix product takes about 16 ms.
+* `nn.Var` holds a tensor and records what is computed from it; `loss.backward()` fills the
+  `.grad` of every parameter. Layers: `Linear` (its weight is `(in, out)`), `Conv2d`,
+  `MaxPool2d`, `Embedding`, `LayerNorm`, `Dropout`, `Flatten`, `ReLU`, `LeakyReLU`, `GELU`,
+  `Sigmoid`, `Tanh`, `Softmax`, `Sequential`; your own models subclass `nn.Module` and define
+  `forward`. Losses: `mse_loss`, `l1_loss`, `cross_entropy`, `binary_cross_entropy`,
+  `bce_with_logits`. Optimizers: `SGD` (momentum, weight decay), `Adam`, `AdamW`, and
+  `clip_grad_norm`. `with nn.no_grad():` skips the bookkeeping for inference.
+* `nn.to_c(model, "net")` turns a trained `Sequential` of `Linear` layers and activations into
+  plain C, with the weights in flash on AVR: `net_forward(const float* in, float* out)` then
+  runs the model on an Arduino or an ESP32 (see Microcontrollers).
 
 ## Talking to boards: serial ports and binary data
 
@@ -537,8 +580,8 @@ examples/       demo programs
 ## Status
 
 * Done: interpreter, REPL, standard library, packages, ffi, the python bridge, tui, gui,
-  web APIs, serial ports, `llm`, `copper build` (bytecode bundles, and native code through
-  the system C compiler or LLVM).
+  web APIs, serial ports, `llm`, `tensor` and `nn`, `copper build` (bytecode bundles, and
+  native code through the system C compiler or LLVM).
 * Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License
