@@ -1615,7 +1615,9 @@ static Value listOf(const Tensor* t, int depth, int64_t* pos) {
     vm_pushRoot(OBJ_VAL(l));
     for (int64_t i = 0; i < t->shape[depth]; i++) {
         Value item = listOf(t, depth + 1, pos);
+        vm_pushRoot(item);   /* growing the list can collect */
         writeValueArray(&l->items, item);
+        vm_popRoot();
     }
     vm_popRoot();
     return OBJ_VAL(l);
