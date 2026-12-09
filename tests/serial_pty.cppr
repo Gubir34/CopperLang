@@ -1,0 +1,42 @@
+import sys
+if sys.platform == "win32":
+    print("SKIPPED: no pseudo-terminals on Windows")
+else:
+    import serial, struct, time
+    master, path = serial._pty()
+    print(path.startswith("/dev/"))
+    s = serial.Serial(path, 115200, timeout=0.5)
+    print(s.is_open, s.baudrate, s.timeout, repr(s).replace(path, "<pty>"))
+    s.write("ping\n")
+    print(master.read_until(10, nil))
+    master.write("pong\r\nsecond line\n")
+    print(s.read_line(), s.readline(), s.read_line() == "")
+    master.write(struct.pack("<HhB", 513, -2, 7))
+    time.sleep(0.05)
+    print(s.in_waiting, struct.unpack("<HhB", s.read(5)))
+    start = time.monotonic()
+    print(s.read(10), time.monotonic() - start >= 0.45)
+    s.timeout = 0.1
+    start = time.monotonic()
+    print(s.read(3), time.monotonic() - start < 3.0)
+    s.baudrate = 9600
+    print(s.baudrate)
+    master.write([1, 2, 3, 4, 5])
+    time.sleep(0.05)
+    s.reset_input_buffer()
+    print(s.read(5))
+    with serial.Serial(path, 9600, timeout=0.2) as s2:
+        master.write("ctx\n")
+        print(s2.read_line())
+    print(s2.is_open)
+    try:
+        serial.Serial("/dev/no-such-port-xyz", 9600)
+    except serial.SerialException as e:
+        print("SerialException:", str(e)[:40])
+    try:
+        serial.Serial(path, 12345)
+    except ValueError as e:
+        print("ValueError:", e)
+    print(type(serial.list_ports()), serial.find("no-such-board"))
+    s.close()
+    print(s.is_open)

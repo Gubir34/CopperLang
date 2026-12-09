@@ -1,0 +1,25 @@
+import struct, binascii, crc
+print(struct.calcsize("<hhf"), struct.calcsize("@bi"), struct.calcsize("=bi"), struct.calcsize(">qQd"), struct.calcsize("3s2xh"))
+print(struct.pack("<hHi", -2, 65535, -70000), struct.pack(">I", 0x01020304), struct.pack("<f", 1.5), struct.pack(">d", -2.25))
+print(struct.pack("<e", 1.0), struct.pack("<e", 65504.0), struct.pack("<e", 0.1), struct.pack("<?bB", true, -1, 255), struct.pack("<5s", "hi"), struct.pack("<3p", "hello"))
+print(struct.unpack("<hHi", [254, 255, 255, 255, 144, 238, 254, 255]), struct.unpack(">I", [1, 2, 3, 4]), struct.unpack("<f", struct.pack("<f", 0.1)))
+print(struct.unpack("<e", [102, 46]), struct.unpack("<3sb", [97, 98, 99, 251]), struct.unpack("<c?", [65, 2]), struct.unpack("<q", [255] * 8), struct.unpack("<Q", [1, 0, 0, 0, 0, 0, 0, 0]))
+print(struct.pack("@bi", 1, 2), struct.unpack("@bi", struct.pack("@bi", 1, 2)), struct.pack("!H", 513))
+buf = [0] * 8
+struct.pack_into("<hh", buf, 2, 7, -7)
+print(buf, struct.unpack_from("<h", buf, 4), struct.iter_unpack("<BB", [1, 2, 3, 4]))
+s = struct.Struct("<HB")
+print(s, s.size, s.pack(500, 7), s.unpack([244, 1, 7]))
+for bad in [lambda: struct.pack("<h", 40000), lambda: struct.pack("<hh", 1), lambda: struct.unpack("<i", [1, 2]), lambda: struct.calcsize("<n"), lambda: struct.pack("<B", -1)]:
+    try:
+        bad()
+    except struct.error as e:
+        print("struct.error:", e)
+print(binascii.crc32("hello world"), binascii.crc32([1, 2, 3]), binascii.crc32("world", binascii.crc32("hello ")), binascii.crc_hqx("123456789", 0))
+print(binascii.hexlify([1, 171, 255]), binascii.hexlify("AB", "-"), binascii.unhexlify("01abff"), binascii.unhexlify("de ad be ef"))
+d = "123456789"
+print(crc.crc8(d), crc.crc8_maxim(d), crc.crc16_ccitt(d), crc.crc16_xmodem(d), crc.crc16_modbus(d), crc.crc16_arc(d), crc.crc32(d), crc.crc32c(d))
+print(crc.crc(d, 5, 0x05, 0x1F, true, true, 0x1F), crc.crc(d, 64, 0x42F0E1EBA9EA3693, 0, false, false, 0), crc.checksum8("abc"), crc.xor8([1, 2, 4]))
+print(crc.nmea_checksum("$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47"))
+print(crc.cobs_encode([0x11, 0x22, 0x00, 0x33]), crc.cobs_encode([0]), crc.cobs_encode([]), crc.cobs_decode([3, 0x11, 0x22, 2, 0x33, 0]), crc.cobs_decode(crc.cobs_encode([i % 256 for i in range(600)])) == [i % 256 for i in range(600)])
+print(len(crc.cobs_encode(list(range(1, 256)))), crc.cobs_decode(crc.cobs_encode([0, 0, 1])))

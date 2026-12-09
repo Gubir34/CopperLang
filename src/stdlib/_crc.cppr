@@ -1,0 +1,75 @@
+# the parts of crc written in CopperLang (run inside the crc module)
+# Parameters follow the CRC catalogue: width, poly, init, refin, refout, xorout.
+
+
+def crc(data, width, poly, init=0, refin=false, refout=false, xorout=0):
+    """Any CRC up to 64 bits wide."""
+    return _compute(data, width, poly, init, refin, refout, xorout)
+
+
+def crc8(data):
+    """CRC-8 (SMBus): poly 0x07."""
+    return _compute(data, 8, 0x07, 0, false, false, 0)
+
+
+def crc8_maxim(data):
+    """CRC-8/MAXIM (Dallas 1-Wire sensors such as the DS18B20)."""
+    return _compute(data, 8, 0x31, 0, true, true, 0)
+
+
+def crc16_ccitt(data):
+    """CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF."""
+    return _compute(data, 16, 0x1021, 0xFFFF, false, false, 0)
+
+
+def crc16_xmodem(data):
+    return _compute(data, 16, 0x1021, 0, false, false, 0)
+
+
+def crc16_modbus(data):
+    """CRC-16/MODBUS (send it low byte first)."""
+    return _compute(data, 16, 0x8005, 0xFFFF, true, true, 0)
+
+
+def crc16_arc(data):
+    return _compute(data, 16, 0x8005, 0, true, true, 0)
+
+
+def crc32(data):
+    """The CRC-32 of zlib, Ethernet and PNG."""
+    return _compute(data, 32, 0x04C11DB7, 0xFFFFFFFF, true, true, 0xFFFFFFFF)
+
+
+def crc32c(data):
+    """CRC-32C (Castagnoli)."""
+    return _compute(data, 32, 0x1EDC6F41, 0xFFFFFFFF, true, true, 0xFFFFFFFF)
+
+
+def _bytes(data):
+    return data.encode() if isinstance(data, str) else data
+
+
+def checksum8(data):
+    """The sum of the bytes, modulo 256."""
+    total = 0
+    for b in _bytes(data):
+        total = (total + b) & 0xFF
+    return total
+
+
+def xor8(data):
+    """The XOR of all bytes (NMEA and many simple serial protocols)."""
+    x = 0
+    for b in _bytes(data):
+        x ^= b
+    return x
+
+
+def nmea_checksum(sentence):
+    """The two hex digits after '*' of an NMEA sentence ("$GPGGA,..."): XOR between '$' and '*'."""
+    body = sentence
+    if body.startswith("$") or body.startswith("!"):
+        body = body[1:]
+    if "*" in body:
+        body = body[:body.index("*")]
+    return format(xor8(body), "02X")

@@ -1,0 +1,15 @@
+true
+true 115200 0.5 Serial(port='<pty>', baudrate=115200, open=true)
+[112, 105, 110, 103, 10]
+pong [115, 101, 99, 111, 110, 100, 32, 108, 105, 110, 101, 10] true
+5 (513, -2, 7)
+[] true
+[] true
+9600
+[]
+ctx
+false
+SerialException: could not open port /dev/no-such-port-xy
+ValueError: unsupported baud rate 12345
+list nil
+false

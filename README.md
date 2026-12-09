@@ -142,6 +142,7 @@ follow their Python namesakes:
 | numbers | `math`, `random`, `statistics`, `secrets` |
 | time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
+| binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
 | other | `uuid`, `logging`, `http` (a small requests-style client: `http.get(url).json()`, uses the system `curl`) |
 | interfaces | `tui` (terminal UI), `gui` (native widgets), both described below |
 
@@ -204,6 +205,35 @@ A package is a directory of `.cppr` files with a `copper.json`; `import name` lo
 installed next to them, and `copper.lock` records the exact commit of every git package,
 so a fresh `copper install` gets the same code. Git sources need `git`, archives `curl` and
 `tar` (all present on current Windows, macOS and Linux).
+
+## Talking to boards: serial ports and binary data
+
+`serial` talks to Arduino, ESP32 and other boards over their USB serial port (termios on
+Linux/macOS, COM ports on Windows), in the style of pyserial; `struct` packs and unpacks
+binary records as Python's does; `crc` and `binascii` add checksums and framing.
+
+```python
+import serial, struct, crc
+
+port = serial.find("Arduino") or serial.find()        # USB vendor ids tell boards apart
+with serial.Serial(port, 115200, timeout=1) as board:
+    board.reset_board()                               # DTR pulse + bootloader wait
+    board.write_line("READ")
+    print(board.read_line())                          # "temp=21.5" from Serial.println
+    frame = struct.pack("<BHf", 1, 500, 3.3)          # [1, 244, 1, 51, 51, 83, 64]
+    frame += struct.pack("<H", crc.crc16_modbus(frame))
+    board.write(crc.cobs_encode(frame) + [0])
+```
+
+* `serial.Serial(port, baudrate, timeout=, bytesize=, parity=, stopbits=, rtscts=, xonxoff=)`
+  with `read(n)`, `readline()`, `read_until()`, `read_line()`/`write_line()` (text),
+  `write()`, `in_waiting`, `dtr`/`rts`/`cts`/`dsr`, `flush()`, `reset_input_buffer()`;
+  `serial.list_ports()` lists ports with their USB ids and a board guess.
+* `struct`: `pack`, `unpack`, `unpack_from`, `pack_into`, `iter_unpack`, `calcsize`, `Struct`,
+  every format character and byte order of Python's module (half floats included).
+* `crc`: CRC-8/16/32/64 presets (`crc16_modbus`, `crc8_maxim`, `crc32`, ...), `crc(data, width,
+  poly, ...)` for any other, `checksum8`, `xor8`, `nmea_checksum`, COBS `cobs_encode`/`cobs_decode`;
+  `binascii`: `crc32`, `crc_hqx`, `hexlify`, `unhexlify`.
 
 ## ffi: C libraries
 

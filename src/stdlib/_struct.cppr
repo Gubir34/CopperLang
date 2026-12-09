@@ -1,0 +1,27 @@
+# the parts of struct written in CopperLang (run inside the struct module)
+
+
+class Struct:
+    """A compiled format: Struct("<hhf").pack(1, 2, 3.0), .unpack(data), .size"""
+
+    def __init__(self, format):
+        self.format = format
+        self.size = calcsize(format)
+
+    def pack(self, *values):
+        return pack(self.format, *values)
+
+    def unpack(self, data):
+        return unpack(self.format, data)
+
+    def unpack_from(self, data, offset=0):
+        return unpack_from(self.format, data, offset)
+
+    def pack_into(self, buffer, offset, *values):
+        return pack_into(self.format, buffer, offset, *values)
+
+    def iter_unpack(self, data):
+        return iter_unpack(self.format, data)
+
+    def __repr__(self):
+        return "Struct(" + repr(self.format) + ")"

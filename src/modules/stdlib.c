@@ -945,4 +945,6 @@ void registerStdlib(void) {
     registerSystem();
     registerFfi();
     registerPython();
+    registerBinary();
+    registerSerial();
 }

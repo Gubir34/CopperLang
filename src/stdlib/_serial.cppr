@@ -1,0 +1,198 @@
+# the parts of serial written in CopperLang (run inside the serial module)
+import time as _time
+
+PARITY_NONE = "N"
+PARITY_EVEN = "E"
+PARITY_ODD = "O"
+STOPBITS_ONE = 1
+STOPBITS_TWO = 2
+FIVEBITS = 5
+SIXBITS = 6
+SEVENBITS = 7
+EIGHTBITS = 8
+
+# USB vendor ids of common boards and adapters
+_VENDORS = {0x2341: "Arduino", 0x2A03: "Arduino", 0x1A86: "CH340/CH9102 (Arduino clones, ESP32 boards)",
+            0x10C4: "CP210x (ESP32 boards)", 0x0403: "FTDI", 0x303A: "Espressif (ESP32-S2/S3/C3 USB)",
+            0x2E8A: "Raspberry Pi (Pico)", 0x239A: "Adafruit", 0x1B4F: "SparkFun", 0x16C0: "Teensy"}
+
+
+class Serial:
+    """A serial port: Serial("/dev/ttyUSB0", 115200, timeout=1) or Serial("COM3", 9600)."""
+
+    def __init__(self, port=nil, baudrate=9600, bytesize=8, parity="N", stopbits=1, timeout=nil,
+                 write_timeout=nil, xonxoff=false, rtscts=false):
+        object.__setattr__(self, "_port", nil)
+        object.__setattr__(self, "port", port)
+        object.__setattr__(self, "_baudrate", baudrate)
+        object.__setattr__(self, "bytesize", bytesize)
+        object.__setattr__(self, "parity", parity)
+        object.__setattr__(self, "stopbits", stopbits)
+        object.__setattr__(self, "_timeout", timeout)
+        object.__setattr__(self, "write_timeout", write_timeout)
+        object.__setattr__(self, "xonxoff", xonxoff)
+        object.__setattr__(self, "rtscts", rtscts)
+        if port is not nil:
+            self.open()
+
+    def open(self):
+        if self._port is not nil and self._port.is_open():
+            raise SerialException("the port is already open")
+        object.__setattr__(self, "_port", _open(self.port, self._baudrate, self.bytesize, self.parity, self.stopbits,
+                                                self._timeout, self.write_timeout, self.xonxoff, self.rtscts))
+
+    def _reconfigure(self):
+        if self._port is not nil:
+            self._port.settings(self._baudrate, self.bytesize, self.parity, self.stopbits, self._timeout,
+                                self.write_timeout, self.xonxoff, self.rtscts)
+
+    def __setattr__(self, name, value):
+        if name == "baudrate":
+            object.__setattr__(self, "_baudrate", value)
+            self._reconfigure()
+        elif name == "timeout":
+            object.__setattr__(self, "_timeout", value)
+            self._reconfigure()
+        elif name in ("dtr", "rts"):
+            self._live().set_line(name, value)
+        else:
+            object.__setattr__(self, name, value)
+            if name in ("bytesize", "parity", "stopbits", "write_timeout", "xonxoff", "rtscts"):
+                self._reconfigure()
+
+    def _live(self):
+        if self._port is nil:
+            raise SerialException("the port is not open")
+        return self._port
+
+    @property
+    def baudrate(self):
+        return self._baudrate
+
+    @property
+    def timeout(self):
+        return self._timeout
+
+    @property
+    def is_open(self):
+        return self._port is not nil and self._port.is_open()
+
+    @property
+    def in_waiting(self):
+        return self._live().in_waiting()
+
+    @property
+    def cts(self):
+        return self._live().get_line("cts")
+
+    @property
+    def dsr(self):
+        return self._live().get_line("dsr")
+
+    @property
+    def ri(self):
+        return self._live().get_line("ri")
+
+    @property
+    def cd(self):
+        return self._live().get_line("cd")
+
+    def read(self, size=1):
+        """Up to size bytes (a list of ints); fewer when the timeout runs out."""
+        return self._live().read(size)
+
+    def read_all(self):
+        return self._live().read(self._live().in_waiting())
+
+    def read_until(self, expected=10, size=nil):
+        return self._live().read_until(expected, size)
+
+    def readline(self, size=nil):
+        """Bytes up to and including a newline (or what came before the timeout)."""
+        return self._live().read_until(10, size)
+
+    def readlines(self):
+        lines = []
+        while true:
+            line = self.readline()
+            if not line:
+                return lines
+            lines.append(line)
+
+    def read_line(self):
+        """One line as text, without its line ending; "" when nothing came in time."""
+        return str(self.readline(), "utf-8", "replace").rstrip("\r\n")
+
+    def write(self, data):
+        """Writes a str (as UTF-8) or a list of byte ints; returns the number of bytes."""
+        return self._live().write(data)
+
+    def write_line(self, text):
+        return self._live().write(str(text) + "\n")
+
+    def flush(self):
+        self._live().flush()
+
+    def reset_input_buffer(self):
+        self._live().reset_input_buffer()
+
+    def reset_output_buffer(self):
+        self._live().reset_output_buffer()
+
+    def send_break(self, duration=0.25):
+        self._live().send_break(duration)
+
+    def reset_board(self, wait=2.0):
+        """Pulses DTR, which resets Arduino-style boards, then waits for their bootloader."""
+        port = self._live()
+        port.set_line("dtr", false)
+        _time.sleep(0.1)
+        port.reset_input_buffer()
+        port.set_line("dtr", true)
+        _time.sleep(wait)
+
+    def close(self):
+        if self._port is not nil:
+            self._port.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        self.close()
+        return false
+
+    def __repr__(self):
+        return "Serial(port=" + repr(self.port) + ", baudrate=" + str(self._baudrate) + ", open=" + str(self.is_open) + ")"
+
+
+class PortInfo:
+    def __init__(self, device, description, hwid, vid, pid, serial_number):
+        self.device = device
+        self.name = device.split("/")[-1]
+        self.description = description
+        self.hwid = hwid
+        self.vid = vid
+        self.pid = pid
+        self.serial_number = serial_number
+        self.board = _VENDORS.get(vid) if vid is not nil else nil
+
+    def __repr__(self):
+        return self.device + " - " + self.description + (" [" + self.board + "]" if self.board else "")
+
+
+def list_ports():
+    """The serial ports that look real (USB adapters first)."""
+    ports = [PortInfo(*p) for p in _ports()]
+    return sorted(ports, key=lambda p: (p.vid is nil, p.device))
+
+
+def find(board=nil):
+    """The first likely board port (its device name), or nil: find(), find("Arduino"), find("ESP32")."""
+    for p in list_ports():
+        if p.vid is nil:
+            continue
+        text = (p.board or "") + " " + p.description
+        if board is nil or board.lower() in text.lower():
+            return p.device
+    return nil
