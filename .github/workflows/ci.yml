@@ -85,3 +85,38 @@ jobs:
             build/copper.exe
             build/Release/copper.exe
           if-no-files-found: ignore
+
+  esp32:
+    name: ESP32 (ESP-IDF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # a sketch compiled by `copper build --target esp32` (needs a host copper)
+      - name: Build copper for the host
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOPPER_GUI=OFF
+          cmake --build build --parallel
+          ./build/copper build --target esp32 tests/mcu/calc.cppr -o esp32_sketch
+
+      - name: Build the sketch firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.3.2
+          target: esp32
+          path: esp32_sketch
+
+      # the full virtual machine with its REPL (ports/esp32)
+      - name: Build the CopperLang firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.3.2
+          target: esp32
+          path: ports/esp32
+          command: idf.py build && cd build && python -m esptool --chip esp32 merge_bin -o copper-esp32.bin @flash_args
+
+      - name: Upload the firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: copper-esp32
+          path: ports/esp32/build/copper-esp32.bin
