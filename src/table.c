@@ -103,6 +103,11 @@ static int lookupSlot(Table* table, Value key, uint32_t hash, bool* found) {
 }
 
 static void rebuild(Table* table, int newIndexCap) {
+    /* allocate before compacting: a collection here deletes the unmarked keys of the interned
+       strings table (tableRemoveWhite), which must go through the old, still consistent index */
+    int32_t* index = ALLOCATE(int32_t, newIndexCap);
+    for (int i = 0; i < newIndexCap; i++) index[i] = SLOT_EMPTY;
+
     /* compact entries */
     int j = 0;
     for (int i = 0; i < table->entryCount; i++) {
@@ -110,8 +115,6 @@ static void rebuild(Table* table, int newIndexCap) {
     }
     table->entryCount = j;
 
-    int32_t* index = ALLOCATE(int32_t, newIndexCap);
-    for (int i = 0; i < newIndexCap; i++) index[i] = SLOT_EMPTY;
     FREE_ARRAY(int32_t, table->index, table->indexCapacity);
     table->index = index;
     table->indexCapacity = newIndexCap;

@@ -1,0 +1,1029 @@
+# llm: chat with language models over HTTP: Claude (the Claude API) and any
+# OpenAI-compatible server (OpenAI, Ollama, LM Studio, vLLM, llama.cpp, OpenRouter...).
+#
+#     import llm
+#     claude = llm.Claude()                      # ANTHROPIC_API_KEY, or `ant auth login`
+#     print(claude.ask("Name three primes."))
+#
+#     @llm.tool
+#     def get_weather(city: str) -> str:
+#         "Get the current weather for a city."
+#         return "sunny"
+#     print(claude.ask("Weather in Paris?", tools=[get_weather]))   # runs the tool loop
+#
+# Requests go through the http module (curl). Claude requests opt into server-side fallbacks
+# (`fallbacks="default"`): when a safety classifier declines a request, the API re-runs it on
+# the fallback model Anthropic recommends; pass fallbacks=nil to turn that off.
+
+import base64 as _base64
+import http as _http
+import inspect as _inspect
+import json as _json
+import os as _os
+import re as _re
+import subprocess as _sp
+import time as _time
+
+ANTHROPIC_VERSION = "2026-10-21"
+DEFAULT_MODEL = "claude-opus-5-5"
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+# ---------------------------------------------------------------- errors
+
+class LLMError(Exception):
+    """Base class of the errors this module raises."""
+
+    def __init__(self, message, status=nil, type=nil, request_id=nil, body=nil):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.type = type
+        self.request_id = request_id
+        self.body = body
+
+
+class APIError(LLMError):
+    """The API answered with an error status (see .status, .type, .request_id)."""
+    pass
+
+
+class BadRequestError(APIError):
+    pass
+
+
+class AuthenticationError(APIError):
+    pass
+
+
+class PermissionDeniedError(APIError):
+    pass
+
+
+class NotFoundError(APIError):
+    pass
+
+
+class RateLimitError(APIError):
+    pass
+
+
+class OverloadedError(APIError):
+    pass
+
+
+class InternalServerError(APIError):
+    pass
+
+
+class APIConnectionError(LLMError):
+    """The server could not be reached."""
+    pass
+
+
+class APITimeoutError(APIConnectionError):
+    pass
+
+
+class RefusalError(LLMError):
+    """The model (or a safety classifier) declined the request: .response, .category.
+    Any text that streamed before the refusal is partial and should be discarded."""
+
+    def __init__(self, response):
+        details = response.stop_details or {}
+        self.category = details.get("category")
+        message = details.get("explanation") or "the model declined the request"
+        if self.category:
+            message += " (category: " + str(self.category) + ")"
+        super().__init__(message)
+        self.response = response
+
+
+_STATUS_ERRORS = {400: BadRequestError, 401: AuthenticationError, 403: PermissionDeniedError,
+                  404: NotFoundError, 429: RateLimitError, 529: OverloadedError}
+
+
+def _api_error(status, body, request_id):
+    """The exception for an error response (Claude and OpenAI error bodies both carry error.message)."""
+    kind, message = nil, nil
+    try:
+        data = _json.loads(body) if body else nil
+    except ValueError:
+        data = nil
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            kind = err.get("type") or err.get("code")
+            message = err.get("message")
+        elif isinstance(err, str):
+            message = err
+        request_id = request_id or data.get("request_id")
+    if not message:
+        message = (body or "").strip()[:300] or ("HTTP " + str(status))
+    cls = _STATUS_ERRORS.get(status)
+    if cls is nil:
+        if kind == "overloaded_error":
+            cls = OverloadedError
+        elif status >= 500:
+            cls = InternalServerError
+        else:
+            cls = APIError
+    text = str(status) + " " + (kind + ": " if kind else "") + message
+    if request_id:
+        text += " (request id " + request_id + ")"
+    return cls(text, status, kind, request_id, body)
+
+
+# ---------------------------------------------------------------- replies
+
+class ToolCall:
+    """A call the model asked for: .id, .name, .input (a dict)."""
+
+    def __init__(self, id, name, input):
+        self.id = id
+        self.name = name
+        self.input = input
+
+    def __repr__(self):
+        return "ToolCall(" + repr(self.name) + ", " + repr(self.input) + ")"
+
+
+class Message:
+    """One reply: .text, .tool_calls, .stop_reason, .usage, .model, .content (the raw blocks),
+    .raw (the decoded response). stop_reason is one of end_turn, tool_use, max_tokens,
+    stop_sequence, refusal, pause_turn (OpenAI finish reasons are mapped onto these)."""
+
+    def __init__(self, text, tool_calls, stop_reason, usage, model, content, raw, stop_details=nil):
+        self.text = text
+        self.tool_calls = tool_calls
+        self.stop_reason = stop_reason
+        self.usage = usage or {}
+        self.model = model
+        self.content = content
+        self.raw = raw
+        self.stop_details = stop_details
+
+    @property
+    def refused(self):
+        return self.stop_reason == "refusal"
+
+    @property
+    def fell_back(self):
+        """True when a fallback model, not the requested one, produced this reply."""
+        if self.refused:
+            return false
+        for it in self.usage.get("iterations") or []:
+            if isinstance(it, dict) and it.get("type") == "fallback_message":
+                return true
+        return false
+
+    @property
+    def thinking(self):
+        """The model's summarized reasoning (Claude with thinking="summarized"), or ""."""
+        if not isinstance(self.content, list):
+            return ""
+        return "".join([b.get("thinking") or "" for b in self.content
+                        if isinstance(b, dict) and b.get("type") == "thinking"])
+
+    def json(self):
+        """The text parsed as JSON (for replies asked for with a schema)."""
+        return _json.loads(self.text)
+
+    def __str__(self):
+        return self.text
+
+    def __repr__(self):
+        return ("<Message " + str(self.stop_reason) + " " + repr(self.text[:60]) +
+                (" tools=" + repr([c.name for c in self.tool_calls]) if self.tool_calls else "") + ">")
+
+
+# ---------------------------------------------------------------- tools
+
+_JSON_TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "list": "array",
+               "tuple": "array", "dict": "object", "set": "array"}
+
+
+def _type_schema(text):
+    """A JSON schema for an annotation's source text: str, int, list[str], Optional[int], Literal["a", "b"]..."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1].strip()
+    if text.startswith("Optional[") and text.endswith("]"):
+        return _type_schema(text[9:-1])
+    if "|" in text and "[" not in text:
+        parts = [p.strip() for p in text.split("|") if p.strip() not in ("None", "nil", "NoneType")]
+        if len(parts) == 1:
+            return _type_schema(parts[0])
+        return {"anyOf": [_type_schema(p) for p in parts]}
+    for prefix in ("list[", "List[", "tuple[", "Tuple[", "set[", "Set["):
+        if text.startswith(prefix) and text.endswith("]"):
+            inner = text[len(prefix):-1].split(",")[0]
+            return {"type": "array", "items": _type_schema(inner)}
+    if text.startswith("dict[") or text.startswith("Dict["):
+        return {"type": "object"}
+    if text.startswith("Literal[") and text.endswith("]"):
+        values = []
+        for item in text[8:-1].split(","):
+            item = item.strip()
+            if len(item) >= 2 and item[0] in "'\"":
+                values.append(item[1:-1])
+            elif item:
+                values.append(_json.loads(item))
+        return {"enum": values}
+    base = _JSON_TYPES.get(text)
+    return {"type": base} if base else {}
+
+
+def _split_doc(doc):
+    """(description, {param: description}) from a docstring with an Args: section (Google style)."""
+    lines = doc.split("\n")
+    head = []
+    i = 0
+    while i < len(lines) and lines[i].strip() not in ("Args:", "Arguments:", "Parameters:", "Params:"):
+        head.append(lines[i])
+        i += 1
+    params = {}
+    current = nil
+    indent = nil
+    for line in lines[i + 1:]:
+        if not line.strip():
+            continue
+        depth = len(line) - len(line.lstrip())
+        if depth == 0:
+            break   # the next section (Returns:, Raises:...)
+        m = _re.match(r"^(\*{0,2}\w+)\s*(\([^)]*\))?\s*:\s*(.*)$", line.strip())
+        if m and (indent is nil or depth <= indent):
+            indent = depth
+            current = m.group(1).lstrip("*")
+            params[current] = m.group(3).strip()
+        elif current is not nil:
+            params[current] = (params[current] + " " + line.strip()).strip()
+    return "\n".join(head).strip(), params
+
+
+class Tool:
+    """A function the model can call. Usually made with the @llm.tool decorator: the name, the
+    description and the JSON schema of the parameters come from the function's name, docstring
+    and annotations unless given."""
+
+    def __init__(self, fn, name=nil, description=nil, params=nil, strict=false):
+        self.fn = fn
+        self.name = name or fn.__name__
+        summary, docs = _split_doc(_inspect.getdoc(fn) or "")
+        self.description = description or summary or self.name
+        self.strict = strict
+        if isinstance(params, dict) and params.get("type") == "object":
+            self.schema = params    # a complete JSON schema
+        else:
+            self.schema = self._schema(params, docs)
+
+    def _schema(self, params, docs):
+        props = {}
+        required = []
+        if params is not nil:
+            for pname, spec in params.items():
+                prop = _type_schema(spec) if isinstance(spec, str) else dict(spec)
+                if pname in docs and "description" not in prop:
+                    prop["description"] = docs[pname]
+                props[pname] = prop
+                required.append(pname)
+        else:
+            sig = _inspect.signature(self.fn)
+            for p in sig.parameters.values():
+                if p.kind == _inspect.Parameter.VAR_POSITIONAL or p.kind == _inspect.Parameter.VAR_KEYWORD:
+                    continue
+                prop = _type_schema(p.annotation) if p.annotation is not _inspect.Parameter.empty else {}
+                if p.name in docs:
+                    prop["description"] = docs[p.name]
+                if p.default is not _inspect.Parameter.empty and p.default is not nil:
+                    prop["default"] = p.default
+                props[p.name] = prop
+                if p.default is _inspect.Parameter.empty:
+                    required.append(p.name)
+        schema = {"type": "object", "properties": props, "required": required}
+        if self.strict:
+            schema["additionalProperties"] = false
+        return schema
+
+    def __call__(self, *args, **kwargs):
+        return self.fn(*args, **kwargs)
+
+    def run(self, input):
+        """(result text, is_error) for one call: the return value as text (JSON unless a string),
+        or the exception's type and message."""
+        try:
+            value = self.fn(**(input or {}))
+        except Exception as e:
+            return type(e) + ": " + str(e), true
+        if isinstance(value, str):
+            return value, false
+        if value is nil:
+            return "done", false
+        return _json.dumps(value), false
+
+    def claude(self):
+        spec = {"name": self.name, "description": self.description, "input_schema": self.schema}
+        if self.strict:
+            spec["strict"] = true
+        return spec
+
+    def openai(self):
+        fn = {"name": self.name, "description": self.description, "parameters": self.schema}
+        if self.strict:
+            fn["strict"] = true
+        return {"type": "function", "function": fn}
+
+    def __repr__(self):
+        return "<Tool " + self.name + ">"
+
+
+def tool(fn=nil, name=nil, description=nil, params=nil, strict=false):
+    """Decorator: @llm.tool, or @llm.tool(name=..., description=..., params={"city": "str"})."""
+    if fn is nil:
+        return lambda f: Tool(f, name, description, params, strict)
+    return Tool(fn, name, description, params, strict)
+
+
+def image(source, media_type=nil):
+    """An image for a message's content: a file path, or (bytes, media_type)."""
+    if isinstance(source, tuple):
+        data, media_type = source[0], source[1]
+    else:
+        data = open(source, "rb").read()
+        if media_type is nil:
+            ext = source.lower().rsplit(".", 1)[-1]
+            media_type = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+                          "webp": "image/webp"}.get(ext, "image/png")
+    return {"type": "image", "media_type": media_type or "image/png", "data": _base64.b64encode(data)}
+
+
+def _env(name):
+    value = _os.environ.get(name)
+    return value if value else nil
+
+
+# ---------------------------------------------------------------- the shared part
+
+class _Provider:
+    """What Claude and OpenAI have in common: ask(), stream(), chat() and the tool loop."""
+
+    def ask(self, prompt, system=nil, tools=nil, schema=nil, max_steps=10, **opts):
+        """The reply text to one prompt (a string, or a list of messages). With tools, the model's
+        calls run until it answers; with schema (a JSON schema), the parsed JSON reply."""
+        messages = self._start(prompt)
+        msg = self._finish(self._loop(messages, system, tools, schema, max_steps, opts, false))
+        return _json.loads(msg.text) if schema is not nil else msg.text
+
+    def stream(self, prompt, system=nil, tools=nil, max_steps=10, **opts):
+        """Yields the reply text as it arrives (tool calls run in between, as with ask())."""
+        messages = self._start(prompt)
+        for kind, value in self._loop(messages, system, tools, nil, max_steps, opts, true):
+            if kind == "text":
+                yield value
+            else:
+                self.last = value
+                if value.refused:
+                    raise RefusalError(value)
+
+    def chat(self, system=nil, tools=nil, **opts):
+        """A conversation that keeps its history: chat.send(text), chat.stream(text)."""
+        return Chat(self, system, tools, opts)
+
+    def create(self, messages, system=nil, tools=nil, stream=false, **opts):
+        """One raw request: a Message (stream=true: a generator of ("text", chunk) events and
+        a final ("message", Message)). Refusals are returned, not raised; tools don't run."""
+        tools = self._tool_specs(tools)
+        if stream:
+            return self._stream_once(messages, system, tools, nil, opts)
+        return self._create_once(messages, system, tools, nil, opts)
+
+    def _start(self, prompt):
+        """The messages for a prompt: a string, a list of content parts (text, llm.image(...)), or a
+        list of messages (dicts with a role)."""
+        if isinstance(prompt, list) and prompt:
+            messages = true
+            for m in prompt:
+                if not isinstance(m, dict) or "role" not in m:
+                    messages = false
+            if messages:
+                return list(prompt)
+        return [self._user(prompt)]
+
+    def _finish(self, events):
+        msg = nil
+        for kind, value in events:
+            if kind == "message":
+                msg = value
+        self.last = msg
+        if msg.refused:
+            raise RefusalError(msg)
+        return msg
+
+    def _tool_specs(self, tools):
+        out = []
+        for t in tools or []:
+            if not isinstance(t, Tool) and not isinstance(t, dict) and callable(t):
+                t = tool(t)
+            out.append(self._tool_spec(t))
+        return out
+
+    def _loop(self, messages, system, tools, schema, max_steps, opts, stream):
+        """Requests and tool calls until the model answers; yields ("text", s) while streaming
+        and ("message", Message) at the end. Appends every turn to messages."""
+        runnable = {}
+        specs = []
+        for t in tools or []:
+            if not isinstance(t, Tool) and not isinstance(t, dict) and callable(t):
+                t = tool(t)   # a plain function works too
+            if isinstance(t, Tool):
+                runnable[t.name] = t
+            specs.append(self._tool_spec(t))
+        resumes = 0
+        step = 0
+        while true:
+            if stream:
+                msg = nil
+                for kind, value in self._stream_once(messages, system, specs, schema, opts):
+                    if kind == "text":
+                        yield ("text", value)
+                    else:
+                        msg = value
+            else:
+                msg = self._create_once(messages, system, specs, schema, opts)
+            messages.append(self._assistant(msg))
+            if msg.stop_reason == "pause_turn" and resumes < 5:
+                resumes += 1   # a server-side tool loop paused: send the turn back as it is
+                continue
+            if msg.refused or not msg.tool_calls or msg.stop_reason != "tool_use":
+                if msg.stop_reason == "max_tokens" and msg.tool_calls:
+                    raise LLMError("the reply hit max_tokens in the middle of a tool call: raise max_tokens")
+                yield ("message", msg)
+                return
+            if not runnable:
+                yield ("message", msg)   # raw tool definitions: the caller runs them
+                return
+            step += 1
+            if step > max_steps:
+                raise LLMError("the model was still calling tools after " + str(max_steps) + " steps")
+            results = []
+            for call in msg.tool_calls:
+                t = runnable.get(call.name)
+                if t is nil:
+                    results.append(("unknown tool: " + str(call.name), true))
+                else:
+                    results.append(t.run(call.input))
+            for m in self._tool_results(msg.tool_calls, results):
+                messages.append(m)
+
+    def _post(self, path, body, stream=false):
+        """POST JSON with retries; the parsed reply, or the StreamResponse when streaming."""
+        return self._request("POST", path, body, stream)
+
+    def _request(self, method, path, body, stream=false):
+        headers = self._headers()
+        timeout = (30, nil) if stream else self.timeout
+        try:
+            r = _http.request(method, self.base_url + path, json=body, headers=headers, timeout=timeout,
+                              retries=self.retries, backoff=self.backoff, stream=stream)
+        except _http.Timeout as e:
+            raise APITimeoutError("the request timed out: " + str(e))
+        except _http.ConnectionError as e:
+            raise APIConnectionError("could not reach " + self.base_url + ": " + str(e))
+        if r.status_code >= 400:
+            text = r.text
+            r.close()
+            raise _api_error(r.status_code, text, r.headers.get("request-id") or r.headers.get("x-request-id"))
+        if stream:
+            return r
+        try:
+            return r.json()
+        except ValueError:
+            raise APIError("the reply is not JSON: " + r.text[:200], r.status_code)
+
+
+class Chat:
+    """A conversation: send() and stream() add to .messages; .last is the last Message and
+    .usage the total tokens."""
+
+    def __init__(self, provider, system=nil, tools=nil, opts=nil):
+        self.provider = provider
+        self.system = system
+        self.tools = tools or []
+        self.opts = opts or {}
+        self.messages = []
+        self.last = nil
+        self.usage = {"input_tokens": 0, "output_tokens": 0}
+
+    def _opts(self, opts):
+        merged = dict(self.opts)
+        for k, v in opts.items():
+            merged[k] = v
+        return merged
+
+    def _count(self, msg):
+        self.last = msg
+        for k in ("input_tokens", "output_tokens"):
+            n = msg.usage.get(k)
+            if isinstance(n, int):
+                self.usage[k] += n
+
+    def send(self, content, schema=nil, max_steps=10, **opts):
+        """The reply text (the parsed JSON with schema). On a refusal the turn is taken back
+        out of the history and RefusalError is raised."""
+        mark = len(self.messages)
+        self.messages.append(self.provider._user(content))
+        try:
+            msg = nil
+            for kind, value in self.provider._loop(self.messages, self.system, self.tools, schema, max_steps,
+                                                   self._opts(opts), false):
+                if kind == "message":
+                    msg = value
+            self._count(msg)
+            if msg.refused:
+                raise RefusalError(msg)
+        except Exception as e:
+            del self.messages[mark:]
+            raise e
+        return _json.loads(msg.text) if schema is not nil else msg.text
+
+    def stream(self, content, max_steps=10, **opts):
+        mark = len(self.messages)
+        self.messages.append(self.provider._user(content))
+        try:
+            for kind, value in self.provider._loop(self.messages, self.system, self.tools, nil, max_steps,
+                                                   self._opts(opts), true):
+                if kind == "text":
+                    yield value
+                else:
+                    self._count(value)
+                    if value.refused:
+                        raise RefusalError(value)
+        except Exception as e:
+            del self.messages[mark:]
+            raise e
+
+    def reset(self):
+        self.messages = []
+
+    def __repr__(self):
+        return "<Chat " + str(len(self.messages)) + " messages>"
+
+
+# ---------------------------------------------------------------- Claude
+
+def _echo_blocks(blocks):
+    """The content to send back for an assistant turn. After a fallback in the middle of a reply,
+    the declined model's thinking and tool calls before the (last) fallback block are left out;
+    the fallback block itself stays where it is."""
+    last = -1
+    for i, b in enumerate(blocks):
+        if b.get("type") == "fallback":
+            last = i
+    if last < 0:
+        return blocks
+    answered = set()
+    for b in blocks:
+        if b.get("tool_use_id"):
+            answered.add(b.get("tool_use_id"))
+    out = []
+    for i, b in enumerate(blocks):
+        kind = b.get("type")
+        if i < last and (kind in ("thinking", "redacted_thinking", "tool_use") or
+                         (kind == "server_tool_use" and b.get("id") not in answered)):
+            continue
+        out.append(b)
+    return out
+
+
+def _claude_message(raw):
+    content = _echo_blocks(raw.get("content") or [])
+    text = "".join([b.get("text") or "" for b in content if b.get("type") == "text"])
+    calls = [ToolCall(b.get("id"), b.get("name"), b.get("input") or {}) for b in content
+             if b.get("type") == "tool_use"]
+    return Message(text, calls, raw.get("stop_reason"), raw.get("usage"), raw.get("model"), content, raw,
+                   raw.get("stop_details"))
+
+
+class Claude(_Provider):
+    """The Claude API. Credentials, first found: api_key, ANTHROPIC_API_KEY, auth_token,
+    ANTHROPIC_AUTH_TOKEN, then the `ant` command's sign-in (ant auth login).
+
+    effort: "low" | "medium" | "high" | "xhigh" | "max" (nil: the model's default, medium on
+    claude-opus-5-5). thinking="summarized" returns readable summaries of the model's reasoning
+    in Message.thinking. fallbacks="default" re-runs declined requests on a fallback model."""
+
+    def __init__(self, model=DEFAULT_MODEL, api_key=nil, auth_token=nil, base_url=nil, max_tokens=16000,
+                 effort=nil, thinking=nil, system=nil, fallbacks="default", betas=nil, timeout=600, retries=2,
+                 backoff=1.0, headers=nil):
+        self.model = model
+        self.api_key = api_key
+        self.auth_token = auth_token
+        self.base_url = (base_url or _env("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+        self.max_tokens = max_tokens
+        self.effort = effort
+        self.thinking = thinking
+        self.system = system
+        self.fallbacks = fallbacks
+        self.betas = list(betas or [])
+        self.timeout = timeout
+        self.retries = retries
+        self.backoff = backoff
+        self.extra_headers = headers or {}
+        self.last = nil
+        self._token = nil
+        self._token_time = 0
+
+    def __repr__(self):
+        return "<llm.Claude " + self.model + ">"
+
+    def _auth(self):
+        key = self.api_key or _env("ANTHROPIC_API_KEY")
+        if key:
+            return {"x-api-key": key}
+        token = self.auth_token or _env("ANTHROPIC_AUTH_TOKEN")
+        if token:
+            return {"Authorization": "Bearer " + token}
+        if self._token is nil or _time.monotonic() - self._token_time > 300:
+            ant = _sp.which("ant")
+            if ant:
+                p = _sp.run([ant, "auth", "print-credentials", "--access-token"], capture_output=true)
+                if p.returncode == 0 and p.stdout.strip():
+                    self._token = p.stdout.strip()
+                    self._token_time = _time.monotonic()
+        if self._token:
+            return {"Authorization": "Bearer " + self._token}
+        raise AuthenticationError("no Claude credentials: run `ant auth login`, or set ANTHROPIC_API_KEY")
+
+    def _uses_fallbacks(self, model):
+        return self.fallbacks is not nil and not model.startswith("claude-haiku")
+
+    def _headers(self, model=nil):
+        h = {"anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
+        for k, v in self._auth().items():
+            h[k] = v
+        betas = list(self.betas)
+        if self._uses_fallbacks(model or self.model) and FALLBACK_BETA not in betas:
+            betas.append(FALLBACK_BETA)
+        if betas:
+            h["anthropic-beta"] = ",".join(betas)
+        for k, v in self.extra_headers.items():
+            h[k] = v
+        return h
+
+    def _user(self, content):
+        if isinstance(content, dict) and content.get("role"):
+            return content
+        if isinstance(content, list):
+            blocks = []
+            for part in content:
+                if isinstance(part, str):
+                    blocks.append({"type": "text", "text": part})
+                elif part.get("type") == "image" and "data" in part:
+                    blocks.append({"type": "image", "source": {"type": "base64", "media_type": part["media_type"],
+                                                               "data": part["data"]}})
+                else:
+                    blocks.append(part)
+            return {"role": "user", "content": blocks}
+        return {"role": "user", "content": str(content)}
+
+    def _assistant(self, msg):
+        return {"role": "assistant", "content": msg.content}
+
+    def _tool_spec(self, t):
+        return t.claude() if isinstance(t, Tool) else t
+
+    def _tool_results(self, calls, results):
+        blocks = []
+        for call, result in zip(calls, results):
+            block = {"type": "tool_result", "tool_use_id": call.id, "content": result[0]}
+            if result[1]:
+                block["is_error"] = true
+            blocks.append(block)
+        return [{"role": "user", "content": blocks}]
+
+    def _body(self, messages, system, tools, schema, opts, stream):
+        for name in ("temperature", "top_p", "top_k"):
+            if name in opts:
+                raise ValueError("Claude API version " + ANTHROPIC_VERSION + " has no " + name +
+                                 " parameter (effort is the control: low, medium, high, xhigh, max)")
+        model = opts.get("model") or self.model
+        body = {"model": model, "max_tokens": opts.get("max_tokens") or self.max_tokens, "messages": messages}
+        system = system if system is not nil else self.system
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = tools
+        output = {}
+        effort = opts.get("effort", self.effort)
+        if effort:
+            output["effort"] = effort
+        if schema is not nil:
+            output["format"] = {"type": "json_schema", "schema": schema}
+        if output:
+            body["output_config"] = output
+        thinking = opts.get("thinking", self.thinking)
+        if isinstance(thinking, str):
+            body["thinking"] = {"type": "adaptive", "display": thinking}
+        elif isinstance(thinking, dict):
+            body["thinking"] = thinking
+        if self._uses_fallbacks(model):
+            body["fallbacks"] = self.fallbacks
+        for name in ("stop_sequences", "tool_choice", "metadata", "service_tier"):
+            if opts.get(name) is not nil:
+                body[name] = opts[name]
+        for k, v in (opts.get("extra") or {}).items():
+            body[k] = v
+        if stream:
+            body["stream"] = true
+        return body
+
+    def _create_once(self, messages, system, tools, schema, opts):
+        body = self._body(messages, system, tools, schema, opts, false)
+        return _claude_message(self._post("/v1/messages", body))
+
+    def _stream_once(self, messages, system, tools, schema, opts):
+        body = self._body(messages, system, tools, schema, opts, true)
+        r = self._post("/v1/messages", body, true)
+        raw = {}
+        blocks = {}
+        order = []
+        partial = {}
+        usage = {}
+        stop_reason = nil
+        stop_details = nil
+        try:
+            for ev in r.iter_sse():
+                if not ev["data"]:
+                    continue
+                e = _json.loads(ev["data"])
+                kind = e.get("type")
+                if kind == "message_start":
+                    raw = e.get("message") or {}
+                    usage = dict(raw.get("usage") or {})
+                elif kind == "content_block_start":
+                    i = e["index"]
+                    block = dict(e.get("content_block") or {})
+                    blocks[i] = block
+                    order.append(i)
+                    if block.get("type") == "tool_use" or block.get("type") == "server_tool_use":
+                        partial[i] = ""
+                elif kind == "content_block_delta":
+                    i = e["index"]
+                    d = e.get("delta") or {}
+                    dkind = d.get("type")
+                    block = blocks[i]
+                    if dkind == "text_delta":
+                        block["text"] = (block.get("text") or "") + d.get("text", "")
+                        yield ("text", d.get("text", ""))
+                    elif dkind == "input_json_delta":
+                        partial[i] += d.get("partial_json", "")
+                    elif dkind == "thinking_delta":
+                        block["thinking"] = (block.get("thinking") or "") + d.get("thinking", "")
+                    elif dkind == "signature_delta":
+                        block["signature"] = d.get("signature")
+                    elif dkind == "citations_delta":
+                        block.setdefault("citations", []).append(d.get("citation"))
+                elif kind == "content_block_stop":
+                    i = e["index"]
+                    if i in partial:
+                        blocks[i]["input"] = _json.loads(partial[i]) if partial[i].strip() else {}
+                elif kind == "message_delta":
+                    d = e.get("delta") or {}
+                    if d.get("stop_reason") is not nil:
+                        stop_reason = d.get("stop_reason")
+                    stop_details = d.get("stop_details") or e.get("stop_details") or stop_details
+                    for k, v in (e.get("usage") or {}).items():
+                        usage[k] = v
+                elif kind == "error":
+                    err = e.get("error") or {}
+                    raise _api_error(529 if err.get("type") == "overloaded_error" else 500, _json.dumps(e),
+                                     r.headers.get("request-id"))
+        finally:
+            r.close()
+        raw["content"] = [blocks[i] for i in order]
+        raw["stop_reason"] = stop_reason
+        raw["stop_details"] = stop_details
+        raw["usage"] = usage
+        yield ("message", _claude_message(raw))
+
+    def count_tokens(self, prompt, system=nil, tools=nil, **opts):
+        """The input tokens a request would use."""
+        body = {"model": opts.get("model") or self.model, "messages": self._start(prompt)}
+        system = system if system is not nil else self.system
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = self._tool_specs(tools)
+        return self._post("/v1/messages/count_tokens", body).get("input_tokens")
+
+    def models(self):
+        """The model ids the key can use."""
+        data = self._request("GET", "/v1/models", nil)
+        return [m.get("id") for m in data.get("data") or []]
+
+
+# ---------------------------------------------------------------- OpenAI-compatible servers
+
+_FINISH = {"stop": "end_turn", "tool_calls": "tool_use", "function_call": "tool_use", "length": "max_tokens",
+           "content_filter": "refusal"}
+
+
+def _openai_message(raw):
+    choices = raw.get("choices") or [{}]
+    choice = choices[0]
+    m = choice.get("message") or {}
+    calls = []
+    for c in m.get("tool_calls") or []:
+        fn = c.get("function") or {}
+        args = fn.get("arguments") or "{}"
+        try:
+            parsed = _json.loads(args) if isinstance(args, str) else args
+        except ValueError:
+            parsed = {"_raw": args}
+        calls.append(ToolCall(c.get("id"), fn.get("name"), parsed))
+    reason = _FINISH.get(choice.get("finish_reason"), choice.get("finish_reason"))
+    details = nil
+    if m.get("refusal"):
+        reason = "refusal"
+        details = {"explanation": m.get("refusal")}
+    usage = {}
+    u = raw.get("usage") or {}
+    if u:
+        usage = {"input_tokens": u.get("prompt_tokens"), "output_tokens": u.get("completion_tokens")}
+    return Message(m.get("content") or "", calls, reason, usage, raw.get("model"), m, raw, details)
+
+
+class OpenAI(_Provider):
+    """An OpenAI-compatible chat-completions server. api_key defaults to OPENAI_API_KEY (servers
+    on your own machine usually need none); base_url to OPENAI_BASE_URL or OpenAI's."""
+
+    def __init__(self, model, api_key=nil, base_url=nil, max_tokens=nil, temperature=nil, system=nil,
+                 timeout=600, retries=2, backoff=1.0, headers=nil, key_env="OPENAI_API_KEY"):
+        self.model = model
+        self.api_key = api_key if api_key is not nil else _env(key_env)
+        self.base_url = (base_url or _env("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.system = system
+        self.timeout = timeout
+        self.retries = retries
+        self.backoff = backoff
+        self.extra_headers = headers or {}
+        self.last = nil
+
+    def __repr__(self):
+        return "<llm." + type(self) + " " + str(self.model) + " at " + self.base_url + ">"
+
+    def _headers(self):
+        h = {"content-type": "application/json"}
+        if self.api_key:
+            h["Authorization"] = "Bearer " + self.api_key
+        for k, v in self.extra_headers.items():
+            h[k] = v
+        return h
+
+    def _user(self, content):
+        if isinstance(content, dict) and content.get("role"):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append({"type": "text", "text": part})
+                elif part.get("type") == "image" and "data" in part:
+                    parts.append({"type": "image_url",
+                                  "image_url": {"url": "data:" + part["media_type"] + ";base64," + part["data"]}})
+                else:
+                    parts.append(part)
+            return {"role": "user", "content": parts}
+        return {"role": "user", "content": str(content)}
+
+    def _assistant(self, msg):
+        m = {"role": "assistant", "content": msg.text or nil}
+        if msg.tool_calls:
+            m["tool_calls"] = [{"id": c.id, "type": "function",
+                                "function": {"name": c.name, "arguments": _json.dumps(c.input)}}
+                               for c in msg.tool_calls]
+        return m
+
+    def _tool_spec(self, t):
+        return t.openai() if isinstance(t, Tool) else t
+
+    def _tool_results(self, calls, results):
+        return [{"role": "tool", "tool_call_id": call.id, "content": result[0]} for call, result in zip(calls, results)]
+
+    def _body(self, messages, system, tools, schema, opts, stream):
+        system = system if system is not nil else self.system
+        msgs = ([{"role": "system", "content": system}] if system else []) + messages
+        body = {"model": opts.get("model") or self.model, "messages": msgs}
+        max_tokens = opts.get("max_tokens") or self.max_tokens
+        if max_tokens:
+            field = "max_completion_tokens" if "api.openai.com" in self.base_url else "max_tokens"
+            body[field] = max_tokens
+        temperature = opts.get("temperature", self.temperature)
+        if temperature is not nil:
+            body["temperature"] = temperature
+        if tools:
+            body["tools"] = tools
+        if schema is not nil:
+            body["response_format"] = {"type": "json_schema",
+                                       "json_schema": {"name": "reply", "schema": schema, "strict": true}}
+        for name in ("top_p", "stop", "seed", "tool_choice", "reasoning_effort", "frequency_penalty",
+                     "presence_penalty"):
+            if opts.get(name) is not nil:
+                body[name] = opts[name]
+        for k, v in (opts.get("extra") or {}).items():
+            body[k] = v
+        if stream:
+            body["stream"] = true
+        return body
+
+    def _create_once(self, messages, system, tools, schema, opts):
+        body = self._body(messages, system, tools, schema, opts, false)
+        return _openai_message(self._post("/chat/completions", body))
+
+    def _stream_once(self, messages, system, tools, schema, opts):
+        body = self._body(messages, system, tools, schema, opts, true)
+        r = self._post("/chat/completions", body, true)
+        text = []
+        calls = {}
+        order = []
+        finish = nil
+        model = nil
+        usage = nil
+        refusal = []
+        try:
+            for ev in r.iter_sse():
+                data = ev["data"]
+                if not data:
+                    continue
+                if data.strip() == "[DONE]":
+                    break
+                e = _json.loads(data)
+                if e.get("error"):
+                    raise _api_error(500, data, nil)
+                model = e.get("model") or model
+                if e.get("usage"):
+                    usage = e.get("usage")
+                for choice in e.get("choices") or []:
+                    d = choice.get("delta") or {}
+                    if d.get("content"):
+                        text.append(d["content"])
+                        yield ("text", d["content"])
+                    if d.get("refusal"):
+                        refusal.append(d["refusal"])
+                    for tc in d.get("tool_calls") or []:
+                        i = tc.get("index", 0)
+                        if i not in calls:
+                            calls[i] = {"id": nil, "type": "function", "function": {"name": "", "arguments": ""}}
+                            order.append(i)
+                        if tc.get("id"):
+                            calls[i]["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            calls[i]["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            calls[i]["function"]["arguments"] += fn["arguments"]
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+        finally:
+            r.close()
+        message = {"role": "assistant", "content": "".join(text)}
+        if order:
+            message["tool_calls"] = [calls[i] for i in order]
+        if refusal:
+            message["refusal"] = "".join(refusal)
+        raw = {"model": model, "choices": [{"message": message, "finish_reason": finish}]}
+        if usage:
+            raw["usage"] = usage
+        yield ("message", _openai_message(raw))
+
+    def embed(self, texts, model=nil):
+        """Embedding vectors: a list of floats for a string, a list of those for a list of strings."""
+        one = isinstance(texts, str)
+        data = self._post("/embeddings", {"model": model or self.model, "input": [texts] if one else texts})
+        vectors = [d.get("embedding") for d in sorted(data.get("data") or [], key=lambda d: d.get("index", 0))]
+        return vectors[0] if one else vectors
+
+    def models(self):
+        data = self._request("GET", "/models", nil)
+        return [m.get("id") for m in data.get("data") or []]
+
+
+class Ollama(OpenAI):
+    """A local Ollama server (ollama serve): llm.Ollama("llama3.2")."""
+
+    def __init__(self, model, base_url=nil, **kwargs):
+        host = _env("OLLAMA_HOST")
+        if base_url is nil and host:
+            base_url = (host if host.startswith("http") else "http://" + host).rstrip("/") + "/v1"
+        kwargs.setdefault("key_env", "OLLAMA_API_KEY")
+        super().__init__(model, base_url=base_url or "http://localhost:11434/v1", **kwargs)
+
+
+class LMStudio(OpenAI):
+    """LM Studio's local server: llm.LMStudio("the model id it shows")."""
+
+    def __init__(self, model, base_url=nil, **kwargs):
+        kwargs.setdefault("key_env", "LMSTUDIO_API_KEY")
+        super().__init__(model, base_url=base_url or "http://localhost:1234/v1", **kwargs)

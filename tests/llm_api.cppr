@@ -1,0 +1,126 @@
+# llm against a local stand-in for the Claude API and an OpenAI-compatible server (llm_mock/server.cppr)
+import os, sys, subprocess, llm
+
+for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
+             "OLLAMA_HOST", "OLLAMA_API_KEY"]:
+    if name in os.environ:
+        del os.environ[name]
+
+@llm.tool
+def get_weather(city: str, unit: str = "celsius") -> str:
+    """Get the current weather for a city.
+
+    Args:
+        city: The city, e.g. Paris.
+        unit: celsius or fahrenheit.
+    """
+    return "sunny, 21 degrees in " + city
+
+@llm.tool(name="get_weather")
+def broken_weather(city: str):
+    "Always fails."
+    raise ValueError("no weather station in " + city)
+
+print(get_weather.claude()["input_schema"])
+print(get_weather.openai()["function"]["description"], get_weather("Oslo"))
+
+exe = os.environ.get("COPPER_EXE") or sys.executable
+server = subprocess.Popen([exe, "llm_mock/server.cppr"], stdout=subprocess.PIPE)
+try:
+    base = "http://127.0.0.1:" + str(int(server.stdout.readline()))
+
+    print("--- claude")
+    claude = llm.Claude(api_key="test-key", base_url=base)
+    print(claude, claude.ask("Hello there"))
+    tuned = llm.Claude(api_key="test-key", base_url=base, effort="high", thinking="summarized", system="Be brief.",
+                       max_tokens=2000)
+    print(tuned.ask("Hi"))
+    chunks = list(claude.stream("Stream this please"))
+    print(len(chunks) > 1, "".join(chunks))
+    print(claude.ask("What is the weather in Paris?", tools=[get_weather]))
+    print("".join(claude.stream("And the weather in Rome?", tools=[get_weather])))
+    print(claude.ask("weather in Paris", tools=[broken_weather]))
+    print(claude.ask("Who wrote the first program? Answer in json.", schema={"type": "object"}))
+    print(claude.ask(["What is in this picture?", llm.image(("\x89PNG\r\n", "image/png"))]))
+    print(llm.Claude(model="claude-haiku-5-5", api_key="test-key", base_url=base).ask("hi"))
+    print(llm.Claude(api_key="test-key", base_url=base, fallbacks=nil).ask("plain request"))
+
+    chat = claude.chat(system="You are terse.")
+    print(chat.send("one"))
+    print("".join(chat.stream("two")))
+    print(len(chat.messages), chat.usage, chat.last.stop_reason)
+    try:
+        chat.send("please refuse this")
+    except llm.RefusalError as e:
+        print("RefusalError:", e.category, "|", e, "|", len(chat.messages))
+
+    msg = claude.create([{"role": "user", "content": "please refuse"}])
+    print(msg.refused, msg.stop_reason, msg.text == "", msg.stop_details["category"])
+    try:
+        claude.ask("refuse me")
+    except llm.RefusalError as e:
+        print("RefusalError:", e.response.stop_reason, isinstance(e, llm.LLMError))
+    msg = claude.create([{"role": "user", "content": "use the fallback"}])
+    print(msg.fell_back, msg.model, msg.text, [b["type"] for b in msg.content])
+    msg = claude.create([{"role": "user", "content": "weather in Paris"}], tools=[get_weather])
+    print(msg.stop_reason, msg.tool_calls, msg.tool_calls[0].id)
+    events = list(claude.create([{"role": "user", "content": "raw stream"}], stream=true))
+    print([k for k, v in events], events[-1][1].usage["output_tokens"])
+    print(llm.Claude(api_key="test-key", base_url=base, backoff=0.01).ask("overload once"))
+    try:
+        llm.Claude(api_key="test-key", base_url=base, retries=0).ask("overload once")
+    except llm.OverloadedError as e:
+        print("OverloadedError:", e.status, e.type, e.request_id)
+    try:
+        list(claude.stream("stream-error now"))
+    except llm.APIError as e:
+        print("stream error:", type(e), e.type)
+    try:
+        llm.Claude(api_key="wrong", base_url=base).ask("hello")
+    except llm.AuthenticationError as e:
+        print("AuthenticationError:", e)
+    try:
+        claude.ask("hot", temperature=0.9)
+    except ValueError as e:
+        print("ValueError:", e)
+    os.environ["ANTHROPIC_AUTH_TOKEN"] = "test-token"
+    print(llm.Claude(base_url=base).ask("token from the environment"))
+    del os.environ["ANTHROPIC_AUTH_TOKEN"]
+    path = os.environ.get("PATH")
+    os.environ["PATH"] = ""
+    try:
+        llm.Claude(base_url=base).ask("nobody signed in")
+    except llm.AuthenticationError as e:
+        print("AuthenticationError:", e)
+    os.environ["PATH"] = path
+    print(claude.count_tokens("count me"), claude.count_tokens("count me", tools=[get_weather]), claude.models())
+    try:
+        llm.Claude(api_key="test-key", base_url="http://127.0.0.1:1", retries=0).ask("anyone?")
+    except llm.APIConnectionError as e:
+        print("APIConnectionError")
+
+    print("--- openai-compatible")
+    oa = llm.OpenAI("gpt-test", api_key="sk-test", base_url=base + "/v1", temperature=0.2, system="Sys.", max_tokens=99)
+    print(oa.ask("hello"))
+    print("".join(oa.stream("hello stream")))
+    print(oa.ask("What is the weather in Paris?", tools=[get_weather]))
+    print("".join(oa.stream("weather please", tools=[get_weather])))
+    print(oa.ask("json please", schema={"type": "object"}))
+    c = oa.chat()
+    c.send("first")
+    print(c.send("second"), len(c.messages), c.usage)
+    msg = oa.create([{"role": "user", "content": "weather?"}], tools=[get_weather])
+    print(msg.stop_reason, msg.tool_calls)
+    local = llm.Ollama("llama3.2", base_url=base + "/v1")
+    print(local.ask("local model"))
+    print(local.ask(["two", "parts"]))
+    print(local.models(), oa.embed(["banana", "kiwi"]), oa.embed("aa"))
+    try:
+        llm.OpenAI("gpt-test", api_key="sk-wrong", base_url=base + "/v1").ask("hi")
+    except llm.AuthenticationError as e:
+        print("AuthenticationError:", e.status, e.type)
+    print(llm.LMStudio("qwen3"), llm.Ollama("llama3.2"))
+finally:
+    server.kill()
+    server.wait()
+print("done")

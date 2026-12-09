@@ -1,0 +1,17 @@
+get_weather __main__ {'city': 'str', 'unit': 'str', 'verbose': 'bool', 'return': 'str'}
+('celsius',) {'verbose': false} nil {} nil
+'Get the current weather for a city.\n\nArgs:\n    city: The city name.'
+(city: str, unit: str = 'celsius', *rest, verbose: bool = false, **extra) -> str
+(w: int, h: list[int] = nil) (scale: float = 1.0) -> float (x) (a, b=2)
+(x, *, y=3) (p, q=[1])
+unit true celsius str str
+true true
+true ['city', 'unit', 'rest', 'verbose', 'extra']
+{'city': 'Oslo', 'unit': 'kelvin', 'rest': (1, 2), 'verbose': true, 'extra': {'x': 1}}
+TypeError: missing a required argument: 'city'
+true area The area. area len nil
+true true true true true
+ValueError: no signature found for builtin
+First line.
+  indented
+body

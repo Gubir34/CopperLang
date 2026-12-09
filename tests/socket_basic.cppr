@@ -26,7 +26,7 @@ print(conn.recv(10), conn.recv_until("\n"))
 conn.close()
 srv.close()
 try:
-    socket.create_connection(("127.0.0.1", port), timeout=2)
+    socket.create_connection(("127.0.0.1", port), timeout=10)   # Windows takes ~2 s to refuse
 except ConnectionRefusedError:
     print("refused again")
 u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

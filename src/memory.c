@@ -63,6 +63,8 @@ static void blackenObject(Obj* object) {
             markObject((Obj*)f->name);
             markObject((Obj*)f->module);
             markObject((Obj*)f->ownerClass);
+            markObject((Obj*)f->doc);
+            markObject((Obj*)f->annotations);
             int n = paramSlots(f);
             if (f->paramNames) for (int i = 0; i < n; i++) markObject((Obj*)f->paramNames[i]);
             markArray(&f->chunk.constants);

@@ -13,8 +13,9 @@
 #include "vm.h"
 
 #define BUNDLE_MAGIC "CPPRBNDL"
-#define BUNDLE_VERSION 3   /* 2: modules followed by named binary blobs (e.g. the gui plugin)
-                              3: keyword-only parameters, **kwargs, generators */
+#define BUNDLE_VERSION 4   /* 2: modules followed by named binary blobs (e.g. the gui plugin)
+                              3: keyword-only parameters, **kwargs, generators
+                              4: docstrings and annotations */
 
 /* ------------------------------------------------------------------ */
 /* Serialization                                                       */
@@ -52,6 +53,19 @@ void serializeFunction(void* sbv, ObjFunction* f) {
     int np = paramSlots(f);
     putI32(sb, np);
     for (int i = 0; i < np; i++) putStr(sb, f->paramNames[i]);
+    putStr(sb, f->doc);
+    /* annotations: string keys and values (users may have stored anything else: skip it) */
+    int na = 0;
+    Table* at = f->annotations ? &f->annotations->table : NULL;
+    for (int i = 0; at && i < at->entryCount; i++)
+        if (at->entries[i].live && IS_STRING(at->entries[i].key) && IS_STRING(at->entries[i].value)) na++;
+    putI32(sb, na);
+    for (int i = 0; at && i < at->entryCount; i++) {
+        Entry* e = &at->entries[i];
+        if (!e->live || !IS_STRING(e->key) || !IS_STRING(e->value)) continue;
+        putStr(sb, AS_STRING(e->key));
+        putStr(sb, AS_STRING(e->value));
+    }
     putI32(sb, f->chunk.count);
     sb_append(sb, (const char*)f->chunk.code, f->chunk.count);
     /* lines, run-length encoded */
@@ -159,6 +173,22 @@ static ObjFunction* readFunction(Reader* r, ObjModule* module) {
     f->paramNames = ALLOCATE(ObjString*, np > 0 ? np : 1);
     for (int i = 0; i < np; i++) f->paramNames[i] = NULL;
     for (int i = 0; i < np; i++) f->paramNames[i] = getStr(r);
+    f->doc = getStr(r);
+    int na = getI32(r);
+    if (r->bad || na < 0 || na > 4096) { vm_pop(); r->bad = true; return NULL; }
+    if (na > 0) f->annotations = newDict();
+    for (int i = 0; i < na && !r->bad; i++) {
+        ObjString* key = getStr(r);
+        if (key == NULL) { r->bad = true; break; }
+        vm_push(OBJ_VAL(key));
+        ObjString* value = getStr(r);
+        if (value != NULL) {
+            vm_push(OBJ_VAL(value));
+            tableSet(&f->annotations->table, OBJ_VAL(key), OBJ_VAL(value));
+            vm_pop();
+        }
+        vm_pop();
+    }
     int codeLen = getI32(r);
     if (r->bad || codeLen < 0 || r->pos + (size_t)codeLen > r->len) { vm_pop(); r->bad = true; return NULL; }
     const uint8_t* code = (const uint8_t*)r->d + r->pos;

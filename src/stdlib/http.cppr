@@ -405,7 +405,9 @@ def _prepare(method, url, params, data, json, headers, timeout, allow_redirects,
     else:
         args.extend(["-X", method])
     if isinstance(timeout, tuple):
-        args.extend(["--connect-timeout", str(timeout[0]), "--max-time", str(timeout[0] + timeout[1])])
+        args.extend(["--connect-timeout", str(timeout[0])])
+        if timeout[1] is not nil:   # (connect, nil): no limit once connected, for long streams
+            args.extend(["--max-time", str(timeout[0] + timeout[1])])
     elif timeout is not nil:
         args.extend(["--max-time", str(timeout)])
     if allow_redirects:

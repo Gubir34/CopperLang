@@ -158,6 +158,27 @@ static bool waitFor(Sock* k, bool write, const char* what) {
     return true;
 }
 
+#ifdef _WIN32
+/* WSAPoll does not report a failed non-blocking connect on every Windows version: select
+   reports it in the exception set */
+static bool waitConnect(Sock* k) {
+    fd_set w, x;
+    FD_ZERO(&w);
+    FD_ZERO(&x);
+    FD_SET(k->s, &w);
+    FD_SET(k->s, &x);
+    struct timeval tv;
+    tv.tv_sec = (long)k->timeout;
+    tv.tv_usec = (long)((k->timeout - (double)tv.tv_sec) * 1e6);
+    int r = select(0, NULL, &w, &x, &tv);
+    if (r == 0) return vm_raise(timeoutError, "timed out (connect)");
+    if (r < 0) return raiseErr(sockerrno, "connect");
+    return true;   /* SO_ERROR tells success from failure */
+}
+#else
+static bool waitConnect(Sock* k) { return waitFor(k, true, "connect"); }
+#endif
+
 /* (host, port) -> a resolved address */
 static bool resolve(Value addr, int family, int type, bool passive, struct sockaddr_storage* out, socklen_t* outLen) {
     if (!IS_TUPLE(addr) || AS_TUPLE(addr)->items.count < 2 || !IS_INT(AS_TUPLE(addr)->items.values[1]))
@@ -346,7 +367,7 @@ NATIVE(s_connect) {
 #endif
     bool ok = true;
     if (rc != 0 && pending) {
-        ok = waitFor(k, true, "connect");
+        ok = waitConnect(k);
         if (ok) {
             int soerr = 0;
             socklen_t sl = sizeof soerr;

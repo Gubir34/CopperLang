@@ -1,0 +1,48 @@
+# function attributes (__doc__, __annotations__, __defaults__...) and the inspect module
+import inspect
+
+def get_weather(city: str, unit: str = "celsius", *rest, verbose: bool = false, **extra) -> str:
+    """Get the current weather for a city.
+
+    Args:
+        city: The city name.
+    """
+    return city
+
+class Box:
+    "A box."
+    def __init__(self, w: int, h: list[int] = nil):
+        self.w = w
+    def area(self, scale: float = 1.0) -> float:
+        "The area."
+        return self.w * scale
+    def __call__(self, x):
+        return x
+
+def plain(a, b=2):
+    return a
+
+print(get_weather.__name__, get_weather.__module__, get_weather.__annotations__)
+print(get_weather.__defaults__, get_weather.__kwdefaults__, plain.__doc__, plain.__annotations__, plain.__kwdefaults__)
+print(repr(inspect.getdoc(get_weather)))
+print(inspect.signature(get_weather))
+print(inspect.signature(Box), inspect.signature(Box(1).area), inspect.signature(Box(2)), inspect.signature(plain))
+print(inspect.signature(lambda x, *, y=3: x), inspect.signature(fn (p, q=[1]) => p))
+sig = inspect.signature(get_weather)
+p = sig.parameters["unit"]
+print(p.name, p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD, p.default, p.annotation, sig.return_annotation)
+print(sig.parameters["rest"].kind == inspect.Parameter.VAR_POSITIONAL, sig.parameters["verbose"].kind == inspect.Parameter.KEYWORD_ONLY)
+print(sig.parameters["city"].default is inspect.Parameter.empty, list(sig.parameters.keys()))
+print(sig.bind("Oslo", "kelvin", 1, 2, verbose=true, x=1))
+try:
+    sig.bind()
+except TypeError as e:
+    print("TypeError:", e)
+b = Box(3)
+print(b.area.__self__ is b, b.area.__func__.__name__, b.area.__doc__, b.area.__name__, len.__name__, print.__doc__)
+print(inspect.isfunction(plain), inspect.ismethod(b.area), inspect.isbuiltin(len), inspect.isclass(Box), inspect.ismodule(inspect))
+try:
+    inspect.signature(len)
+except ValueError as e:
+    print("ValueError:", e)
+print(inspect.cleandoc("  First line.\n      indented\n    body\n\n"))

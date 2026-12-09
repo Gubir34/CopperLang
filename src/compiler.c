@@ -681,6 +681,41 @@ static void number(void) {
 
 static void compileFString(Token* t);
 
+/* the decoded value of the plain (non-f) string literals tok(from) .. tok(to - 1), concatenated */
+static ObjString* literalText(int from, int to) {
+    char* acc = NULL;
+    int accLen = 0;
+    for (int i = from; i < to; i++) {
+        const char* body; int len; bool raw, fs;
+        stringBody(tok(i), &body, &len, &raw, &fs);
+        int dlen;
+        char* d = decodeEscapes(body, len, raw, &dlen);
+        /* undo the f-string brace protection */
+        int w = 0;
+        for (int r = 0; r < dlen; r++) {
+            if (d[r] == '\\' && r + 1 < dlen && d[r + 1] == '{') continue;
+            d[w++] = d[r];
+        }
+        dlen = w;
+        acc = (char*)realloc(acc, accLen + dlen + 1);
+        memcpy(acc + accLen, d, dlen);
+        accLen += dlen;
+        free(d);
+    }
+    ObjString* s = copyString(acc ? acc : "", accLen);
+    free(acc);
+    return s;
+}
+
+/* a body starting at tok(pos) (after the ':') whose first statement is a plain string literal */
+static ObjString* docstring(int pos) {
+    if (tok(pos)->type != T_NEWLINE || tok(pos + 1)->type != T_INDENT) return NULL;
+    int k = pos + 2;
+    while (tok(k)->type == T_STRING) k++;
+    if (k == pos + 2 || tok(k)->type != T_NEWLINE) return NULL;
+    return literalText(pos + 2, k);
+}
+
 static void string(void) {
     /* concatenate adjacent literals; any f-string turns the whole thing into BUILD_STRING */
     int startPos = P.pos - 1;
@@ -691,28 +726,9 @@ static void string(void) {
         k++;
     }
     if (!anyF) {
-        char* acc = NULL;
-        int accLen = 0;
-        for (int i = startPos; i < k; i++) {
-            const char* body; int len; bool raw, fs;
-            stringBody(tok(i), &body, &len, &raw, &fs);
-            int dlen;
-            char* d = decodeEscapes(body, len, raw, &dlen);
-            /* undo the f-string brace protection */
-            int w = 0;
-            for (int r = 0; r < dlen; r++) {
-                if (d[r] == '\\' && r + 1 < dlen && d[r + 1] == '{') continue;
-                d[w++] = d[r];
-            }
-            dlen = w;
-            acc = (char*)realloc(acc, accLen + dlen + 1);
-            memcpy(acc + accLen, d, dlen);
-            accLen += dlen;
-            free(d);
-        }
+        ObjString* s = literalText(startPos, k);
         P.pos = k;
-        emitConstant(OBJ_VAL(copyString(acc ? acc : "", accLen)));
-        free(acc);
+        emitConstant(OBJ_VAL(s));
         return;
     }
     int parts = 0;
@@ -1651,6 +1667,30 @@ static void skipExpressionEx(bool stopAtEq) {
 
 static void skipExpression(void) { skipExpressionEx(false); }
 
+/* the source text of tokens [from, to), or NULL when the range is empty */
+static ObjString* tokenRangeText(int from, int to) {
+    if (to <= from) return NULL;
+    const char* s = tok(from)->start;
+    const char* e = tok(to - 1)->start + tok(to - 1)->length;
+    return copyString(s, (int)(e - s));
+}
+
+/* skip an annotation and keep its source text in the function's annotations (as with
+   `from __future__ import annotations` in Python: the text, not the evaluated value) */
+static void annotation(ObjFunction* f, ObjString* key, bool stopAtEq) {
+    vm_pushRoot(OBJ_VAL(key));
+    int from = P.pos;
+    skipExpressionEx(stopAtEq);
+    ObjString* text = tokenRangeText(from, P.pos);
+    if (text != NULL) {
+        vm_pushRoot(OBJ_VAL(text));
+        if (f->annotations == NULL) f->annotations = newDict();
+        tableSet(&f->annotations->table, OBJ_VAL(key), OBJ_VAL(text));
+        vm_popRoot();
+    }
+    vm_popRoot();
+}
+
 /* (a, b=1, *args, c, d=2, **kwargs); a bare * starts keyword-only parameters and / is ignored.
    Locals and paramNames follow the slot order: positional, *args, keyword-only, **kwargs. */
 static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
@@ -1689,7 +1729,7 @@ static void parameters(ParamInfo* info, TokenType closer, bool isMethod) {
             addLocal(name->start, name->length);
             names[count++] = copyString(name->start, name->length);
             vm_pushRoot(OBJ_VAL(names[count - 1]));
-            if (closer != T_COLON && match(T_COLON)) skipExpressionEx(true); /* annotation (ignored; lambdas have none) */
+            if (closer != T_COLON && match(T_COLON)) annotation(f, names[count - 1], true);   /* lambdas have none */
             if (star || starstar) {
                 if (star) f->hasRest = true;
                 else f->hasKwargs = true;
@@ -2774,9 +2814,10 @@ static void function(FunctionType type, Token* name) {
     consume(T_LPAREN, "expected '(' after function name");
     parameters(&info, T_RPAREN, type == TYPE_METHOD || type == TYPE_INIT);
     consume(T_RPAREN, "expected ')' after parameters");
-    if (match(T_ARROW)) skipExpression();   /* return annotation (ignored) */
+    if (match(T_ARROW)) annotation(current->function, copyString("return", 6), false);
     if (!check(T_COLON)) errorAtCurrent("expected ':' after function signature");
     prescanBody(P.pos + 1);
+    current->function->doc = docstring(P.pos + 1);
     block();
     ObjFunction* f = endCompiler();
     emitClosure(f, &c, &info);

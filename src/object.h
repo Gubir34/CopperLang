@@ -75,6 +75,8 @@ typedef struct {
     Chunk chunk;
     ObjString* name;
     ObjString** paramNames;  /* paramSlots() entries: positional, *rest, keyword-only, **kwargs */
+    ObjString* doc;          /* the docstring, or NULL */
+    ObjDict* annotations;    /* parameter (and "return") annotations as source text, or NULL */
     ObjModule* module;
     struct ObjClass* ownerClass;  /* set for methods, used by super */
     void* nativeCode;    /* compiled C version (copper build --native), or NULL */

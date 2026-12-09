@@ -923,6 +923,8 @@ ObjString* vm_format(Value v, ObjString* spec) {
 /* Attributes                                                          */
 /* ------------------------------------------------------------------ */
 
+static bool closureAttr(ObjClosure* c, ObjString* name, Value* out);
+
 static Value bindIfMethod(Value receiver, Value v) {
     if (IS_CLOSURE(v) || IS_NATIVE(v)) return OBJ_VAL(newBoundMethod(receiver, v));
     return v;
@@ -1028,13 +1030,71 @@ bool vm_getAttr(Value obj, ObjString* name, Value* out) {
                 break;
             }
             case OBJ_CLOSURE:
-                if (strcmp(name->chars, "__name__") == 0) { *out = OBJ_VAL(AS_CLOSURE(obj)->function->name); return true; }
+                if (closureAttr(AS_CLOSURE(obj), name, out)) return true;
+                break;
+            case OBJ_BOUND_METHOD: {
+                ObjBoundMethod* bm = AS_BOUND_METHOD(obj);
+                if (strcmp(name->chars, "__self__") == 0) { *out = bm->receiver; return true; }
+                if (strcmp(name->chars, "__func__") == 0) { *out = bm->method; return true; }
+                if (IS_CLOSURE(bm->method) && closureAttr(AS_CLOSURE(bm->method), name, out)) return true;
+                if (IS_NATIVE(bm->method) && strcmp(name->chars, "__name__") == 0) {
+                    const char* nn = AS_NATIVE(bm->method)->name;
+                    *out = OBJ_VAL(copyString(nn, (int)strlen(nn)));
+                    return true;
+                }
+                break;
+            }
+            case OBJ_NATIVE:
+                if (strcmp(name->chars, "__name__") == 0 || strcmp(name->chars, "__qualname__") == 0) {
+                    const char* nn = AS_NATIVE(obj)->name;
+                    *out = OBJ_VAL(copyString(nn, (int)strlen(nn)));
+                    return true;
+                }
+                if (strcmp(name->chars, "__doc__") == 0) { *out = NIL_VAL; return true; }
                 break;
             default:
                 break;
         }
     }
     return vm_raise(vm.attrError, "'%s' object has no attribute '%s'", valueTypeName(obj), name->chars);
+}
+
+/* function attributes: __name__, __doc__, __annotations__, __defaults__, __kwdefaults__, __module__ */
+static bool closureAttr(ObjClosure* c, ObjString* name, Value* out) {
+    ObjFunction* f = c->function;
+    const char* n = name->chars;
+    if (strcmp(n, "__name__") == 0 || strcmp(n, "__qualname__") == 0) { *out = OBJ_VAL(f->name); return true; }
+    if (strcmp(n, "__doc__") == 0) { *out = f->doc ? OBJ_VAL(f->doc) : NIL_VAL; return true; }
+    if (strcmp(n, "__annotations__") == 0) {
+        if (f->annotations == NULL) f->annotations = newDict();
+        *out = OBJ_VAL(f->annotations);
+        return true;
+    }
+    if (strcmp(n, "__defaults__") == 0) {
+        int count = f->numDefaults < c->numDefaults ? f->numDefaults : c->numDefaults;
+        *out = count > 0 ? OBJ_VAL(newTuple(count, c->defaults)) : NIL_VAL;
+        return true;
+    }
+    if (strcmp(n, "__kwdefaults__") == 0) {
+        if (f->kwDefaults == 0) { *out = NIL_VAL; return true; }
+        ObjDict* d = newDict();
+        vm_pushRoot(OBJ_VAL(d));
+        int kwStart = f->arity + (f->hasRest ? 1 : 0);
+        int rank = 0;
+        for (int j = 0; j < f->kwOnlyCount; j++) {
+            if (!((f->kwDefaults >> j) & 1)) continue;
+            int at = f->numDefaults + rank++;
+            if (at < c->numDefaults) tableSet(&d->table, OBJ_VAL(f->paramNames[kwStart + j]), c->defaults[at]);
+        }
+        vm_popRoot();
+        *out = OBJ_VAL(d);
+        return true;
+    }
+    if (strcmp(n, "__module__") == 0) {
+        *out = f->module && f->module->name ? OBJ_VAL(f->module->name) : NIL_VAL;
+        return true;
+    }
+    return false;
 }
 
 bool vm_isProperty(Value v) {

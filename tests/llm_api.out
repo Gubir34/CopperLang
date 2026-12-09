@@ -1,0 +1,45 @@
+{'type': 'object', 'properties': {'city': {'type': 'string', 'description': 'The city, e.g. Paris.'}, 'unit': {'type': 'string', 'description': 'celsius or fahrenheit.', 'default': 'celsius'}}, 'required': ['city']}
+Get the current weather for a city. sunny, 21 degrees in Oslo
+--- claude
+<llm.Claude claude-opus-5-5> model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=nil turns=1 said=Hello there
+model=claude-opus-5-5 max_tokens=2000 effort=high fallbacks=default thinking={'type': 'adaptive', 'display': 'summarized'} system=Be brief. turns=1 said=Hi
+true model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=nil turns=1 said=Stream this please
+Tool said: sunny, 21 degrees in Paris | echoed thinking,tool_use
+Tool said: sunny, 21 degrees in Rome | echoed thinking,tool_use
+Tool said: ValueError: no weather station in Paris (error) | echoed thinking,tool_use
+{'name': 'Ada', 'year': 1815}
+model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=nil turns=1 said=What is in this picture? images=image/png
+model=claude-haiku-5-5 max_tokens=16000 effort=nil fallbacks=nil thinking=nil system=nil turns=1 said=hi
+model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=nil thinking=nil system=nil turns=1 said=plain request
+model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=You are terse. turns=1 said=one
+model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=You are terse. turns=3 said=two
+4 {'input_tokens': 20, 'output_tokens': 12} end_turn
+RefusalError: cyber | This looks like malware. (category: cyber) | 4
+true refusal true cyber
+RefusalError: refusal true
+true claude-opus-4-8 served by the fallback ['fallback', 'text']
+tool_use [ToolCall('get_weather', {'city': 'Paris'})] toolu_1
+['text', 'text', 'message'] 7
+worked on try 2
+OverloadedError: 529 overloaded_error req_mock_529
+stream error: OverloadedError overloaded_error
+AuthenticationError: 401 authentication_error: invalid x-api-key (request id req_mock_401)
+ValueError: Claude API version 2026-10-21 has no temperature parameter (effort is the control: low, medium, high, xhigh, max)
+model=claude-opus-5-5 max_tokens=16000 effort=nil fallbacks=default thinking=nil system=nil turns=1 said=token from the environment
+AuthenticationError: no Claude credentials: run `ant auth login`, or set ANTHROPIC_API_KEY
+3 8 ['claude-opus-5-5', 'claude-haiku-5-5']
+APIConnectionError
+--- openai-compatible
+model=gpt-test system=Sys. temperature=0.2 max_tokens=99 auth=true turns=2 said=hello
+model=gpt-test system=Sys. temperature=0.2 max_tokens=99 auth=true turns=2 said=hello stream
+Tool said: sunny, 21 degrees in Paris | after 1 call
+Tool said: sunny, 21 degrees in Paris | after 1 call
+{'name': 'Ada', 'year': 1815}
+model=gpt-test system=Sys. temperature=0.2 max_tokens=99 auth=true turns=4 said=second 4 {'input_tokens': 24, 'output_tokens': 12}
+tool_use [ToolCall('get_weather', {'city': 'Paris'})]
+model=llama3.2 system=nil temperature=nil max_tokens=nil auth=false turns=1 said=local model
+model=llama3.2 system=nil temperature=nil max_tokens=nil auth=false turns=1 said=2 parts
+['llama3.2', 'qwen3'] [[6, 3, 1.0], [4, 0, 1.0]] [2, 2, 1.0]
+AuthenticationError: 401 invalid_request_error
+<llm.LMStudio qwen3 at http://localhost:1234/v1> <llm.Ollama llama3.2 at http://localhost:11434/v1>
+done

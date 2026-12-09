@@ -922,6 +922,53 @@ NATIVE(slice_eq) {
     RETURN(BOOL_VAL(true));
 }
 
+/* __copper_signature__(fn): the parameters of a CopperLang function or bound method, for
+   inspect.signature: a list of (name, kind, has_default, default) tuples, where kind is
+   0 positional-or-keyword, 1 *args, 2 keyword-only, 3 **kwargs. A bound method leaves out self. */
+NATIVE(n_copper_signature) {
+    UNUSED;
+    Value fn = args[0];
+    if (IS_BOUND_METHOD(fn)) fn = AS_BOUND_METHOD(fn)->method;
+    if (!IS_CLOSURE(fn))
+        return vm_raise(vm.valueError, "no signature found for %s", valueTypeName(args[0]));
+    ObjClosure* c = AS_CLOSURE(fn);
+    ObjFunction* f = c->function;
+    ObjList* out = newList();
+    vm_pushRoot(OBJ_VAL(out));
+    int firstDefault = f->arity - f->numDefaults;
+    int kwStart = f->arity + (f->hasRest ? 1 : 0);
+    int slots = kwStart + f->kwOnlyCount + (f->hasKwargs ? 1 : 0);
+    int rank = 0;
+    for (int i = 0; i < slots; i++) {
+        Value item[4];
+        item[0] = OBJ_VAL(f->paramNames[i]);
+        item[2] = BOOL_VAL(false);
+        item[3] = NIL_VAL;
+        if (i < f->arity) {
+            item[1] = INT_VAL(0);
+            int d = i - firstDefault;
+            if (d >= 0 && d < c->numDefaults) { item[2] = BOOL_VAL(true); item[3] = c->defaults[d]; }
+        } else if (f->hasRest && i == f->arity) {
+            item[1] = INT_VAL(1);
+        } else if (i < kwStart + f->kwOnlyCount) {
+            item[1] = INT_VAL(2);
+            int j = i - kwStart;
+            if ((f->kwDefaults >> j) & 1) {
+                int at = f->numDefaults + rank++;
+                if (at < c->numDefaults) { item[2] = BOOL_VAL(true); item[3] = c->defaults[at]; }
+            }
+        } else {
+            item[1] = INT_VAL(3);
+        }
+        ObjTuple* t = newTuple(4, item);
+        vm_pushRoot(OBJ_VAL(t));
+        writeValueArray(&out->items, OBJ_VAL(t));
+        vm_popRoot();
+    }
+    vm_popRoot();
+    RETURN(OBJ_VAL(out));
+}
+
 /* __import__(name): imports a module by name at run time and returns it */
 NATIVE(n_import) {
     UNUSED;
@@ -2086,6 +2133,7 @@ void initBuiltins(void) {
     defineNative(&vm.sliceClass->methods, "__eq__", slice_eq, 2, 2);
     defineNative(b, "__copper_slice__", n_copper_slice, 3, 3);
     defineNative(b, "__import__", n_import, 1, 1);
+    defineNative(b, "__copper_signature__", n_copper_signature, 1, 1);
     vm.propertyClass = defineNativeClass(b, "property", NULL);
     defineNative(&vm.propertyClass->methods, "__init__", p_init, 1, 3);
     defineNative(&vm.propertyClass->methods, "setter", p_setter, 2, 2);

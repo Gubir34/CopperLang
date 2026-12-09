@@ -1,0 +1,179 @@
+# inspect: look at functions and classes at run time (a subset of Python's inspect).
+# Annotations are kept as source text, as with `from __future__ import annotations` in Python.
+
+
+class _Empty:
+    def __repr__(self):
+        return "<empty>"
+
+
+_empty = _Empty()
+
+
+class Parameter:
+    POSITIONAL_ONLY = 0
+    POSITIONAL_OR_KEYWORD = 1
+    VAR_POSITIONAL = 2
+    KEYWORD_ONLY = 3
+    VAR_KEYWORD = 4
+    empty = _empty
+
+    def __init__(self, name, kind, default=_empty, annotation=_empty):
+        self.name = name
+        self.kind = kind
+        self.default = default
+        self.annotation = annotation
+
+    def __str__(self):
+        s = self.name
+        if self.kind == Parameter.VAR_POSITIONAL:
+            s = "*" + s
+        elif self.kind == Parameter.VAR_KEYWORD:
+            s = "**" + s
+        if self.annotation is not _empty:
+            s += ": " + str(self.annotation)
+        if self.default is not _empty:
+            s += (" = " if self.annotation is not _empty else "=") + repr(self.default)
+        return s
+
+    def __repr__(self):
+        return "<Parameter \"" + str(self) + "\">"
+
+    def __eq__(self, other):
+        return (isinstance(other, Parameter) and self.name == other.name and self.kind == other.kind and
+                self.default == other.default and self.annotation == other.annotation)
+
+
+class Signature:
+    empty = _empty
+
+    def __init__(self, parameters=nil, return_annotation=_empty):
+        self.parameters = {}
+        for p in parameters or []:
+            self.parameters[p.name] = p
+        self.return_annotation = return_annotation
+
+    def bind(self, *args, **kwargs):
+        """Map the arguments to parameter names as a call would (raises TypeError if they don't fit)."""
+        bound = {}
+        params = list(self.parameters.values())
+        i = 0
+        for p in params:
+            if p.kind == Parameter.VAR_POSITIONAL:
+                bound[p.name] = tuple(args[i:])
+                i = len(args)
+            elif p.kind == Parameter.POSITIONAL_OR_KEYWORD and i < len(args):
+                bound[p.name] = args[i]
+                i += 1
+        if i < len(args):
+            raise TypeError("too many positional arguments")
+        extra = {}
+        for k, v in kwargs.items():
+            p = self.parameters.get(k)
+            if p is not nil and p.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+                if k in bound:
+                    raise TypeError("multiple values for argument '" + k + "'")
+                bound[k] = v
+            else:
+                extra[k] = v
+        for p in params:
+            if p.kind == Parameter.VAR_KEYWORD:
+                bound[p.name] = extra
+                extra = {}
+            elif p.name not in bound and p.kind != Parameter.VAR_POSITIONAL and p.default is _empty:
+                raise TypeError("missing a required argument: '" + p.name + "'")
+        if extra:
+            raise TypeError("got an unexpected keyword argument '" + list(extra.keys())[0] + "'")
+        return bound
+
+    def __str__(self):
+        parts = []
+        star = false
+        for p in self.parameters.values():
+            if p.kind == Parameter.KEYWORD_ONLY and not star:
+                parts.append("*")
+                star = true
+            if p.kind == Parameter.VAR_POSITIONAL:
+                star = true
+            parts.append(str(p))
+        s = "(" + ", ".join(parts) + ")"
+        if self.return_annotation is not _empty:
+            s += " -> " + str(self.return_annotation)
+        return s
+
+    def __repr__(self):
+        return "<Signature " + str(self) + ">"
+
+
+_KINDS = [Parameter.POSITIONAL_OR_KEYWORD, Parameter.VAR_POSITIONAL, Parameter.KEYWORD_ONLY, Parameter.VAR_KEYWORD]
+
+
+def signature(obj):
+    """The Signature of a function, bound method, class (its __init__) or callable instance."""
+    target = obj
+    if isclass(obj):
+        init = getattr(obj, "__init__", nil)
+        return signature(init) if init is not nil else Signature()
+    if type(obj) not in ("function", "builtin") and hasattr(obj, "__call__"):
+        target = obj.__call__
+    raw = __copper_signature__(target)
+    annotations = getattr(target, "__annotations__", nil) or {}
+    params = []
+    for name, kind, has_default, default in raw:
+        params.append(Parameter(name, _KINDS[kind], default if has_default else _empty,
+                                annotations.get(name, _empty)))
+    return Signature(params, annotations.get("return", _empty))
+
+
+def cleandoc(doc):
+    """A docstring without its indentation and leading or trailing blank lines (as Python's)."""
+    lines = doc.replace("\t", "        ").split("\n")
+    margin = nil
+    for line in lines[1:]:
+        content = len(line.lstrip())
+        if content:
+            indent = len(line) - content
+            margin = indent if margin is nil else min(margin, indent)
+    out = [lines[0].lstrip()]
+    for line in lines[1:]:
+        out.append(line[margin:] if margin is not nil else line)
+    while out and not out[-1]:
+        out.pop()
+    while out and not out[0]:
+        out.pop(0)
+    return "\n".join(out)
+
+
+def getdoc(obj):
+    doc = getattr(obj, "__doc__", nil)
+    if not isinstance(doc, str):
+        return nil
+    return cleandoc(doc)
+
+
+def isfunction(obj):
+    return type(obj) == "function" and not hasattr(obj, "__self__")
+
+
+def ismethod(obj):
+    return type(obj) == "function" and hasattr(obj, "__self__")
+
+
+def isbuiltin(obj):
+    return type(obj) == "builtin"
+
+
+def isclass(obj):
+    return type(obj) == "class"
+
+
+def ismodule(obj):
+    return type(obj) == "module"
+
+
+def isgenerator(obj):
+    return type(obj) == "generator"
+
+
+def isroutine(obj):
+    return isfunction(obj) or ismethod(obj) or isbuiltin(obj)

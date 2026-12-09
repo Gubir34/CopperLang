@@ -90,6 +90,8 @@ ObjFunction* newFunction(ObjModule* module) {
     f->upvalueCount = 0;
     f->name = NULL;
     f->paramNames = NULL;
+    f->doc = NULL;
+    f->annotations = NULL;
     f->module = module;
     f->ownerClass = NULL;
     initChunk(&f->chunk);

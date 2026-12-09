@@ -99,8 +99,9 @@ list/dict/set comprehensions, generators (`yield`, `yield from`, generator expre
 slicing (also `xs[1:3] = ...` and `del xs[::2]`), f-strings with format specs, tuples, sets,
 unpacking (`a, *rest = xs`, `[*a, *b]`, `{**a, **b}`), default, keyword-only (`def f(a, *, key)`)
 and `*args`/`**kwargs` parameters, `f(*args, **kwargs)`, decorators, closures with
-`nonlocal`/`global`, `match/case`, `assert`, `del`, `:=`, type annotations (accepted, not
-checked), `lambda x: x * 2` (also written `fn(x) => x * 2`).
+`nonlocal`/`global`, `match/case`, `assert`, `del`, `:=`, type annotations (not checked; a
+function keeps them as text in `__annotations__`, next to `__doc__` and `__defaults__`, and
+`inspect.signature` reads them), `lambda x: x * 2` (also written `fn(x) => x * 2`).
 
 ```python
 def read_words(path):
@@ -138,12 +139,13 @@ follow their Python namesakes:
 |------|---------|
 | text | `re`, `string`, `textwrap`, `json`, `csv`, `base64`, `hashlib` (md5, sha1, sha2) |
 | data | `collections` (`Counter`, `defaultdict`, `deque`, `namedtuple`, `ChainMap`), `dataclasses`, `heapq`, `bisect`, `copy` |
-| functions | `itertools`, `functools` (`lru_cache`, `partial`, `reduce`, `cached_property`, ...), `operator` |
+| functions | `itertools`, `functools` (`lru_cache`, `partial`, `reduce`, `cached_property`, ...), `operator`, `inspect` |
 | numbers | `math`, `random`, `statistics`, `secrets` |
 | time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
 | binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
 | network | `http` (requests-style client), `web` (Flask-style server), `socket`, `select` (see Web APIs) |
+| AI | `llm` (Claude and OpenAI-compatible models, tools, streaming; see llm) |
 | other | `uuid`, `logging` |
 | interfaces | `tui` (terminal UI), `gui` (native widgets), both described below |
 
@@ -173,6 +175,8 @@ Things that differ from Python on purpose:
   non-ASCII text stays readable; pass `ensure_ascii=True` for Python's `\u` escapes.
 * `itertools.groupby` yields lists, `OrderedDict` is `dict`, `os.name` is `"linux"`,
   `"macos"` or `"windows"`, and `type(x)` gives the type's name as a string.
+* Annotations are not evaluated: `f.__annotations__` holds their source text, as in Python
+  with `from __future__ import annotations`.
 
 Built-in functions include `print`, `input`, `open`, `len`, `range`, `enumerate`, `zip`,
 `map`, `filter`, `sorted`, `reversed`, `min`/`max`, `sum`, `any`/`all`, `next`, `iter`,
@@ -253,6 +257,60 @@ with http.get("https://example.com/stream", stream=True) as r:   # read as it ar
   cookies. Header values never appear on curl's command line.
 * `socket` (TCP and UDP, `create_server`, `create_connection`, timeouts, IPv6) and `select`
   are there for other protocols; `subprocess.Popen` talks to programs while they run.
+
+## llm: Claude and other language models
+
+`llm` talks to the Claude API and to any server with an OpenAI-compatible chat API (OpenAI,
+Ollama, LM Studio, vLLM, llama.cpp, OpenRouter...), over plain HTTP with no SDK.
+
+```python
+import llm, serial
+
+claude = llm.Claude()                     # claude-opus-5-5 unless model= says otherwise
+print(claude.ask("Explain PWM in one sentence."))
+
+for text in claude.stream("Write a haiku about solder."):
+    print(text, end="")
+
+board = serial.Serial("/dev/ttyUSB0", 115200, timeout=2)
+
+@llm.tool
+def read_sensor(pin: int) -> float:
+    """Read the voltage on one of the board's analog pins.
+
+    Args:
+        pin: The pin number, 0-5.
+    """
+    board.write_line("READ " + str(pin))  # the board's firmware answers with the voltage
+    return float(board.read_line())
+
+print(claude.ask("Is pin 3 above 2.5 V?", tools=[read_sensor]))   # Claude calls it, then answers
+
+chat = claude.chat(system="You are a terse embedded systems expert.")
+chat.send("What is a watchdog timer?")
+chat.send("And on the ESP32?")            # remembers the conversation
+
+local = llm.Ollama("llama3.2")            # or llm.LMStudio(...), llm.OpenAI("model", base_url=...)
+print(local.ask("Hello!"), local.embed("vectors for search"))
+```
+
+* Sign in for Claude with `ant auth login`, or set `ANTHROPIC_API_KEY` (also read:
+  `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and `api_key=`/`base_url=` arguments).
+  OpenAI-compatible servers use `OPENAI_API_KEY` and `OPENAI_BASE_URL`; local ones need no key.
+* `ask` returns the text, `create` the whole reply (`Message`: `text`, `tool_calls`,
+  `stop_reason`, `usage`, `model`, `content`). `schema={...}` (a JSON schema) returns parsed
+  JSON, `llm.image("photo.jpg")` goes in a list prompt next to text.
+* Tools take their name, description and parameter schema from the function's name,
+  docstring (`Args:` section) and annotations; `ask`, `stream` and `chat` run the calls until
+  the model answers. A tool's exception goes back to the model as an error result.
+* Claude: `effort="low" | "medium" | "high" | "xhigh" | "max"` sets how hard the model thinks
+  (the default model's default is `medium`), `thinking="summarized"` returns its reasoning in
+  `Message.thinking`. Requests opt into server-side fallbacks: when a safety classifier declines
+  one, the API re-runs it on another model (`Message.fell_back`); `fallbacks=nil` turns that off.
+  If even that declines, `llm.RefusalError` is raised (`.category` says why).
+* Errors are `llm.AuthenticationError`, `RateLimitError`, `OverloadedError`, ... (all
+  `llm.APIError`, with `.status`, `.type` and `.request_id`); 429 and 5xx answers are retried
+  with backoff first.
 
 ## Talking to boards: serial ports and binary data
 
@@ -479,7 +537,8 @@ examples/       demo programs
 ## Status
 
 * Done: interpreter, REPL, standard library, packages, ffi, the python bridge, tui, gui,
-  `copper build` (bytecode bundles, and native code through the system C compiler or LLVM).
+  web APIs, serial ports, `llm`, `copper build` (bytecode bundles, and native code through
+  the system C compiler or LLVM).
 * Next: faster native code through type specialization (unboxed ints and floats).
 
 ## License
