@@ -939,4 +939,5 @@ void registerStdlib(void) {
     registerRe();
     registerHashing();
     registerSystem();
+    registerFfi();
 }

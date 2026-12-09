@@ -50,12 +50,21 @@ def _expand(base, parts, recursive, hidden):
                 continue
             yield from _expand(full, rest, recursive, hidden)
 
-def iglob(pathname, recursive=false, include_hidden=false):
-    parts = _split(pathname)
-    base = ""
+def _root(pathname, parts):
+    """the part of an absolute path that is not matched: "/", "C:\\" or "\\\\server\\share\\" """
+    if os.name == "windows":
+        if len(parts) >= 4 and parts[0] == "" and parts[1] == "" and pathname[:2] in ("\\\\", "//"):
+            return "\\\\" + parts[2] + "\\" + parts[3] + "\\", parts[4:]
+        if parts and len(parts[0]) == 2 and parts[0][1] == ":":
+            if len(parts) > 1:
+                return parts[0] + "\\", parts[1:]
+            return parts[0], []
     if parts and parts[0] == "":
-        base = "/"
-        parts = parts[1:]
+        return "/", parts[1:]
+    return "", parts
+
+def iglob(pathname, recursive=false, include_hidden=false):
+    base, parts = _root(pathname, _split(pathname))
     seen = {}
     for p in _expand(base, parts, recursive, include_hidden):
         if p not in seen:

@@ -5,7 +5,7 @@ r = subprocess.run("echo hello", shell=True, capture_output=True)
 print(type(r), r.returncode, r.stdout.strip())
 r = subprocess.run("echo out&& echo err 1>&2&& exit 3", shell=True, capture_output=True)
 print(r.returncode, r.stdout.strip(), r.stderr.strip())
-print(subprocess.check_output(["sort"], input="b\na\n").split())
+print(subprocess.check_output(["findstr", "x"] if win else ["grep", "x"], input="ax\nb\ncx\n").split())
 try:
     subprocess.run("exit 1", shell=True, check=True)
 except subprocess.CalledProcessError as e:
@@ -25,7 +25,7 @@ os.rmdir(here)
 env = os.environ.copy()
 env["COPPER_FOO"] = "bar"
 print(subprocess.run("echo %COPPER_FOO%" if win else "echo $COPPER_FOO", shell=True, env=env, capture_output=True).stdout.strip())
-print(subprocess.which("sort") != nil, subprocess.which("nope-xyz"))
+print(subprocess.which("findstr" if win else "grep") != nil, subprocess.which("nope-xyz"))
 
 print(sys.platform in ["linux", "darwin", "win32"], sys.version.startswith("CopperLang"), type(sys.argv), sys.maxsize)
 print(os.getcwd() != "", os.path.basename("/a/b/c.txt"), os.path.dirname("/a/b/c.txt"), os.path.splitext("x/y.tar.gz"), os.path.splitext(".bashrc"))

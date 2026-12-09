@@ -180,6 +180,51 @@ Your own modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` 
 the importing file's directory, the main script's directory, the current directory, the
 directories in `COPPER_PATH`, `copper_modules/` and `~/.copper/packages/`.
 
+## ffi: C libraries
+
+`ffi` calls functions in shared libraries (`.so`, `.dll`, `.dylib`) directly, with no
+compiler and no libffi: declare them with C prototypes, or call them undeclared and let
+the argument values decide the types.
+
+```python
+import ffi
+
+libm = ffi.load("m")                      # libm.so.6 / libSystem.dylib / msvcrt.dll
+libm.cdef("double pow(double x, double y);")
+print(libm.pow(2, 10))                    # 1024.0
+
+libc = ffi.load("c")
+libc.cdef("""
+    int sprintf(char *buf, const char *fmt, ...);
+    void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
+""")
+out = ffi.alloc(64)                       # memory C can write into
+libc.sprintf(out, "%s has %d items", "cart", 3)
+print(out.string())
+
+@ffi.callback("int", ["const void*", "const void*"])
+def by_value(a, b):                       # C calls back into CopperLang
+    return ffi.read(a, "int") - ffi.read(b, "int")
+
+Point = ffi.Struct("Point", [("x", "int"), ("y", "double"), ("name", "char", 16)])
+p = Point(x=1, y=2.5, name="start")       # passes to C as a pointer
+```
+
+* `ffi.load(name)` takes a path or a short name (`"c"`, `"m"`, `"sqlite3"`, `"user32"`);
+  `ffi.load()` is the running program. `lib.cdef(...)` declares functions (also variadic
+  ones), `lib.func(name, restype, argtypes)` does the same without C syntax, and an
+  undeclared `lib.name(...)` returns an `int`.
+* Types: `void`, `bool`, `char`, `short`, `int`, `long`, `long long`, `int8_t`...`uint64_t`,
+  `size_t`, `float`, `double`, any pointer (`void*`, `int*`, ...), and `char*`, which turns
+  into a str (pass a `Buffer` where C writes the text). `ffi.typedef("handle_t", "void*")`
+  adds names; common Windows ones (`HANDLE`, `DWORD`, ...) are there already.
+* Pointers accept `nil`, ints (addresses), str (read-only), `Buffer`s from `ffi.alloc(n)` or
+  `ffi.buffer(data)`, struct values and callbacks. `ffi.read`/`ffi.write` access memory at
+  an address, `ffi.string(addr)` reads a C string, `ffi.errno()` gives `errno` after a call.
+* Callbacks run on the calling thread, and a callback object must stay alive while C may
+  call it; an exception raised in one comes out of the C call that ran it.
+* Works on 64-bit x86 and ARM (Linux, macOS, Windows). Structs pass by pointer, not by value.
+
 ## tui: terminal interfaces
 
 Pure ANSI escape codes (no ncurses), works on Linux, macOS and Windows 10+ terminals.
@@ -286,8 +331,8 @@ animation).
 ```
 src/            lexer, compiler, VM, GC, builtins, bundler, native code generator,
                 platform layer
-src/modules/    native modules (math, time, random, os, json, re, hashlib, subprocess, ...),
-                tui, gui
+src/modules/    native modules (math, time, random, os, json, re, hashlib, subprocess, ffi,
+                ...), tui, gui
 src/stdlib/     standard library modules written in CopperLang (embedded at build time)
 third_party/    libui-ng (MIT)
 tests/          *.cppr scripts with expected *.out output (run by ctest)

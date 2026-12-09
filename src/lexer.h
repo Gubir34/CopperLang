@@ -18,7 +18,7 @@ typedef enum {
     T_NAME, T_INT, T_FLOAT, T_STRING, T_FSTRING,
     /* keywords */
     T_AND, T_AS, T_ASSERT, T_BREAK, T_CASE /* unused: soft keyword */, T_CLASS, T_CONTINUE, T_DEF, T_DEL,
-    T_ELIF, T_ELSE, T_EXCEPT, T_FALSE, T_FINALLY, T_FN, T_LAMBDA, T_FOR, T_FROM, T_GLOBAL,
+    T_ELIF, T_ELSE, T_EXCEPT, T_FALSE, T_FINALLY, T_FN /* unused: fn is a soft keyword */, T_LAMBDA, T_FOR, T_FROM, T_GLOBAL,
     T_IF, T_IMPORT, T_IN, T_IS, T_MATCH, T_NIL, T_NONLOCAL, T_NOT, T_OR, T_PASS,
     T_RAISE, T_RETURN, T_TRUE, T_TRY, T_WHILE, T_WITH, T_YIELD,   /* keep T_YIELD last */
     /* layout */

@@ -1078,6 +1078,9 @@ static bool setAttr(Value obj, ObjString* name, Value value) {
     return vm_raise(vm.attrError, "cannot set attribute '%s' on '%s' object", name->chars, valueTypeName(obj));
 }
 
+/* attribute assignment as `obj.name = value` does it: __setattr__, property setters, class flags */
+bool vm_setAttr(Value obj, ObjString* name, Value value) { return setAttr(obj, name, value); }
+
 /* ------------------------------------------------------------------ */
 /* Arithmetic / comparison                                             */
 /* ------------------------------------------------------------------ */

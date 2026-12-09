@@ -1,0 +1,32 @@
+true true
+42 int64 ['int64', 'int64'] false
+654321.0
+3.375 0.30000001192092896
+3311.0
+hello, dünya hello, nobody
+60 0 6.875
+200 -5 -7 1.8446744073709552e+19 true nil -53
+84
+5.0
+36 [(0, 0, 0), (1, 2, 3), (2, 4, 6), (3, 6, 9)]
+2750
+ValueError: from callback 7
+nil [0, 1, 4, 9, 16] 20 1 [0, 0, 0, 0, 1, 0, 0, 0]
+24 8 16 24 Point(x=5, y=1.25, tag='A1') A1
+1006.25
+Point(x=15, y=2.5, tag='moved') {'x': 15, 'y': 2.5, 'tag': 'moved'} 15
+40 8 32 3 [7, -8, 9] Pair(a=1, b=Point(x=3, y=0.0, tag=''), c=[7, -8, 9])
+7 héllo h� [1, 2, 3] 8 true
+2 1 8
+true nil
+6 42 1024.0 -3.0
+13 x=42 (3.14) A
+[1, 2, 3, 5, 7, 9]
+123 abc nil
+77 nil true nil
+3
+AttributeError: symbol 'no_such_function_xyz'
+OSError: cannot load library 'no-such-lib-xyz'
+TypeError: add() takes 2 arguments (1 given)
+TypeError: add() argument 1: expected an int, got str
+ValueError: unknown ffi type 'quux'

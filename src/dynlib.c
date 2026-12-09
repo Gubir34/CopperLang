@@ -22,6 +22,30 @@ void* dynlib_symbol(void* lib, const char* name) {
     return (void*)GetProcAddress((HMODULE)lib, name);
 }
 
+void* dynlib_openEx(const char* path, int flags, char* err, size_t errSize) {
+    (void)flags;
+    if (!path) return (void*)GetModuleHandleW(NULL);
+    wchar_t wpath[MAX_PATH * 4];
+    HMODULE h = NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, (int)(sizeof wpath / sizeof wpath[0])) > 0)
+        h = LoadLibraryW(wpath);
+    else
+        h = LoadLibraryA(path);
+    if (!h) {
+        DWORD code = GetLastError();
+        char msg[256] = "";
+        FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, msg, sizeof msg, NULL);
+        size_t n = strlen(msg);
+        while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r' || msg[n - 1] == '.')) msg[--n] = '\0';
+        snprintf(err, errSize, "%s: %s (error %lu)", path, n ? msg : "LoadLibrary failed", (unsigned long)code);
+    }
+    return (void*)h;
+}
+
+void dynlib_close(void* lib) {
+    if (lib && (HMODULE)lib != GetModuleHandleW(NULL)) FreeLibrary((HMODULE)lib);
+}
+
 char* dynlib_tempDir(void) {
     char buf[MAX_PATH + 1];
     DWORD n = GetTempPathA(sizeof buf, buf);
@@ -91,6 +115,16 @@ void* dynlib_open(const char* path, char* err, size_t errSize) {
 }
 
 void* dynlib_symbol(void* lib, const char* name) { return dlsym(lib, name); }
+
+void* dynlib_openEx(const char* path, int flags, char* err, size_t errSize) {
+    void* h = dlopen(path, RTLD_NOW | ((flags & DYNLIB_GLOBAL) ? RTLD_GLOBAL : RTLD_LOCAL));
+    if (!h) snprintf(err, errSize, "%s", dlerror());
+    return h;
+}
+
+void dynlib_close(void* lib) {
+    if (lib) dlclose(lib);
+}
 
 char* dynlib_tempDir(void) {
     const char* t = getenv("TMPDIR");

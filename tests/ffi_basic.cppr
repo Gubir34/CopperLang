@@ -1,0 +1,117 @@
+import ffi, sys
+print(ffi.supported, ffi.platform in ["sysv-x86_64", "win64", "arm64", "arm64-apple", "arm64-windows"])
+
+# functions compiled into copper itself exercise every argument-passing path
+T = ffi._selftest
+add = ffi.function(T("add"), "int64_t", ["int64_t", "int64_t"], name="add")
+print(add(2, 40), add.restype, add.argtypes, add.variadic)
+mix = ffi.function(T("mix"), "double", ["int", "double", "float", "short", "double", "unsigned char"])
+print(mix(1, 2.0, 3.0, 4, 5.0, 6))
+fmul = ffi.function(T("fmul"), "float", ["float", "float"])
+print(fmul(1.5, 2.25), fmul(0.1, 3))
+many = ffi.function(T("many"), "double", ["int"] * 10 + ["double", "double", "float"] + ["double"] * 7 + ["int"])
+print(many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21))
+greet = ffi.function(T("greet"), "const char*", ["const char*"])
+print(greet("dünya"), greet(nil))
+sum_ints = ffi.function(T("sum_ints"), "int", ["int"], variadic=true)
+sum_mixed = ffi.function(T("sum_mixed"), "double", ["int"], variadic=true)
+print(sum_ints(3, 10, 20, 30), sum_ints(0), sum_mixed(3, 1, 0.5, 2, 0.25, 3, 0.125))
+print(ffi.function(T("ubyte"), "uint8_t", [])(), ffi.function(T("sbyte"), "int8_t", [])(), ffi.function(T("neg32"), "int", [])(),
+      ffi.function(T("umax"), "uint64_t", [])(), ffi.function(T("not"), "bool", ["bool"])(false), ffi.function(T("null"), "void*", [])(),
+      ffi.function(T("short"), "short", ["short", "unsigned short", "signed char"])(-100, 50, -3))
+
+# callbacks
+apply = ffi.function(T("apply"), "int64_t", ["void*", "int64_t", "int64_t"])
+print(apply(ffi.callback(lambda a, b: a * 10 + b, "int64_t", ["int64_t", "int64_t"]), 4, 2))
+@ffi.callback("double", ["int32_t", "double"])
+def scale(n, x):
+    return n * x
+print(ffi.function(T("apply_fp"), "double", ["void*", "int32_t", "double"])(scale, 3, 1.5))
+calls = []
+def three(a, b, c):
+    calls.append((a, b, c))
+    return a + b + c
+apply_many = ffi.function(T("apply_many"), "int", ["void*", "int"])
+print(apply_many(ffi.callback(three, "int", ["int", "int", "int"]), 4), calls)
+total = 0
+for i in range(50):
+    total += apply(ffi.callback(lambda a, b: a + b + i, "int64_t", ["int64_t", "int64_t"]), 1, 2)
+print(total)
+@ffi.callback("int64_t", ["int64_t", "int64_t"])
+def boom(a, b):
+    raise ValueError("from callback " + str(a))
+try:
+    apply(boom, 7, 1)
+except ValueError as e:
+    print("ValueError:", e)
+
+# memory and structs
+fill = ffi.function(T("fill"), "void", ["int32_t*", "int"])
+buf = ffi.alloc(4 * 5)
+print(fill(buf, 5), [buf.read("int32_t", 4 * i) for i in range(5)], len(buf), buf[4], buf.tobytes(8))
+Point = ffi.Struct("Point", [("x", "int32_t"), ("y", "double"), ("tag", "char", 8)])
+p = Point(x=5, y=1.25, tag="A1")
+print(Point.size, Point.offsetof("y"), Point.offsetof("tag"), ffi.sizeof(Point), p, p.tag)
+print(ffi.function(T("point"), "double", ["void*"])(p))
+ffi.function(T("move"), "void", ["void*", "int"])(p, 10)
+print(p, p.todict(), Point.at(p.address).x)
+Pair = ffi.Struct("Pair", [("a", "uint8_t"), ("b", Point), ("c", "int16_t", 3)])
+q = Pair(a=1, c=[7, -8, 9])
+q.b.x = 3
+print(Pair.size, Pair.offsetof("b"), Pair.offsetof("c"), q.b.x, q.c, q)
+text = ffi.buffer("héllo")
+print(len(text), text.string(), ffi.string(text, 2), ffi.buffer([1, 2, 3]).tobytes(), ffi.sizeof("long long"), ffi.sizeof("char*") >= 4)
+ffi.typedef("score_t", "int16_t")
+print(ffi.sizeof("score_t"), ffi.sizeof("unsigned char"), ffi.sizeof("double"))
+
+# the C library
+libc = ffi.load("c")
+libm = ffi.load("m")
+print(ffi.find_library("m") is not nil, ffi.find_library("no-such-lib-xyz"))
+libc.cdef("""
+    size_t strlen(const char *s);
+    int abs(int);
+    int sprintf(char *buf, const char *fmt, ...);   /* variadic */
+    void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
+    char *getenv(const char *name);
+    long strtol(const char *s, char **end, int base);
+""")
+libm.cdef("double pow(double x, double y); double floor(double);")
+print(libc.strlen("héllo"), libc.abs(-42), libm.pow(2, 10), libm.floor(-2.5))
+out = ffi.alloc(64)
+print(libc.sprintf(out, "%s=%d (%.2f) %c", "x", 42, 3.14159, 65), out.string())
+arr = ffi.alloc(4 * 6)
+for i, v in enumerate([5, 3, 9, 1, 7, 2]):
+    arr.write("int", v, 4 * i)
+@ffi.callback("int", ["const void*", "const void*"])
+def cmp(a, b):
+    return ffi.read(a, "int") - ffi.read(b, "int")
+libc.qsort(arr, 6, 4, cmp)
+print([arr.read("int", 4 * i) for i in range(6)])
+end = ffi.alloc(8)
+print(libc.strtol("123abc", end, 10), ffi.string(ffi.read(end, "void*")), libc.getenv("COPPER_NO_SUCH_VAR"))
+print(libc.atoi("77"), libc.atoi.argtypes, libc.symbol("strlen") is not nil, libc.symbol("no_such_symbol_xyz"))
+if sys.platform != "win32":
+    print(ffi.load().strlen("abc"))
+else:
+    print(3)
+try:
+    libc.no_such_function_xyz
+except AttributeError as e:
+    print("AttributeError:", str(e).split(" not found")[0])
+try:
+    ffi.load("no-such-lib-xyz")
+except OSError as e:
+    print("OSError:", str(e).split(":")[0])
+try:
+    add(1)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    add("x", 1)
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    ffi.function(T("add"), "quux", [])
+except ValueError as e:
+    print("ValueError:", e)

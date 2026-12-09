@@ -815,16 +815,18 @@ NATIVE(n_setattr) {
     UNUSED;
     ObjString* name;
     if (!argString(args[1], "setattr", 2, &name)) return false;
-    if (IS_INSTANCE(args[0])) tableSetStr(&AS_INSTANCE(args[0])->fields, name, args[2]);
-    else if (IS_CLASS(args[0])) tableSetStr(&AS_CLASS(args[0])->methods, name, args[2]);
-    else if (IS_MODULE(args[0])) tableSetStr(&AS_MODULE(args[0])->globals, name, args[2]);
-    else return vm_raise(vm.attrError, "cannot set attributes on '%s'", valueTypeName(args[0]));
+    if (!vm_setAttr(args[0], name, args[2])) return false;
     RETURN(NIL_VAL);
 }
 
 NATIVE(n_callable) {
     UNUSED;
     Value v = args[0];
+    if (IS_INSTANCE(v)) {
+        bool found;
+        classFindMethod(AS_INSTANCE(v)->klass, cstr("__call__"), &found);
+        RETURN(BOOL_VAL(found));
+    }
     RETURN(BOOL_VAL(IS_CLOSURE(v) || IS_NATIVE(v) || IS_BOUND_METHOD(v) || IS_CLASS(v)));
 }
 
@@ -862,6 +864,17 @@ NATIVE(n_read_file) {
     size_t size;
     char* data = platform_readFile(path->chars, &size);
     if (!data) return vm_raise(vm.ioError, "cannot read file '%s'", path->chars);
+    /* text, as Python's open().read() gives it: \r\n and \r become \n */
+    size_t j = 0;
+    for (size_t i = 0; i < size; i++) {
+        if (data[i] == '\r') {
+            data[j++] = '\n';
+            if (i + 1 < size && data[i + 1] == '\n') i++;
+        } else {
+            data[j++] = data[i];
+        }
+    }
+    size = j;
     ObjString* s = copyString(data, (int)size);
     free(data);
     RETURN(OBJ_VAL(s));

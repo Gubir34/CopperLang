@@ -1,0 +1,373 @@
+# the parts of ffi written in CopperLang (run inside the ffi module)
+import re as _re
+import sys as _sys
+
+NULL = nil
+
+# names usable in declarations besides the C types the native side knows
+_typedefs = {
+    "FILE": "void", "DIR": "void", "time_t": "int64", "pid_t": "int32", "uid_t": "uint32", "gid_t": "uint32",
+    "socklen_t": "uint32", "wchar_t": "int32" if _sys.platform != "win32" else "uint16",
+    "HANDLE": "void*", "HWND": "void*", "HMODULE": "void*", "HINSTANCE": "void*", "LPVOID": "void*",
+    "LPCVOID": "void*", "LPSTR": "char*", "LPCSTR": "char*", "LPWSTR": "void*", "LPCWSTR": "void*",
+    "BOOL": "int32", "BYTE": "uint8", "WORD": "uint16", "DWORD": "uint32", "UINT": "uint32", "INT": "int32",
+    "LONG": "int32", "ULONG": "uint32", "SHORT": "int16", "USHORT": "uint16", "WPARAM": "uintptr_t",
+    "LPARAM": "intptr_t", "LRESULT": "intptr_t", "SIZE_T": "size_t",
+}
+_word = _re.compile(r"[A-Za-z_]\w*")
+
+
+def typedef(name, definition):
+    """ffi.typedef("handle_t", "void*") lets declarations and Struct fields use the name."""
+    _typedefs[name] = definition
+
+
+def _type(t):
+    if isinstance(t, Struct):
+        raise TypeError("structs go through pointers in ffi: use 'void*' and pass the struct value")
+    if not isinstance(t, str):
+        raise TypeError("an ffi type is a string such as 'int' or 'double', not " + type(t))
+    for _ in range(8):
+        resolved = _word.sub(lambda m: _typedefs.get(m.group(), m.group()), t)
+        if resolved == t:
+            break
+        t = resolved
+    return t
+
+
+def _types(ts):
+    return nil if ts is nil else [_type(t) for t in ts]
+
+
+# ------------------------------------------------------------------ libraries
+
+def _candidates(name):
+    if "/" in name or "\\" in name or ".so" in name or name.endswith(".dll") or name.endswith(".dylib"):
+        return [name]
+    if _sys.platform == "win32":
+        if name in ("c", "m", "msvcrt"):
+            return ["msvcrt.dll"]
+        return [name + ".dll", "lib" + name + ".dll", name]
+    if _sys.platform == "darwin":
+        if name in ("c", "m", "dl", "pthread", "System"):
+            return ["/usr/lib/libSystem.B.dylib"]
+        return ["lib" + name + ".dylib", "/usr/lib/lib" + name + ".dylib", "/usr/local/lib/lib" + name + ".dylib",
+                "/opt/homebrew/lib/lib" + name + ".dylib",
+                "/System/Library/Frameworks/" + name + ".framework/" + name]
+    known = {"c": ["libc.so.6", "libc.so"], "m": ["libm.so.6", "libm.so"], "dl": ["libdl.so.2", "libc.so.6"],
+             "pthread": ["libpthread.so.0", "libc.so.6"]}
+    if name in known:
+        return known[name]
+    return ["lib" + name + ".so"] + ["lib" + name + ".so." + str(i) for i in range(12)]
+
+
+def find_library(name):
+    """The file ffi.load(name) would open, or nil."""
+    for candidate in _candidates(name):
+        try:
+            handle = _dlopen(candidate)
+        except OSError:
+            continue
+        _dlclose(handle)
+        return candidate
+    return nil
+
+
+class Library:
+    """A loaded shared library. lib.cdef("double cos(double);") declares functions; an
+    undeclared lib.name(...) guesses argument types from the values and returns an int."""
+
+    def __init__(self, name=nil, global_symbols=false):
+        self._funcs = {}
+        self._handle = 0
+        self.path = nil
+        if name is nil:
+            self._handle = _dlopen(nil)
+            return
+        errors = []
+        for candidate in _candidates(str(name)):
+            try:
+                self._handle = _dlopen(candidate, global_symbols)
+                self.path = candidate
+                return
+            except OSError as e:
+                errors.append(str(e))
+        raise OSError("cannot load library '" + str(name) + "': " + (errors[0] if errors else "not found"))
+
+    def __repr__(self):
+        return "<ffi.Library " + (repr(self.path) if self.path else "(this program)") + ">"
+
+    def symbol(self, name):
+        """The address of an exported function or variable, or nil."""
+        return _dlsym(self._handle, name)
+
+    def func(self, name, restype="int", argtypes=nil, variadic=false):
+        address = _dlsym(self._handle, name)
+        if address is nil:
+            raise AttributeError("symbol '" + name + "' not found in " + repr(self))
+        f = _func(address, name, _type(restype), _types(argtypes), variadic)
+        self._funcs[name] = f
+        return f
+
+    def cdef(self, declarations):
+        """Declares functions from C prototypes and returns the last one:
+        lib.cdef("size_t strlen(const char *s); int printf(const char *fmt, ...);")"""
+        last = nil
+        for restype, name, argtypes, variadic in _parse_declarations(declarations):
+            last = self.func(name, restype, argtypes, variadic)
+            setattr(self, name, last)
+        return last
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name in self._funcs:
+            return self._funcs[name]
+        address = _dlsym(self._handle, name)
+        if address is nil:
+            raise AttributeError("symbol '" + name + "' not found in " + repr(self))
+        f = _func(address, name, "int", nil, false)
+        self._funcs[name] = f
+        return f
+
+    def close(self):
+        if self._handle:
+            _dlclose(self._handle)
+            self._handle = 0
+
+
+def load(name=nil, global_symbols=false):
+    """Loads a shared library: a path, or a short name such as "m", "c", "sqlite3", "user32".
+    With no name, the running program and the libraries it uses."""
+    return Library(name, global_symbols)
+
+
+def function(address, restype="int", argtypes=nil, variadic=false, name="function"):
+    """A callable for a C function pointer you already have."""
+    return _func(address, name, _type(restype), _types(argtypes), variadic)
+
+
+def callback(target, restype=nil, argtypes=nil):
+    """A C function pointer that calls CopperLang: callback(fn, "int", ["void*", "void*"]),
+    or as a decorator: @ffi.callback("int", ["void*", "void*"]). Keep it alive while C uses it."""
+    if callable(target):
+        return _callback(target, _type("void" if restype is nil else restype), _types(argtypes or []))
+    types = restype or []
+    def wrap(fn):
+        return _callback(fn, _type(target), _types(types))
+    return wrap
+
+
+# ------------------------------------------------------------------ C declarations
+
+_SKIP_WORDS = {"extern", "static", "inline", "__inline", "__cdecl", "__stdcall", "WINAPI", "APIENTRY",
+               "CALLBACK", "__declspec(dllimport)", "__attribute__((visibility(\"default\")))"}
+_TYPE_WORDS = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "_Bool",
+               "const", "volatile", "restrict", "struct", "union", "enum", "size_t", "ssize_t", "intptr_t",
+               "uintptr_t", "ptrdiff_t", "off_t", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t",
+               "uint32_t", "int64_t", "uint64_t"}
+_token = _re.compile(r"[A-Za-z_]\w*|\*|\[[^\]]*\]|\.\.\.")
+
+
+def _split_top(text, sep):
+    parts = []
+    depth = 0
+    current = ""
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += ch
+    parts.append(current)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _param_type(text):
+    if "(" in text:   # a function pointer such as int (*cmp)(const void*, const void*)
+        return "void*"
+    tokens = _token.findall(text)
+    array = len(tokens) > 0 and tokens[-1].startswith("[")
+    while tokens and tokens[-1].startswith("["):
+        tokens.pop()
+    if len(tokens) > 1 and tokens[-1] != "*" and tokens[-1] not in _TYPE_WORDS and tokens[-1] not in _typedefs:
+        tokens.pop()   # the parameter's name
+    t = " ".join(tokens).replace(" *", "*")
+    return t + "*" if array else t
+
+
+_comment = _re.compile(r"/\*.*?\*/|//[^\n]*", _re.S)
+
+
+def _parse_declarations(text):
+    text = _comment.sub(" ", text)
+    found = []
+    for decl in _split_top(text, ";"):
+        decl = " ".join(decl.split())
+        if "(" not in decl or not decl.endswith(")"):
+            raise ValueError("cannot read C declaration: " + decl)
+        open_at = decl.index("(")
+        head = decl[:open_at].strip()
+        params = decl[open_at + 1:-1].strip()
+        words = [w for w in head.replace("*", " * ").split() if w not in _SKIP_WORDS]
+        if len(words) < 2 or not _word.fullmatch(words[-1]):
+            raise ValueError("cannot read C declaration: " + decl)
+        name = words[-1]
+        restype = " ".join(words[:-1]).replace(" *", "*")
+        argtypes = []
+        variadic = false
+        for p in _split_top(params, ","):
+            if p == "...":
+                variadic = true
+            elif p != "void":
+                argtypes.append(_param_type(p))
+        found.append((restype, name, argtypes, variadic))
+    return found
+
+
+def cdef(declarations, library=nil):
+    """Declares functions of the running program (or of library); returns the last one."""
+    return (library or _process()).cdef(declarations)
+
+
+_process_lib = []
+def _process():
+    if not _process_lib:
+        _process_lib.append(Library())
+    return _process_lib[0]
+
+
+# ------------------------------------------------------------------ memory helpers
+
+_c_sizeof = sizeof
+_c_read = read
+_c_write = write
+
+
+def sizeof(t):
+    if isinstance(t, Struct):
+        return t.size
+    return _c_sizeof(_type(t))
+
+
+def alignof(t):
+    if isinstance(t, Struct):
+        return t.align
+    return _c_sizeof(_type(t))
+
+
+def read(where, t, offset=0):
+    return _c_read(where, _type(t), offset)
+
+
+def write(where, t, value, offset=0):
+    return _c_write(where, _type(t), value, offset)
+
+
+class Struct:
+    """A C struct layout, with C's alignment rules:
+    Point = ffi.Struct("Point", [("x", "int"), ("y", "double"), ("tag", "char", 8)])
+    p = Point(x=1, y=2.5); p.x += 1; lib.move(p)   # a struct value passes as a pointer"""
+
+    def __init__(self, name, fields=nil):
+        if fields is nil:
+            fields = name
+            name = "struct"
+        self.name = name
+        self.fields = []
+        self._index = {}
+        offset = 0
+        align = 1
+        for entry in fields:
+            field, ftype = entry[0], entry[1]
+            count = entry[2] if len(entry) > 2 else nil
+            if isinstance(ftype, Struct):
+                size = ftype.size
+                a = ftype.align
+            else:
+                ftype = _type(ftype)
+                size = _c_sizeof(ftype)
+                a = size
+            offset = (offset + a - 1) // a * a
+            self.fields.append(field)
+            self._index[field] = (ftype, offset, count, size)
+            offset += size * (1 if count is nil else count)
+            if a > align:
+                align = a
+        self.size = (offset + align - 1) // align * align
+        self.align = align
+
+    def __repr__(self):
+        return "<ffi.Struct " + self.name + ", " + str(self.size) + " bytes>"
+
+    def __call__(self, **values):
+        v = StructValue(self, alloc(self.size), nil)
+        for k in values:
+            setattr(v, k, values[k])
+        return v
+
+    def at(self, where):
+        """The struct stored at an address (or in a Buffer), without copying it."""
+        return StructValue(self, buffer(addressof(where), self.size), where)
+
+    def offsetof(self, field):
+        return self._index[field][1]
+
+
+class StructValue:
+    def __init__(self, layout, buf, owner):
+        object.__setattr__(self, "_layout", layout)
+        object.__setattr__(self, "_buf", buf)
+        object.__setattr__(self, "_owner", owner)   # keeps the memory of a view alive
+
+    @property
+    def address(self):
+        return self._buf.address
+
+    def _field(self, name):
+        info = self._layout._index.get(name)
+        if info is nil:
+            raise AttributeError("struct " + self._layout.name + " has no field '" + name + "'")
+        return info
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        ftype, offset, count, size = self._field(name)
+        if isinstance(ftype, Struct):
+            return StructValue(ftype, buffer(self._buf.address + offset, ftype.size), self)
+        if count is nil:
+            return self._buf.read(ftype, offset)
+        if ftype == "char":
+            return self._buf.string(count, offset).split("\0")[0]
+        return [self._buf.read(ftype, offset + i * size) for i in range(count)]
+
+    def __setattr__(self, name, value):
+        ftype, offset, count, size = self._field(name)
+        if isinstance(ftype, Struct):
+            data = value._buf.tobytes(ftype.size)
+            for i in range(ftype.size):
+                self._buf[offset + i] = data[i]
+        elif count is nil:
+            self._buf.write(ftype, value, offset)
+        elif ftype == "char":
+            data = value.encode() if isinstance(value, str) else list(value)
+            if len(data) > count:
+                raise ValueError("'" + name + "' holds at most " + str(count) + " bytes")
+            for i in range(count):
+                self._buf[offset + i] = data[i] if i < len(data) else 0
+        else:
+            if len(value) > count:
+                raise ValueError("'" + name + "' holds at most " + str(count) + " items")
+            for i in range(len(value)):
+                self._buf.write(ftype, value[i], offset + i * size)
+
+    def __repr__(self):
+        return self._layout.name + "(" + ", ".join([f + "=" + repr(getattr(self, f)) for f in self._layout.fields]) + ")"
+
+    def todict(self):
+        return {f: getattr(self, f) for f in self._layout.fields}

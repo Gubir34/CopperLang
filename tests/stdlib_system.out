@@ -1,6 +1,6 @@
 CompletedProcess 0 hello
 3 out err
-['a', 'b']
+['ax', 'cx']
 CalledProcessError: 1 Command 'exit 1' returned non-zero exit status 1.
 TimeoutExpired: 0.3
 OSError raised

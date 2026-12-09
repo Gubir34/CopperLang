@@ -872,8 +872,25 @@ static bool loadClassMember(Token* name) {
     return false;
 }
 
+static void lambda(void);
+
+/* PREV is the name `fn` and CUR a '(': is this fn(params) => expr? (fn is otherwise a name) */
+static bool fnLambdaAhead(void) {
+    int depth = 0;
+    for (int i = P.pos;; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_EOF || t == T_NEWLINE) return false;
+        if (t == T_LPAREN) depth++;
+        else if (t == T_RPAREN && --depth == 0) return tok(i + 1)->type == T_FATARROW;
+    }
+}
+
 static void variable(void) {
     Token* name = PREV;
+    if (tokEq(name, "fn") && check(T_LPAREN) && fnLambdaAhead()) {
+        lambda();
+        return;
+    }
     if (tokEq(name, "super") && check(T_LPAREN) && checkAt(1, T_RPAREN) && checkAt(2, T_DOT)) {
         if (current->type != TYPE_METHOD && current->type != TYPE_INIT &&
             !(current->type == TYPE_LAMBDA && current->enclosing &&

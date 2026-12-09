@@ -188,6 +188,7 @@ ObjString* vm_repr(Value v);
 
 /* Attribute / iteration helpers usable from natives */
 bool vm_getAttr(Value obj, ObjString* name, Value* out);
+bool vm_setAttr(Value obj, ObjString* name, Value value);
 bool vm_iterToList(Value iterable, ObjList** out);
 /* iteration step by step: getIter makes an iterator, iterNext returns 1 (item), 0 (done), -1 (error) */
 bool vm_getIter(Value iterable, Value* out);

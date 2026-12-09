@@ -12,6 +12,7 @@ void registerStdlib(void);   /* math, time, random, os, json and the ones below 
 void registerRe(void);       /* re */
 void registerHashing(void);  /* hashlib, base64 */
 void registerSystem(void);   /* subprocess, sys */
+void registerFfi(void);      /* ffi */
 #include "../object.h"
 void systemExtendOs(ObjModule* os);   /* os.path, getcwd, environ ... (system.c) */
 void registerTui(void);      /* tui */
