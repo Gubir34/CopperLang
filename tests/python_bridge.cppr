@@ -1,0 +1,94 @@
+import python
+if not python.available():
+    print("SKIPPED: no Python with a shared library here")
+else:
+    math = python.import_module("math")
+    print(math.sqrt(2), math.gcd(12, 18), math.factorial(22), math.inf, math.isnan(math.nan), type(math))
+    from python import json, collections, fractions, decimal, itertools, textwrap, functools, re
+    print(json.dumps({"b": [1, 2.5, nil, true], "a": "x"}, sort_keys=true))
+    data = json.loads('{"x": [1, {"y": "z"}], "n": null, "t": true}')
+    print(data, data["x"][1]["y"], len(data), "n" in data, "q" in data, python.to_copper(data))
+    for key in data:
+        print(key, end=" ")
+    print()
+    c = collections.Counter("abracadabra")
+    print(c.most_common(2), c["a"], c["zzz"])
+    f = fractions.Fraction(1, 3) + fractions.Fraction(1, 6)
+    print(f, f.numerator, f.denominator, float(f), f > fractions.Fraction(1, 3), f == fractions.Fraction(2, 4), f"{f}")
+    d = decimal.Decimal("0.1") + decimal.Decimal("0.2")
+    print(d, str(d) == "0.3", d * 2)
+    print(list(itertools.islice(itertools.count(5, 5), 3)), textwrap.shorten("hello world from python", 15))
+    print(functools.reduce(lambda a, b: a * b, [1, 2, 3, 4]), re.findall(r"\d+", "a1b22c333"))
+    print(python.eval("[x * x for x in range(5)]"), python.eval("(1, 'two', None, 2.5)"), python.eval("2 ** 80"))
+
+    # CopperLang functions called from Python
+    python.exec("def apply(f, *xs):\n    return [f(x) for x in xs]\n")
+    apply = python.eval("apply")
+    print(apply(lambda v: v + 1, 1, 2, 3), python.builtins.sorted(["bb", "a", "ccc"], key=len))
+    def bad(x):
+        raise ValueError("copper says no to " + str(x))
+    try:
+        apply(bad, 7)
+    except ValueError as e:
+        print("ValueError:", e)
+
+    # big ints stay Python ints
+    big = python.eval("2 ** 80")
+    print(big // python.eval("2 ** 70"), big % 7, -big < 0, 1 + big > big, str(big)[:5], int(python.eval("41")) + 1)
+
+    # Python containers are live objects
+    lst = python.to_python([3, 1, 2])
+    lst.sort()
+    lst.append(10)
+    print(lst, len(lst), lst[0], lst[-1], 2 in lst, list(lst), python.to_copper(lst), bool(lst))
+    d2 = python.eval("{}")
+    d2["k"] = [1, 2]
+    d2[(1, 2)] = "tuple key"
+    print(d2, d2.get("missing", "default"), d2[(1, 2)])
+    del d2["k"]
+    print(d2, bool(python.eval("[]")), bool(python.eval("[0]")))
+    nums = python.eval("list(range(10))")
+    nums[0:3] = [9]
+    del nums[-1]
+    print(nums[2:5], nums[::3], nums[-2:], nums, python.eval("'abcdef'")[1:4])
+    Pt = collections.namedtuple("Pt", "x y")
+    pt = Pt(1, 2)
+    print(pt, pt.x, pt[1], pt == (1, 2), python.to_copper(pt))
+    b = python.bytes("héllo")
+    print(b, len(b), b.decode(), python.to_copper(b))
+    fs = python.eval("frozenset({1, 2})")
+    table = {fs: "found"}
+    print(table[python.eval("frozenset({2, 1})")], python.eval("1.5") * 2)
+
+    # attributes
+    ns = python.eval("type('NS', (), {})()")
+    ns.value = 42
+    ns.items = [1, 2]
+    print(ns.value, ns.items, python.builtins.getattr(ns, "value"), python.builtins.hasattr(ns, "nothing"))
+
+    # errors come back as CopperLang exceptions
+    try:
+        python.eval("1 / 0")
+    except ZeroDivisionError as e:
+        print("ZeroDivisionError:", e, e.python_type)
+    try:
+        python.eval("{}['k']")
+    except KeyError as e:
+        print("KeyError:", e)
+    try:
+        python.exec("raise RuntimeError('boom')")
+    except python.PythonError as e:
+        print("PythonError:", e, "|", e.python_traceback.strip().splitlines()[-1])
+    try:
+        math.nope
+    except AttributeError as e:
+        print("AttributeError:", e)
+    try:
+        python.import_module("no_such_module_xyz")
+    except ImportError as e:
+        print("ImportError:", e)
+    try:
+        python.eval("open")("/no/such/dir/file.txt")
+    except OSError as e:
+        print("OSError:", e.python_type)
+    print(getattr(math, "nope", "fallback"), python.eval("'ş' * 3"), len(python.eval("'ğüş'")))

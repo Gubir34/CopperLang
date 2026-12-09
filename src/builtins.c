@@ -283,6 +283,15 @@ NATIVE(n_int) {
     Value v = args[0];
     if (IS_INT(v)) RETURN(v);
     if (IS_BOOL(v)) RETURN(INT_VAL(AS_BOOL(v) ? 1 : 0));
+    if (IS_INSTANCE(v) && argc == 1) {
+        bool found;
+        if (!vm_callDunder0(v, "__int__", result, &found)) return false;
+        if (!found && !vm_callDunder0(v, "__index__", result, &found)) return false;
+        if (found) {
+            if (!IS_INT(*result)) return vm_raise(vm.typeError, "__int__ returned non-int (type %s)", valueTypeName(*result));
+            return true;
+        }
+    }
     if (IS_FLOAT(v)) {
         double d = AS_FLOAT(v);
         if (isnan(d) || isinf(d)) return vm_raise(vm.valueError, "cannot convert %s to int", isnan(d) ? "nan" : "infinity");
@@ -321,6 +330,15 @@ NATIVE(n_float) {
     if (argc == 0) RETURN(FLOAT_VAL(0));
     Value v = args[0];
     if (IS_FLOAT(v)) RETURN(v);
+    if (IS_INSTANCE(v)) {
+        bool found;
+        if (!vm_callDunder0(v, "__float__", result, &found)) return false;
+        if (found) {
+            if (IS_INT(*result)) RETURN(FLOAT_VAL((double)AS_INT(*result)));
+            if (!IS_FLOAT(*result)) return vm_raise(vm.typeError, "__float__ returned non-float (type %s)", valueTypeName(*result));
+            return true;
+        }
+    }
     if (IS_INT(v)) RETURN(FLOAT_VAL((double)AS_INT(v)));
     if (IS_BOOL(v)) RETURN(FLOAT_VAL(AS_BOOL(v) ? 1.0 : 0.0));
     if (IS_STRING(v)) {
@@ -409,6 +427,10 @@ NATIVE(n_abs) {
     Value v = args[0];
     if (IS_INT(v)) RETURN(AS_INT(v) < 0 ? INT_VAL(-AS_INT(v)) : v);
     if (IS_FLOAT(v)) RETURN(FLOAT_VAL(fabs(AS_FLOAT(v))));
+    if (IS_BOOL(v)) RETURN(INT_VAL(AS_BOOL(v) ? 1 : 0));
+    bool found;
+    if (!vm_callDunder0(v, "__abs__", result, &found)) return false;
+    if (found) return true;
     return vm_raise(vm.typeError, "bad operand type for abs(): '%s'", valueTypeName(v));
 }
 
@@ -834,6 +856,70 @@ NATIVE(n_id) {
     UNUSED;
     if (IS_OBJ(args[0])) RETURN(INT_VAL((int64_t)(intptr_t)AS_OBJ(args[0])));
     RETURN(INT_VAL((int64_t)hashValue(args[0])));
+}
+
+/* slice(stop) / slice(start, stop, step=nil): what a[start:stop:step] passes to __getitem__ */
+NATIVE(slice_init) {
+    Table* f = &AS_INSTANCE(args[0])->fields;
+    Value start = NIL_VAL, stop, step = NIL_VAL;
+    if (argc == 2) {
+        stop = args[1];
+    } else {
+        start = args[1];
+        stop = args[2];
+        if (argc > 3) step = args[3];
+    }
+    defineValue(f, "start", start);
+    defineValue(f, "stop", stop);
+    defineValue(f, "step", step);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(n_copper_slice) {
+    UNUSED;
+    RETURN(vm_makeSlice(args[0], args[1], args[2]));
+}
+
+/* slice.indices(length): (start, stop, step) for a sequence of that length */
+NATIVE(slice_indices) {
+    UNUSED;
+    if (!IS_INT(args[1]) || AS_INT(args[1]) < 0) return vm_raise(vm.valueError, "length should not be negative");
+    Value a, b, c;
+    vm_sliceParts(args[0], &a, &b, &c);
+    int64_t start, stop, step;
+    if (!vm_sliceIndices(a, b, c, AS_INT(args[1]), &start, &stop, &step)) return false;
+    Value items[3] = {INT_VAL(start), INT_VAL(stop), INT_VAL(step)};
+    RETURN(OBJ_VAL(newTuple(3, items)));
+}
+
+NATIVE(slice_repr) {
+    UNUSED;
+    Value parts[3];
+    vm_sliceParts(args[0], &parts[0], &parts[1], &parts[2]);
+    StrBuf sb;
+    sb_init(&sb);
+    sb_puts(&sb, "slice(");
+    for (int i = 0; i < 3; i++) {
+        if (i) sb_puts(&sb, ", ");
+        ObjString* r = vm_repr(parts[i]);
+        if (!r) { sb_free(&sb); return false; }
+        sb_append(&sb, r->chars, r->length);
+    }
+    sb_putc(&sb, ')');
+    ObjString* s = copyString(sb.data, sb.length);
+    sb_free(&sb);
+    RETURN(OBJ_VAL(s));
+}
+
+NATIVE(slice_eq) {
+    UNUSED;
+    if (!vm_isSlice(args[1])) RETURN(BOOL_VAL(false));
+    Value a[3], b[3];
+    vm_sliceParts(args[0], &a[0], &a[1], &a[2]);
+    vm_sliceParts(args[1], &b[0], &b[1], &b[2]);
+    for (int i = 0; i < 3; i++)
+        if (!valuesEqual(a[i], b[i])) RETURN(BOOL_VAL(false));
+    RETURN(BOOL_VAL(true));
 }
 
 NATIVE(n_hash) {
@@ -1982,6 +2068,13 @@ NATIVE(n_format) {
 
 void initBuiltins(void) {
     Table* b = &vm.builtins;
+    vm.sliceClass = defineNativeClass(b, "slice", NULL);
+    vm_addObjRoot((Obj**)&vm.sliceClass);
+    defineNative(&vm.sliceClass->methods, "__init__", slice_init, 2, 4);
+    defineNative(&vm.sliceClass->methods, "indices", slice_indices, 2, 2);
+    defineNative(&vm.sliceClass->methods, "__repr__", slice_repr, 1, 1);
+    defineNative(&vm.sliceClass->methods, "__eq__", slice_eq, 2, 2);
+    defineNative(b, "__copper_slice__", n_copper_slice, 3, 3);
     vm.propertyClass = defineNativeClass(b, "property", NULL);
     defineNative(&vm.propertyClass->methods, "__init__", p_init, 1, 3);
     defineNative(&vm.propertyClass->methods, "setter", p_setter, 2, 2);

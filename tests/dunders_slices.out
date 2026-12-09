@@ -1,0 +1,17 @@
+slice(1, 2, nil) slice(nil, nil, 2) (1, 2) (slice(nil, nil, nil), 0) (slice(1, 3, nil), slice(nil, nil, -1), 5) k
+set slice(1, 4, nil) x
+set (0, slice(nil, nil, nil)) 9
+del slice(nil, nil, 3)
+slice(1, 5, 2) 1 5 2 (1, 4, 2) slice(nil, 3, nil) [1, 3] cdef true
+[9, 2, 4] (2, 3) [2, 3] 3
+t
+M(13) M(-3) 5 30 1.5 20 skip -2 -6
+M(27)
+V([false, false, true]) V([false, true, true]) V([false, true, true]) V([true, false, true]) false
+true true false false false true true
+true false true true true
+8 [2, 3]
+[2, 3] 5
+-3
+3
+1! 2! true false called

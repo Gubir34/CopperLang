@@ -118,7 +118,8 @@ Classes support inheritance, `super()`, `@property` with setters, `@staticmethod
 `@classmethod` and operator overloading through dunder methods (`__add__`, `__eq__`,
 `__hash__`, `__lt__`, `__len__`, `__bool__`, `__getitem__`, `__iter__`/`__next__`,
 `__call__`, `__str__`, `__format__`, `__getattr__`/`__setattr__`, `__enter__`/`__exit__`,
-...). Instances whose class defines `__hash__` and `__eq__` work as dict keys and set members.
+...). Instances whose class defines `__hash__` and `__eq__` work as dict keys and set members;
+`a[1:2, ::3]` hands `slice` objects to `__getitem__`, and `@` calls `__matmul__`.
 
 `True/False/None` and `true/false/nil` are both accepted.
 
@@ -224,6 +225,40 @@ p = Point(x=1, y=2.5, name="start")       # passes to C as a pointer
 * Callbacks run on the calling thread, and a callback object must stay alive while C may
   call it; an exception raised in one comes out of the C call that ran it.
 * Works on 64-bit x86 and ARM (Linux, macOS, Windows). Structs pass by pointer, not by value.
+
+## python: Python packages
+
+`python` runs the Python installed on the machine inside copper, so its packages (numpy,
+requests, pandas, ...) work from CopperLang. Nothing is needed at build time: on first use
+copper asks the `python3` on PATH (or `$COPPER_PYTHON`, a python executable or its shared
+library) where its library and `sys.path` are, venvs included.
+
+```python
+from python import numpy as np, json
+
+a = np.arange(12).reshape(3, 4)
+print(a[:, 0], a[a > 6], (a @ a.T).sum())     # slicing, masks and operators as in Python
+print(json.dumps({"ok": true}))
+
+import python
+python.exec("def twice(f, x):\n    return f(f(x))")
+print(python.eval("twice")(lambda v: v * 3, 2))   # Python calling CopperLang: 18
+```
+
+* `None`, bools, ints, floats, strs and tuples come back as CopperLang values (ints past 64
+  bits and numpy integers stay Python objects); everything else is a Python object you use
+  directly: attributes, calls with keyword arguments, `[]`, slices, iteration, `len`, `in`,
+  operators, comparisons, `with`, f-string formats.
+* CopperLang values passed in are converted: lists, dicts and sets are copied, functions
+  become Python callables. `python.to_copper(x)` converts Python lists/dicts/sets all the way
+  down, `python.to_python(x)` makes a Python object of a CopperLang value, `python.bytes(x)`
+  makes `bytes`.
+* `python.import_module("a.b")` imports submodules, `python.eval`/`python.exec` run code,
+  `python.available()` tells whether a usable Python was found.
+* Python exceptions arrive as the matching CopperLang ones (`KeyError`, `ValueError`,
+  `OSError`, ...) or as `python.PythonError`, with `python_type` and `python_traceback`.
+* It needs a Python built with a shared library (`--enable-shared`): the python.org, Homebrew,
+  Windows and most Linux distribution builds are.
 
 ## tui: terminal interfaces
 
@@ -332,7 +367,7 @@ animation).
 src/            lexer, compiler, VM, GC, builtins, bundler, native code generator,
                 platform layer
 src/modules/    native modules (math, time, random, os, json, re, hashlib, subprocess, ffi,
-                ...), tui, gui
+                python, ...), tui, gui
 src/stdlib/     standard library modules written in CopperLang (embedded at build time)
 third_party/    libui-ng (MIT)
 tests/          *.cppr scripts with expected *.out output (run by ctest)

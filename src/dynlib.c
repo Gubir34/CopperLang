@@ -27,10 +27,20 @@ void* dynlib_openEx(const char* path, int flags, char* err, size_t errSize) {
     if (!path) return (void*)GetModuleHandleW(NULL);
     wchar_t wpath[MAX_PATH * 4];
     HMODULE h = NULL;
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, (int)(sizeof wpath / sizeof wpath[0])) > 0)
-        h = LoadLibraryW(wpath);
-    else
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, (int)(sizeof wpath / sizeof wpath[0])) > 0) {
+        if (strchr(path, '\\') || strchr(path, '/')) {
+            /* a path: its directory is searched for the DLL's own dependencies (python3XY.dll
+               next to vcruntime140.dll, for instance) */
+            wchar_t full[MAX_PATH * 4];
+            DWORD n = GetFullPathNameW(wpath, (DWORD)(sizeof full / sizeof full[0]), full, NULL);
+            h = (n > 0 && n < sizeof full / sizeof full[0]) ? LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH)
+                                                            : LoadLibraryW(wpath);
+        } else {
+            h = LoadLibraryW(wpath);
+        }
+    } else {
         h = LoadLibraryA(path);
+    }
     if (!h) {
         DWORD code = GetLastError();
         char msg[256] = "";

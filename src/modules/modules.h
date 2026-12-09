@@ -13,6 +13,7 @@ void registerRe(void);       /* re */
 void registerHashing(void);  /* hashlib, base64 */
 void registerSystem(void);   /* subprocess, sys */
 void registerFfi(void);      /* ffi */
+void registerPython(void);   /* python */
 #include "../object.h"
 void systemExtendOs(ObjModule* os);   /* os.path, getcwd, environ ... (system.c) */
 void registerTui(void);      /* tui */

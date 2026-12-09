@@ -1016,6 +1016,15 @@ static void binary(void) {
     }
 }
 
+/* a @ b: matrix multiplication, a.__matmul__(b) */
+static void matmul(void) {
+    uint16_t nc = nameConstant("__matmul__", 10);
+    parsePrecedence((Precedence)(PREC_FACTOR + 1));
+    emitByte(OP_INVOKE);
+    emitShort(nc);
+    emitByte(1);
+}
+
 static void and_(void) {
     int end = emitJump(OP_JUMP_IF_FALSE);
     emitByte(OP_POP);
@@ -1253,9 +1262,72 @@ static void indexExpr(void) {
     emitShort((uint16_t)count);
 }
 
+/* scans the subscript from CUR: is there a top-level ',' before its ']'? */
+static bool subscriptHasComma(void) {
+    int depth = 0;
+    for (int i = P.pos;; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_EOF) return false;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && t == T_COMMA) {
+            return true;
+        }
+    }
+}
+
+/* CUR starts one item of a subscript tuple: is it a slice (a top-level ':' before ',' or ']')? */
+static bool subscriptItemIsSlice(void) {
+    int depth = 0;
+    for (int i = P.pos;; i++) {
+        TokenType t = tok(i)->type;
+        if (t == T_EOF || (depth == 0 && (t == T_COMMA || t == T_LAMBDA))) return false;
+        if (t == T_LPAREN || t == T_LBRACKET || t == T_LBRACE) depth++;
+        else if (t == T_RPAREN || t == T_RBRACKET || t == T_RBRACE) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && t == T_COLON) {
+            return true;
+        }
+    }
+}
+
+/* start:stop:step inside a subscript tuple, as a slice object */
+static void sliceObject(void) {
+    emitLoadName("__copper_slice__", 16);
+    if (check(T_COLON)) emitByte(OP_NIL);
+    else expression();
+    consume(T_COLON, "expected ':'");
+    if (check(T_COMMA) || check(T_RBRACKET) || check(T_COLON)) emitByte(OP_NIL);
+    else expression();
+    if (match(T_COLON)) {
+        if (check(T_COMMA) || check(T_RBRACKET)) emitByte(OP_NIL);
+        else expression();
+    } else {
+        emitByte(OP_NIL);
+    }
+    emitBytes(OP_CALL, 3);
+}
+
 /* what is inside [...] (CUR is the token after '['): an index, or start, stop and step of a slice
-   (nil for missing parts). Returns true for a slice. The ']' is consumed. */
+   (nil for missing parts). Returns true for a slice. The ']' is consumed. x[a, 1:2] indexes
+   with the tuple (a, slice(1, 2, nil)). */
 static bool indexOrSlice(void) {
+    if (subscriptHasComma()) {
+        int count = 0;
+        while (!check(T_RBRACKET) && !check(T_EOF)) {
+            if (subscriptItemIsSlice()) sliceObject();
+            else expression();
+            count++;
+            if (!match(T_COMMA)) break;
+        }
+        emitByte(OP_BUILD_TUPLE);
+        emitShort((uint16_t)count);
+        consume(T_RBRACKET, "expected ']'");
+        return false;
+    }
     bool isSlice = false;
     if (check(T_COLON)) emitByte(OP_NIL);
     else indexExpr();
@@ -1749,6 +1821,7 @@ static void initRules(void) {
     rules[T_PLUS] = (ParseRule){unary, binary, PREC_TERM};
     rules[T_TILDE] = (ParseRule){unary, NULL, PREC_NONE};
     rules[T_STAR] = (ParseRule){NULL, binary, PREC_FACTOR};
+    rules[T_AT] = (ParseRule){NULL, matmul, PREC_FACTOR};
     rules[T_SLASH] = (ParseRule){NULL, binary, PREC_FACTOR};
     rules[T_SLASHSLASH] = (ParseRule){NULL, binary, PREC_FACTOR};
     rules[T_PERCENT] = (ParseRule){NULL, binary, PREC_FACTOR};

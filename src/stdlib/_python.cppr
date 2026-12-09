@@ -1,0 +1,157 @@
+# the parts of the python module written in CopperLang (run inside the module)
+# Python starts on first use: the python executable on PATH (or $COPPER_PYTHON) is asked
+# where its shared library, home and sys.path are.
+import os as _os
+import sys as _sys
+import subprocess as _subprocess
+
+version = nil
+executable = nil
+
+_PROBE = """
+import sys, sysconfig, os
+v = sysconfig.get_config_var
+for x in (sys.base_prefix, sys.prefix, sys.executable, v("LIBDIR"), v("INSTSONAME"), v("LDLIBRARY"),
+          v("PYTHONFRAMEWORKPREFIX"), "%d.%d" % sys.version_info[:2], sys.version.split()[0]):
+    print(x or "")
+print(os.pathsep.join(p for p in sys.path if p))
+"""
+_KEYS = ["base_prefix", "prefix", "executable", "libdir", "instsoname", "ldlibrary", "framework",
+         "short_version", "version"]
+
+
+def _is_library(path):
+    name = _os.path.basename(path).lower()
+    return name.endswith(".dll") or name.endswith(".dylib") or ".so" in name or name == "python"
+
+
+def _probe(exe):
+    path = exe if ("/" in exe or "\\" in exe) else _subprocess.which(exe)
+    if path is nil:
+        return nil
+    try:
+        r = _subprocess.run([path, "-c", _PROBE], capture_output=true, timeout=60)
+    except Exception:
+        return nil
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or len(lines) < len(_KEYS) + 1:
+        return nil
+    info = dict(zip(_KEYS, lines[:len(_KEYS)]))
+    info["path"] = [p for p in lines[len(_KEYS)].split(_os.pathsep) if p]
+    return info
+
+
+def _libraries(info):
+    v = info["short_version"]
+    base = info["base_prefix"]
+    libdir = info["libdir"]
+    names = []
+    if _sys.platform == "win32":
+        dll = "python" + v.replace(".", "") + ".dll"
+        for d in [base, info["prefix"], _os.path.dirname(info["executable"])]:
+            names.append(_os.path.join(d, dll))
+        names.append(dll)
+    else:
+        if _sys.platform == "darwin":
+            names.append(_os.path.join(base, "Python"))   # framework builds
+        ext = ".dylib" if _sys.platform == "darwin" else ".so"
+        for n in [info["instsoname"], info["ldlibrary"], "libpython" + v + ext + ".1.0", "libpython" + v + ext]:
+            if n and not n.endswith(".a") and "/" not in n:
+                names += [_os.path.join(libdir, n), _os.path.join(base, "lib", n), n]
+    found = []
+    for n in names:
+        if n not in found and (_os.path.exists(n) or not ("/" in n or "\\" in n)):
+            found.append(n)
+    return found
+
+
+def _candidates():
+    env = _os.environ.get("COPPER_PYTHON")
+    if env:
+        return [env]
+    if _sys.platform == "win32":
+        return ["python", "python3", "py"]
+    return ["python3", "python"]
+
+
+def _start():
+    global version, executable
+    if _ready():
+        return
+    tried = []
+    for exe in _candidates():
+        if _is_library(exe) and _os.path.exists(exe):   # COPPER_PYTHON naming the library itself
+            try:
+                _init(exe)
+                return
+            except ImportError as e:
+                tried.append(str(e))
+                continue
+        info = _probe(exe)
+        if info is nil:
+            tried.append("no working '" + exe + "'")
+            continue
+        for lib in _libraries(info):
+            try:
+                _init(lib, info["base_prefix"], info["path"], info["executable"])
+                version = info["version"]
+                executable = info["executable"]
+                return
+            except ImportError as e:
+                tried.append(str(e))
+        tried.append(info["executable"] + " (Python " + info["version"] + ") has no shared library;" +
+                     " it needs one built with --enable-shared")
+    raise ImportError("cannot start Python: " + "; ".join(tried) +
+                      ". Set COPPER_PYTHON to a python executable or to its shared library.")
+
+
+def available():
+    """True when a usable Python was found (and started)."""
+    try:
+        _start()
+        return true
+    except ImportError:
+        return false
+
+
+def import_module(name):
+    """A Python module: python.import_module("matplotlib.pyplot")."""
+    _start()
+    return _import_module(name)
+
+
+def eval(expression, namespace=nil):
+    """The value of a Python expression (in __main__, or in the given dict)."""
+    _start()
+    return _eval(expression, namespace)
+
+
+def exec(code, namespace=nil):
+    """Runs Python statements (in __main__, or in the given dict)."""
+    _start()
+    return _exec(code, namespace)
+
+
+def to_copper(value):
+    """Python lists, dicts, sets and tuples as CopperLang ones, all the way down."""
+    return _to_copper(value)
+
+
+def to_python(value):
+    """A CopperLang value converted to Python once, as a Python object."""
+    _start()
+    return _to_python(value)
+
+
+def bytes(data):
+    """Python bytes from a str (UTF-8) or a list of ints 0..255."""
+    _start()
+    return _bytes(data)
+
+
+def __getattr__(name):
+    # from python import numpy / python.json.dumps(...)
+    if name.startswith("__"):
+        raise AttributeError(name)
+    _start()
+    return _import_module(name)

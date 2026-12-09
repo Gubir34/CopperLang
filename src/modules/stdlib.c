@@ -940,4 +940,5 @@ void registerStdlib(void) {
     registerHashing();
     registerSystem();
     registerFfi();
+    registerPython();
 }

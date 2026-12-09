@@ -1,0 +1,28 @@
+1.4142135623730951 6 1124000727777607680000 inf true PyObject
+{"a": "x", "b": [1, 2.5, null, true]}
+{'x': [1, {'y': 'z'}], 'n': None, 't': True} z 3 true false {'x': [1, {'y': 'z'}], 'n': nil, 't': true}
+x n t 
+[('a', 5), ('b', 2)] 5 0
+1/2 1 2 0.5 true true 1/2
+0.3 true 0.6
+[5, 10, 15] hello [...]
+24 ['1', '22', '333']
+[0, 1, 4, 9, 16] (1, 'two', nil, 2.5) 1208925819614629174706176
+[2, 3, 4] ['a', 'bb', 'ccc']
+ValueError: copper says no to 7
+1024 4 true true 12089 42
+[1, 2, 3, 10] 4 1 10 true [1, 2, 3, 10] [1, 2, 3, 10] true
+{'k': [1, 2], (1, 2): 'tuple key'} default tuple key
+{(1, 2): 'tuple key'} false true
+[4, 5, 6] [9, 5, 8] [7, 8] [9, 3, 4, 5, 6, 7, 8] bcd
+Pt(x=1, y=2) 1 2 true (1, 2)
+b'h\xc3\xa9llo' 6 héllo [104, 195, 169, 108, 108, 111]
+found 3.0
+42 [1, 2] 42 false
+ZeroDivisionError: division by zero ZeroDivisionError
+KeyError: 'k'
+PythonError: RuntimeError: boom | RuntimeError: boom
+AttributeError: module 'math' has no attribute 'nope'
+ImportError: No module named 'no_such_module_xyz'
+OSError: FileNotFoundError
+fallback şşş 3

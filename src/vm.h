@@ -100,6 +100,7 @@ typedef struct {
     ObjString* fgetString;
     ObjString* fsetString;
     ObjClass* propertyClass;
+    ObjClass* sliceClass;
     ObjClass* staticMethodClass;
     ObjClass* classMethodClass;
     ObjClass* objectClass;
@@ -170,6 +171,12 @@ void vm_addValueRoot(Value* slot);
 /* dict/set keys whose class defines __hash__ (see vm.hookError) */
 bool vm_instanceHash(Value v, uint32_t* out);
 bool vm_userHash(Value v, Value* out, bool* found);
+bool vm_callDunder0(Value v, const char* name, Value* out, bool* found);
+/* slice objects: what a[start:stop:step] hands to an instance's __getitem__ */
+Value vm_makeSlice(Value start, Value stop, Value step);
+bool vm_isSlice(Value v);
+void vm_sliceParts(Value slice, Value* start, Value* stop, Value* step);
+bool vm_sliceIndices(Value vstart, Value vstop, Value vstep, int64_t len, int64_t* start, int64_t* stop, int64_t* step);
 bool vm_hookEquals(Value a, Value b);
 void vm_tableChangedError(void);
 

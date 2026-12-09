@@ -524,6 +524,17 @@ static bool callDunder(Value receiver, Value method, int argc, Value* args, Valu
     return ok;
 }
 
+/* calls v.name() when v is an instance whose class defines it: *found tells whether it did */
+bool vm_callDunder0(Value v, const char* name, Value* out, bool* found) {
+    Value m;
+    *found = IS_INSTANCE(v) && findDunder(v, name, &m);
+    if (!*found) return true;
+    vm_pushRoot(v);
+    bool ok = callDunder(v, m, 0, NULL, out);
+    vm_popRoot();
+    return ok;
+}
+
 /* what an instance's __hash__ returns, as an int; false (exception set) if it fails.
    *found is false when the class has no __hash__ after all: hash it by identity */
 bool vm_userHash(Value v, Value* out, bool* found) {
@@ -1449,6 +1460,42 @@ bool vm_equals(Value a, Value b, bool* out) {
     return true;
 }
 
+/* == and != with an instance involved: *raw tells whether a dunder gave the result (as is) */
+static bool eqOperator(bool ne, Value a, Value b, Value* out, bool* raw) {
+    Value m;
+    *raw = false;
+    Value self = IS_INSTANCE(a) ? a : b, other = IS_INSTANCE(a) ? b : a;
+    if (ne && findDunder(self, "__ne__", &m)) {
+        *raw = true;
+        return callDunder(self, m, 1, &other, out);
+    }
+    if (!findDunder(self, "__eq__", &m)) {
+        if (self.type == b.type && IS_INSTANCE(a) && IS_INSTANCE(b) && AS_OBJ(self) == AS_OBJ(a)) {
+            /* a has neither: b may still define them */
+            self = b;
+            other = a;
+            if (ne && findDunder(self, "__ne__", &m)) {
+                *raw = true;
+                return callDunder(self, m, 1, &other, out);
+            }
+            if (!findDunder(self, "__eq__", &m)) return true;
+        } else {
+            return true;
+        }
+    }
+    Value r;
+    if (!callDunder(self, m, 1, &other, &r)) return false;
+    *raw = true;
+    if (!ne) {
+        *out = r;
+        return true;
+    }
+    int t = vm_truth(r);
+    if (t < 0) return false;
+    *out = BOOL_VAL(!t);
+    return true;
+}
+
 static bool compareOp(uint8_t op, Value a, Value b, Value* out) {
     if (IS_SET(a) && IS_SET(b)) {
         /* subset / superset */
@@ -1467,11 +1514,12 @@ static bool compareOp(uint8_t op, Value a, Value b, Value* out) {
     }
     Value m;
     const char* dn = dunderFor(op);
-    if (IS_INSTANCE(a) && findDunder(a, dn, &m)) {
-        Value r;
-        if (!callDunder(a, m, 1, &b, &r)) return false;
-        *out = BOOL_VAL(!isFalsey(r));
-        return true;
+    /* as in Python, a comparison method's result is the comparison's value (numpy-style
+       element-wise results included); with a builtin on the left, the right side answers */
+    if (IS_INSTANCE(a) && findDunder(a, dn, &m)) return callDunder(a, m, 1, &b, out);
+    if (!IS_INSTANCE(a) && IS_INSTANCE(b)) {
+        const char* swapped = op == OP_LT ? "__gt__" : op == OP_LE ? "__ge__" : op == OP_GT ? "__lt__" : "__le__";
+        if (findDunder(b, swapped, &m)) return callDunder(b, m, 1, &a, out);
     }
     int c;
     if (!vm_compare(a, b, &c)) {
@@ -1561,7 +1609,11 @@ static bool containsOp(Value item, Value container, bool* out) {
 static bool normIndex(Value idx, int64_t len, int64_t* out, const char* what) {
     if (!IS_INT(idx)) {
         if (IS_BOOL(idx)) { *out = AS_BOOL(idx); return true; }
-        return vm_raise(vm.typeError, "%s indices must be integers, not %s", what, valueTypeName(idx));
+        Value r;
+        bool found;
+        if (!vm_callDunder0(idx, "__index__", &r, &found)) return false;   /* an int-like object */
+        if (!found || !IS_INT(r)) return vm_raise(vm.typeError, "%s indices must be integers, not %s", what, valueTypeName(idx));
+        idx = r;
     }
     int64_t i = AS_INT(idx);
     if (i < 0) i += len;
@@ -1577,7 +1629,36 @@ static ObjString* charAt(ObjString* s, int64_t cp) {
     return copyString(s->chars + off, n);
 }
 
+static bool sliceOp(Value obj, Value a, Value b, Value c, Value* out);
+static bool setSlice(Value obj, Value a, Value b, Value c, Value value);
+static bool delSlice(Value obj, Value a, Value b, Value c);
+
+Value vm_makeSlice(Value start, Value stop, Value step) {
+    ObjInstance* in = newInstance(vm.sliceClass);
+    vm_pushRoot(OBJ_VAL(in));
+    defineValue(&in->fields, "start", start);
+    defineValue(&in->fields, "stop", stop);
+    defineValue(&in->fields, "step", step);
+    vm_popRoot();
+    return OBJ_VAL(in);
+}
+
+bool vm_isSlice(Value v) { return IS_INSTANCE(v) && vm.sliceClass && AS_INSTANCE(v)->klass == vm.sliceClass; }
+
+void vm_sliceParts(Value slice, Value* start, Value* stop, Value* step) {
+    Table* f = &AS_INSTANCE(slice)->fields;
+    *start = *stop = *step = NIL_VAL;
+    tableGetStr(f, cstr("start"), start);
+    tableGetStr(f, cstr("stop"), stop);
+    tableGetStr(f, cstr("step"), step);
+}
+
 static bool getIndex(Value obj, Value idx, Value* out) {
+    if (vm_isSlice(idx) && !IS_INSTANCE(obj)) {   /* lst[slice(1, 3)] */
+        Value a, b, c;
+        vm_sliceParts(idx, &a, &b, &c);
+        return sliceOp(obj, a, b, c, out);
+    }
     if (IS_OBJ(obj)) {
         switch (OBJ_TYPE(obj)) {
             case OBJ_LIST:
@@ -1621,6 +1702,11 @@ static bool getIndex(Value obj, Value idx, Value* out) {
 }
 
 static bool setIndex(Value obj, Value idx, Value value) {
+    if (vm_isSlice(idx) && IS_LIST(obj)) {
+        Value a, b, c;
+        vm_sliceParts(idx, &a, &b, &c);
+        return setSlice(obj, a, b, c, value);
+    }
     if (IS_LIST(obj)) {
         int64_t i;
         ObjList* l = AS_LIST(obj);
@@ -1645,6 +1731,11 @@ static bool setIndex(Value obj, Value idx, Value value) {
 }
 
 static bool delIndex(Value obj, Value idx) {
+    if (vm_isSlice(idx) && IS_LIST(obj)) {
+        Value a, b, c;
+        vm_sliceParts(idx, &a, &b, &c);
+        return delSlice(obj, a, b, c);
+    }
     if (IS_LIST(obj)) {
         int64_t i;
         ObjList* l = AS_LIST(obj);
@@ -1695,8 +1786,23 @@ static bool sliceIndices(Value vstart, Value vstop, Value vstep, int64_t len,
     return true;
 }
 
+bool vm_sliceIndices(Value vstart, Value vstop, Value vstep, int64_t len, int64_t* start, int64_t* stop, int64_t* step) {
+    return sliceIndices(vstart, vstop, vstep, len, start, stop, step);
+}
+
+/* obj[a:b:c] on an instance is obj.__getitem__(slice(a, b, c)), as in Python */
 static bool sliceOp(Value obj, Value a, Value b, Value c, Value* out) {
     int64_t start, stop, step;
+    if (IS_INSTANCE(obj)) {
+        Value m;
+        if (findDunder(obj, "__getitem__", &m)) {
+            Value s = vm_makeSlice(a, b, c);
+            vm_pushRoot(s);
+            bool ok = callDunder(obj, m, 1, &s, out);
+            vm_popRoot();
+            return ok;
+        }
+    }
     if (IS_SEQ(obj)) {
         ObjList* l = AS_LIST(obj);
         if (!sliceIndices(a, b, c, l->items.count, &start, &stop, &step)) return false;
@@ -1740,6 +1846,17 @@ static bool sliceOp(Value obj, Value a, Value b, Value c, Value* out) {
 
 /* xs[a:b:c] = iterable (lists only); a plain slice may change the length, an extended one may not */
 static bool setSlice(Value obj, Value a, Value b, Value c, Value value) {
+    if (IS_INSTANCE(obj)) {
+        Value m, ignored;
+        if (findDunder(obj, "__setitem__", &m)) {
+            Value s = vm_makeSlice(a, b, c);
+            vm_pushRoot(s);
+            Value callArgs[2] = {s, value};
+            bool ok = callDunder(obj, m, 2, callArgs, &ignored);
+            vm_popRoot();
+            return ok;
+        }
+    }
     if (!IS_LIST(obj)) return vm_raise(vm.typeError, "'%s' object does not support slice assignment", valueTypeName(obj));
     ObjList* l = AS_LIST(obj);
     int64_t start, stop, step;
@@ -1781,6 +1898,16 @@ static bool setSlice(Value obj, Value a, Value b, Value c, Value value) {
 }
 
 static bool delSlice(Value obj, Value a, Value b, Value c) {
+    if (IS_INSTANCE(obj)) {
+        Value m, ignored;
+        if (findDunder(obj, "__delitem__", &m)) {
+            Value s = vm_makeSlice(a, b, c);
+            vm_pushRoot(s);
+            bool ok = callDunder(obj, m, 1, &s, &ignored);
+            vm_popRoot();
+            return ok;
+        }
+    }
     if (!IS_LIST(obj)) return vm_raise(vm.typeError, "'%s' object does not support slice deletion", valueTypeName(obj));
     ObjList* l = AS_LIST(obj);
     int64_t start, stop, step;
@@ -2433,9 +2560,17 @@ static bool run(int baseFrame, bool step) {
             }
             case OP_BNOT: {
                 Value a = peek(0);
+                if (IS_BOOL(a)) a = INT_VAL(AS_BOOL(a) ? 1 : 0);
                 if (!IS_INT(a)) {
-                    vm_raise(vm.typeError, "bad operand type for unary ~: '%s'", valueTypeName(a));
-                    THROW();
+                    Value r;
+                    bool found;
+                    if (!vm_callDunder0(a, "__invert__", &r, &found)) THROW();
+                    if (!found) {
+                        vm_raise(vm.typeError, "bad operand type for unary ~: '%s'", valueTypeName(a));
+                        THROW();
+                    }
+                    vm.stackTop[-1] = r;
+                    break;
                 }
                 vm.stackTop[-1] = INT_VAL(~AS_INT(a));
                 break;
@@ -2449,6 +2584,16 @@ static bool run(int baseFrame, bool step) {
             case OP_EQ: case OP_NE: {
                 Value b = peek(0), a = peek(1);
                 bool eq;
+                if (IS_INSTANCE(a) || IS_INSTANCE(b)) {
+                    Value r;
+                    bool raw;
+                    if (!eqOperator(instruction == OP_NE, a, b, &r, &raw)) THROW();
+                    if (raw) {
+                        vm.stackTop -= 2;
+                        push(r);
+                        break;
+                    }
+                }
                 if (!IS_OBJ(a) && !IS_OBJ(b)) eq = valuesEqual(a, b);
                 else if (!vm_equals(a, b, &eq)) THROW();
                 vm.stackTop -= 2;
