@@ -1,0 +1,227 @@
+# board: an Arduino-style board API. On a PC it simulates a board (pins in memory, a virtual
+# clock); `copper build --target avr|esp32` compiles the same sketch for a real board.
+#
+#     from board import *
+#
+#     def setup():
+#         pin_mode(LED_BUILTIN, OUTPUT)
+#
+#     def loop():
+#         digital_write(LED_BUILTIN, HIGH)
+#         delay(500)
+#         digital_write(LED_BUILTIN, LOW)
+#         delay(500)
+#
+#     run(setup, loop)            # on a PC: setup() once, then loop() until stopped
+#
+# The simulated clock moves with delay() (and by 10 microseconds per millis()/micros() call);
+# with realtime=true (the default) delay() also waits. Desktop-only helpers: set_input,
+# set_analog, feed_serial, pin, trace.
+
+import time as _time
+
+HIGH = 1
+LOW = 0
+INPUT = 0
+OUTPUT = 1
+INPUT_PULLUP = 2
+LED_BUILTIN = 13
+A0 = 14
+A1 = 15
+A2 = 16
+A3 = 17
+A4 = 18
+A5 = 19
+
+_state = {"clock": 0, "realtime": true, "rng": 2463534242, "trace": false}
+_pins = {}
+_modes = {}
+_analog = {}
+_serial = []
+
+
+class _Stop(Exception):
+    pass
+
+
+def _check(pin):
+    if not isinstance(pin, int) or isinstance(pin, bool):
+        raise TypeError("a pin number is an int")
+
+
+def pin_mode(pin, mode):
+    _check(pin)
+    if mode not in (INPUT, OUTPUT, INPUT_PULLUP):
+        raise ValueError("pin_mode takes INPUT, OUTPUT or INPUT_PULLUP")
+    _modes[pin] = mode
+    if mode == INPUT_PULLUP:
+        _pins[pin] = 1
+
+
+def digital_write(pin, value):
+    _check(pin)
+    _pins[pin] = 1 if value else 0
+    if _state["trace"]:
+        print("[pin " + str(pin) + " -> " + ("HIGH" if value else "LOW") + " at " + str(_state["clock"] // 1000) + " ms]")
+
+
+def digital_read(pin):
+    _check(pin)
+    return 1 if _pins.get(pin, 0) else 0
+
+
+def analog_read(pin):
+    _check(pin)
+    return _analog.get(pin, 0)
+
+
+def analog_write(pin, value):
+    _check(pin)
+    _pins[pin] = int(value)
+    if _state["trace"]:
+        print("[pin " + str(pin) + " -> pwm " + str(int(value)) + " at " + str(_state["clock"] // 1000) + " ms]")
+
+
+def delay(ms):
+    if ms > 0:
+        _state["clock"] += int(ms) * 1000
+        if _state["realtime"]:
+            _time.sleep(ms / 1000)
+
+
+def delay_us(us):
+    if us > 0:
+        _state["clock"] += int(us)
+        if _state["realtime"]:
+            _time.sleep(us / 1000000)
+
+
+def micros():
+    _state["clock"] += 10
+    return _wrap32(_state["clock"])
+
+
+def millis():
+    _state["clock"] += 10
+    return _wrap32(_state["clock"] // 1000)
+
+
+def _wrap32(v):
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def serial_begin(baud):
+    pass
+
+
+def serial_available():
+    return len(_serial)
+
+
+def serial_read():
+    return _serial.pop(0) if _serial else -1
+
+
+def tone(pin, freq, ms=0):
+    if ms > 0:
+        delay(ms)
+
+
+def no_tone(pin):
+    pass
+
+
+def random_seed(seed):
+    _state["rng"] = (seed & 0xFFFFFFFF) or 2463534242
+
+
+def _next():
+    x = _state["rng"]
+    x ^= (x << 13) & 0xFFFFFFFF
+    x ^= x >> 17
+    x ^= (x << 5) & 0xFFFFFFFF
+    _state["rng"] = x
+    return x
+
+
+def random_int(lo, hi):
+    """lo <= n <= hi (the same sequence as a compiled sketch)"""
+    return lo + _next() % (hi - lo + 1)
+
+
+def random():
+    return (_next() >> 8) / 16777216.0
+
+
+def _cdiv(a, b):
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+
+def map_range(x, in_lo, in_hi, out_lo, out_hi):
+    """Arduino's map(): integer arithmetic, rounding toward zero"""
+    return _cdiv((x - in_lo) * (out_hi - out_lo), in_hi - in_lo) + out_lo
+
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def stop():
+    """Ends the program (on a board: the processor sleeps)."""
+    raise _Stop()
+
+
+def run(setup, loop, loops=nil, realtime=true):
+    """setup() once, then loop() forever (or loops times), until stop() or Ctrl+C."""
+    _state["realtime"] = realtime
+    try:
+        setup()
+        n = 0
+        while loops is nil or n < loops:
+            loop()
+            n += 1
+    except _Stop:
+        pass
+    except KeyboardInterrupt:
+        pass
+
+
+# ------------------------------------------------ simulation helpers (PC only)
+
+def set_input(pin, value):
+    """What digital_read(pin) returns from now on."""
+    _pins[pin] = 1 if value else 0
+
+
+def set_analog(pin, value):
+    """What analog_read(pin) returns from now on (0-1023 on an Uno)."""
+    _analog[pin] = int(value)
+
+
+def feed_serial(data):
+    """Bytes for serial_read(): a str or a list of ints."""
+    for b in (data.encode() if isinstance(data, str) else data):
+        _serial.append(b)
+
+
+def pin(p):
+    """The simulated level (or PWM value) of a pin."""
+    return _pins.get(p, 0)
+
+
+def trace(on=true):
+    """Print every pin change (with the simulated time)."""
+    _state["trace"] = on
+
+
+def reset():
+    """Forget pins, input, the clock and the random state."""
+    _pins.clear()
+    _modes.clear()
+    _analog.clear()
+    _serial.clear()
+    _state["clock"] = 0
+    _state["rng"] = 2463534242
+    _state["trace"] = false

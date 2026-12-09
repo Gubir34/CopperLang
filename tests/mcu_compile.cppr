@@ -1,0 +1,71 @@
+# the mcu compiler: types it infers, the C it writes, and its errors for code outside the subset
+import mcu
+
+src = """
+from board import *
+
+LIMIT = 10
+temps = [20.5, 21.0, 19.5]
+name = "copper"
+
+def mean(values):
+    total = 0.0
+    for v in values:
+        total += v
+    return total / len(values)
+
+def bump(x, by=1):
+    return x + by
+
+def setup():
+    pin_mode(LED_BUILTIN, OUTPUT)
+
+def loop():
+    t = mean(temps)
+    n = bump(3)
+    f = bump(2.5, by=2)
+    print(f"{name}: {t:.1f} {n} {f}")
+    if n > LIMIT or t < 0:
+        stop()
+
+run(setup, loop, loops=3)
+"""
+c = mcu.compile(src, "host", "demo.cppr")
+for needle in ["static float f_mean(float* v_values)", "static float f_bump(float v_x, int32_t v_by)",
+               "static const int32_t g_LIMIT = INT32_C(10);", "static float g_temps[3] = {20.5f, 21.0f, 19.5f};",
+               'static const char* const g_name = "copper";', "cp_pin_mode(INT32_C(13), INT32_C(1));",
+               "for (int32_t n = 0; n < 3; n++) {", "int main(void)"]:
+    print(needle in c, needle)
+avr = mcu.compile(src, "avr", "demo.cppr")
+esp = mcu.compile(src, "esp32", "demo.cppr")
+print("avr:", "ISR(TIMER0_OVF_vect)" in avr, "PSTR" in avr, "esp32:", "void app_main(void)" in esp,
+      "cp_pin_mode(INT32_C(2), INT32_C(1));" in esp)
+print(mcu.check(src) is nil, mcu.check("x = 1\nprint(x + 2)\n") is nil)
+
+errors = [
+    "class A:\n    pass\n",
+    "x = 1\ny = 'a' + 'b'\n",
+    "d = {}\n",
+    "print(unknown)\n",
+    "n = 3\nbuf = [0] * n\nn = 4\n",
+    "def f(x: int):\n    return x\nf('s')\n",
+    "import os\n",
+    "x = 1\nx = 'text'\n",
+    "def f():\n    return 1\n    return\n",
+    "xs = [1, 2]\nys = [1, 2, 3]\nxs = ys\n",
+    "for i in range(0, 10, 0):\n    pass\n",
+    "while true:\n    pass\nelse:\n    pass\n",
+    "s = f'{1}'\n",
+    "xs = [1, 2, 3]\nprint(xs[1:])\n",
+    "from board import *\ndef setup():\n    pass\ndef loop():\n    pass\n",
+    "from board import *\ndelay(0.5)\n",
+    "print(f'{1.5:d}')\n",
+    "x = 1\nif x:\n  y = 1\n   z = 2\n",
+]
+for e in errors:
+    err = mcu.check(e, "host", "bad.cppr")
+    print(str(err) if err is not nil else "no error for: " + repr(e))
+try:
+    mcu.compile("x = 1\n", "z80")
+except mcu.CompileError as e:
+    print("CompileError:", e)

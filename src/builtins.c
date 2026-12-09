@@ -1332,38 +1332,59 @@ NATIVE(s_replace) {
     RETURN(OBJ_VAL(r));
 }
 
-static int findBytes(ObjString* h, ObjString* n, int from) {
-    for (int i = from; i + n->length <= h->length; i++)
+static int findBytesIn(ObjString* h, ObjString* n, int from, int to) {
+    for (int i = from; i + n->length <= to; i++)
         if (memcmp(h->chars + i, n->chars, n->length) == 0) return i;
     return -1;
 }
 
+static int findBytes(ObjString* h, ObjString* n, int from) { return findBytesIn(h, n, from, h->length); }
+
+/* the optional start and end arguments of find, count, startswith...: code point indices with
+   slice rules (negative from the end, clamped, nil for none), as byte offsets into s */
+static bool strSpan(ObjString* s, int argc, Value* args, int first, const char* fname, int* from, int* to) {
+    int64_t n = s->cpLength, idx[2] = {0, n};
+    for (int k = 0; k < 2; k++) {
+        if (first + k >= argc || IS_NIL(args[first + k])) continue;
+        if (!IS_INT(args[first + k]))
+            return vm_raise(vm.typeError, "%s(): slice indices must be integers or None", fname);
+        int64_t v = AS_INT(args[first + k]);
+        if (v < 0) v += n;
+        if (v < 0) v = 0;
+        if (v > n) v = n;
+        idx[k] = v;
+    }
+    *from = utf8Offset(s, idx[0]);
+    *to = idx[1] < idx[0] ? *from : utf8Offset(s, idx[1]);
+    return true;
+}
+
 NATIVE(s_find) {
-    UNUSED;
     ObjString* sub;
-    if (!argString(args[1], "find", 1, &sub)) return false;
-    int pos = findBytes(SELF_STR, sub, 0);
+    int from, to;
+    if (!argString(args[1], "find", 1, &sub) || !strSpan(SELF_STR, argc, args, 2, "find", &from, &to)) return false;
+    int pos = findBytesIn(SELF_STR, sub, from, to);
     if (pos < 0) RETURN(INT_VAL(-1));
     RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
 }
 
 NATIVE(s_index) {
-    UNUSED;
     ObjString* sub;
-    if (!argString(args[1], "index", 1, &sub)) return false;
-    int pos = findBytes(SELF_STR, sub, 0);
+    int from, to;
+    if (!argString(args[1], "index", 1, &sub) || !strSpan(SELF_STR, argc, args, 2, "index", &from, &to)) return false;
+    int pos = findBytesIn(SELF_STR, sub, from, to);
     if (pos < 0) return vm_raise(vm.valueError, "substring not found");
     RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
 }
 
 NATIVE(s_count) {
-    UNUSED;
     ObjString* sub;
-    if (!argString(args[1], "count", 1, &sub)) return false;
-    if (sub->length == 0) RETURN(INT_VAL(SELF_STR->cpLength + 1));
+    int from, to;
+    if (!argString(args[1], "count", 1, &sub) || !strSpan(SELF_STR, argc, args, 2, "count", &from, &to)) return false;
+    if (sub->length == 0) RETURN(INT_VAL(utf8Count(SELF_STR->chars + from, to - from) + 1));
     int64_t c = 0;
-    int pos = 0;
-    while ((pos = findBytes(SELF_STR, sub, pos)) >= 0) { c++; pos += sub->length; }
+    int pos = from;
+    while ((pos = findBytesIn(SELF_STR, sub, pos, to)) >= 0) { c++; pos += sub->length; }
     RETURN(INT_VAL(c));
 }
 
@@ -1755,25 +1776,25 @@ static ObjClass* errorSub(const char* name, ObjClass* base) {
 /* more str methods                                                    */
 /* ------------------------------------------------------------------ */
 
-static int rfindBytes(ObjString* h, ObjString* n) {
-    for (int i = h->length - n->length; i >= 0; i--)
+static int rfindBytesIn(ObjString* h, ObjString* n, int from, int to) {
+    for (int i = to - n->length; i >= from; i--)
         if (memcmp(h->chars + i, n->chars, n->length) == 0) return i;
     return -1;
 }
 
 NATIVE(s_rfind) {
-    UNUSED;
     ObjString* sub;
-    if (!argString(args[1], "rfind", 1, &sub)) return false;
-    int pos = rfindBytes(SELF_STR, sub);
+    int from, to;
+    if (!argString(args[1], "rfind", 1, &sub) || !strSpan(SELF_STR, argc, args, 2, "rfind", &from, &to)) return false;
+    int pos = rfindBytesIn(SELF_STR, sub, from, to);
     RETURN(INT_VAL(pos < 0 ? -1 : utf8Count(SELF_STR->chars, pos)));
 }
 
 NATIVE(s_rindex) {
-    UNUSED;
     ObjString* sub;
-    if (!argString(args[1], "rindex", 1, &sub)) return false;
-    int pos = rfindBytes(SELF_STR, sub);
+    int from, to;
+    if (!argString(args[1], "rindex", 1, &sub) || !strSpan(SELF_STR, argc, args, 2, "rindex", &from, &to)) return false;
+    int pos = rfindBytesIn(SELF_STR, sub, from, to);
     if (pos < 0) return vm_raise(vm.valueError, "substring not found");
     RETURN(INT_VAL(utf8Count(SELF_STR->chars, pos)));
 }
@@ -1783,7 +1804,7 @@ static bool partitionImpl(Value* args, Value* result, bool fromRight) {
     ObjString* sep;
     if (!argString(args[1], fromRight ? "rpartition" : "partition", 1, &sep)) return false;
     if (sep->length == 0) return vm_raise(vm.valueError, "empty separator");
-    int pos = fromRight ? rfindBytes(s, sep) : findBytes(s, sep, 0);
+    int pos = fromRight ? rfindBytesIn(s, sep, 0, s->length) : findBytes(s, sep, 0);
     Value parts[3];
     ObjString* empty = copyString("", 0);
     if (pos < 0) {
@@ -1903,33 +1924,37 @@ NATIVE(s_swapcase) {
     RETURN(OBJ_VAL(r));
 }
 
-/* startswith/endswith with a tuple of candidates */
-static bool affixMatch(ObjString* s, Value cand, bool end, const char* fname, bool* out) {
+/* startswith/endswith (with a tuple of candidates) within the bytes [from, to) of s */
+static bool affixMatch(ObjString* s, int from, int to, Value cand, bool end, const char* fname, bool* out) {
     if (IS_SEQ(cand)) {
         ObjList* l = AS_LIST(cand);
         *out = false;
         for (int i = 0; i < l->items.count && !*out; i++)
-            if (!affixMatch(s, l->items.values[i], end, fname, out)) return false;
+            if (!affixMatch(s, from, to, l->items.values[i], end, fname, out)) return false;
         return true;
     }
     ObjString* p;
     if (!argString(cand, fname, 1, &p)) return false;
-    *out = p->length <= s->length &&
-           memcmp(end ? s->chars + s->length - p->length : s->chars, p->chars, p->length) == 0;
+    *out = p->length <= to - from &&
+           memcmp(end ? s->chars + to - p->length : s->chars + from, p->chars, p->length) == 0;
     return true;
 }
 
 NATIVE(s_startswith2) {
-    UNUSED;
     bool r;
-    if (!affixMatch(SELF_STR, args[1], false, "startswith", &r)) return false;
+    int from, to;
+    if (!strSpan(SELF_STR, argc, args, 2, "startswith", &from, &to) ||
+        !affixMatch(SELF_STR, from, to, args[1], false, "startswith", &r))
+        return false;
     RETURN(BOOL_VAL(r));
 }
 
 NATIVE(s_endswith2) {
-    UNUSED;
     bool r;
-    if (!affixMatch(SELF_STR, args[1], true, "endswith", &r)) return false;
+    int from, to;
+    if (!strSpan(SELF_STR, argc, args, 2, "endswith", &from, &to) ||
+        !affixMatch(SELF_STR, from, to, args[1], true, "endswith", &r))
+        return false;
     RETURN(BOOL_VAL(r));
 }
 
@@ -2236,13 +2261,13 @@ void initBuiltins(void) {
     defineNative(s, "splitlines", s_splitlines, 1, 1);
     defineNative(s, "join", s_join, 2, 2);
     defineNative(s, "replace", s_replace, 3, 4);
-    defineNative(s, "find", s_find, 2, 2);
-    defineNative(s, "index", s_index, 2, 2);
-    defineNative(s, "count", s_count, 2, 2);
-    defineNative(s, "startswith", s_startswith2, 2, 2);
-    defineNative(s, "endswith", s_endswith2, 2, 2);
-    defineNative(s, "rfind", s_rfind, 2, 2);
-    defineNative(s, "rindex", s_rindex, 2, 2);
+    defineNative(s, "find", s_find, 2, 4);
+    defineNative(s, "index", s_index, 2, 4);
+    defineNative(s, "count", s_count, 2, 4);
+    defineNative(s, "startswith", s_startswith2, 2, 4);
+    defineNative(s, "endswith", s_endswith2, 2, 4);
+    defineNative(s, "rfind", s_rfind, 2, 4);
+    defineNative(s, "rindex", s_rindex, 2, 4);
     defineNative(s, "partition", s_partition, 2, 2);
     defineNative(s, "rpartition", s_rpartition, 2, 2);
     defineNative(s, "rsplit", s_rsplit, 1, 3);

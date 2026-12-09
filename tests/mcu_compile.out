@@ -1,0 +1,29 @@
+true static float f_mean(float* v_values)
+true static float f_bump(float v_x, int32_t v_by)
+true static const int32_t g_LIMIT = INT32_C(10);
+true static float g_temps[3] = {20.5f, 21.0f, 19.5f};
+true static const char* const g_name = "copper";
+true cp_pin_mode(INT32_C(13), INT32_C(1));
+true for (int32_t n = 0; n < 3; n++) {
+true int main(void)
+avr: true true esp32: true true
+true true
+bad.cppr:1: error: classes are not part of the microcontroller subset
+bad.cppr:2: error: strings cannot be joined or changed on a microcontroller: print the parts instead (print("x =", x) or print(f"x = {x}"))
+bad.cppr:1: error: dicts and sets are not part of the microcontroller subset
+bad.cppr:1: error: unknown name 'unknown'
+bad.cppr:2: error: the size of a list must be a constant (a number, or a constant global)
+bad.cppr:3: error: f() takes a number for x, not a string
+bad.cppr:1: error: module os is not available on a microcontroller
+bad.cppr:2: error: an int and a str do not mix
+bad.cppr:3: error: f() returns a value on one path and nothing on another
+bad.cppr:3: error: lists of 2 and 3 elements do not mix (sizes are fixed)
+bad.cppr:1: error: range() step must not be zero
+bad.cppr:3: error: while ... else is not part of the microcontroller subset
+bad.cppr:1: error: f-strings are for print()
+bad.cppr:2: error: slices are not part of the microcontroller subset
+bad.cppr:4: error: finish the sketch with run(setup, loop) (from board import *)
+bad.cppr:2: error: delay() takes ints: convert with int()
+bad.cppr:1: error: format 'd' needs an int: use int()
+bad.cppr:4: error: unexpected indentation
+CompileError: error: unknown target 'z80' (one of host, avr, esp32)

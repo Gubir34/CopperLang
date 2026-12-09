@@ -1,0 +1,31 @@
+# setup() and loop() with pins, the virtual clock and stop()
+from board import *
+
+LED = 13
+BUTTON = 2
+blinks = 0
+started = 0
+
+def setup():
+    global started
+    pin_mode(LED, OUTPUT)
+    pin_mode(BUTTON, INPUT_PULLUP)
+    serial_begin(115200)
+    started = millis()
+    print("button", digital_read(BUTTON), "analog", analog_read(A0), "serial", serial_available(), serial_read())
+
+def loop():
+    global blinks
+    digital_write(LED, HIGH)
+    on = digital_read(LED)
+    delay(100)
+    digital_write(LED, LOW)
+    delay(100)
+    blinks += 1
+    print(f"blink {blinks}: led was {on}, now {digital_read(LED)}, {millis() - started} ms")
+    if blinks == 3:
+        analog_write(9, 128)
+        print("done after", blinks, "blinks")
+        stop()
+
+run(setup, loop, realtime=false)

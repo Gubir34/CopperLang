@@ -1,0 +1,620 @@
+# The C runtime of programs compiled by the mcu module: a common part and one per target.
+
+PRELUDE = r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <math.h>
+#if defined(__GNUC__)
+#define CP_FN static __attribute__((unused))
+#else
+#define CP_FN static
+#endif
+"""
+# The host target simulates a board (virtual time, pins in memory) like the board module.
+
+COMMON = r"""
+CP_FN void cp_putc(char c);
+
+CP_FN void cp_print_str(const char* s) { while (*s) cp_putc(*s++); }
+#ifdef __AVR__
+#define CP_LIT(s) PSTR(s)
+CP_FN void cp_print_lit(const char* s) { char c; while ((c = (char)pgm_read_byte(s++))) cp_putc(c); }
+#else
+#define CP_LIT(s) (s)
+#define cp_print_lit cp_print_str
+#endif
+
+/* s (len chars) padded to width: align '<' '>' '^' (0: right for numbers, left for text);
+   fill '0' with the default alignment goes between the sign and the digits */
+CP_FN void cp_print_padded(const char* s, int len, int width, char fill, char align, bool numeric) {
+    int pad = width > len ? width - len : 0;
+    if (fill == 0) fill = ' ';
+    if (fill == '0' && align == 0 && numeric) {
+        if (len && (s[0] == '-' || s[0] == '+')) { cp_putc(s[0]); s++; len--; }
+        while (pad-- > 0) cp_putc('0');
+        while (len-- > 0) cp_putc(*s++);
+        return;
+    }
+    if (align == 0) align = numeric ? '>' : '<';
+    int left = align == '<' ? 0 : align == '^' ? pad / 2 : pad;
+    int right = pad - left;
+    while (left-- > 0) cp_putc(fill);
+    while (len-- > 0) cp_putc(*s++);
+    while (right-- > 0) cp_putc(fill);
+}
+
+CP_FN int cp_itoa(int32_t v, int base, bool upper, char plus, char* out) {
+    char tmp[34];
+    int n = 0, w = 0;
+    uint32_t u = v < 0 ? (uint32_t)0 - (uint32_t)v : (uint32_t)v;
+    do {
+        int d = (int)(u % (uint32_t)base);
+        tmp[n++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+        u /= (uint32_t)base;
+    } while (u);
+    if (v < 0) out[w++] = '-';
+    else if (plus) out[w++] = plus;
+    while (n) out[w++] = tmp[--n];
+    out[w] = 0;
+    return w;
+}
+
+CP_FN void cp_print_int(int32_t v) {
+    char buf[36];
+    int n = cp_itoa(v, 10, false, 0, buf);
+    cp_print_padded(buf, n, 0, 0, 0, true);
+}
+
+CP_FN void cp_print_int_fmt(int32_t v, int width, char fill, char align, char plus, char type) {
+    char buf[36];
+    int base = type == 'x' || type == 'X' ? 16 : type == 'o' ? 8 : type == 'b' ? 2 : 10;
+    int n = cp_itoa(v, base, type == 'X', plus, buf);
+    cp_print_padded(buf, n, width, fill, align, true);
+}
+
+/* prec >= 0: that many decimals; prec < 0: like CopperLang's print (shortest-looking, 6 digits) */
+CP_FN int cp_ftoa(float v, int prec, char plus, char* out) {
+    int w = 0;
+    if (isnan(v)) { strcpy(out, "nan"); return 3; }
+    if (v < 0 || (v == 0 && signbit(v))) { out[w++] = '-'; v = -v; }
+    else if (plus) out[w++] = plus;
+    if (isinf(v)) { strcpy(out + w, "inf"); return w + 3; }
+    bool general = prec < 0;
+    if ((general && v != 0 && (v >= 1e9f || v < 1e-4f)) || v >= 4e9f) {   /* 32-bit floats: 7 digits */
+        int e = (int)floorf(log10f(v));
+        float m = v / powf(10.0f, (float)e);
+        if (m >= 9.999995f) { m /= 10; e++; }
+        if (m < 1) { m *= 10; e--; }
+        w += cp_ftoa(m, 5, 0, out + w);
+        while (w > 1 && out[w - 1] == '0') w--;
+        if (out[w - 1] == '.') w--;
+        out[w++] = 'e';
+        out[w++] = e < 0 ? '-' : '+';
+        if (e < 0) e = -e;
+        if (e < 10) out[w++] = '0';
+        w += cp_itoa(e, 10, false, 0, out + w);
+        return w;
+    }
+    int digits = prec;
+    if (general) {   /* six significant digits */
+        digits = 6;
+        for (float t = v; t >= 10.0f && digits > 0; t /= 10.0f) digits--;
+    }
+    if (digits > 9) digits = 9;
+    uint32_t scale = 1;
+    for (int i = 0; i < digits; i++) scale *= 10;
+    float ip = floorf(v);
+    float fr = v - ip;
+    uint32_t ipart = (uint32_t)ip;
+    uint32_t fpart = (uint32_t)(fr * (float)scale + 0.5f);
+    if (fpart >= scale) { fpart -= scale; ipart++; }
+    w += cp_itoa((int32_t)ipart, 10, false, 0, out + w);
+    if (digits > 0) {
+        char frac[12];
+        int fl = 0;
+        for (int i = 0; i < digits; i++) { frac[digits - 1 - i] = (char)('0' + fpart % 10); fpart /= 10; }
+        fl = digits;
+        if (general) {
+            while (fl > 1 && frac[fl - 1] == '0') fl--;
+        }
+        out[w++] = '.';
+        memcpy(out + w, frac, (size_t)fl);
+        w += fl;
+    } else if (general) {
+        out[w++] = '.';
+        out[w++] = '0';
+    }
+    out[w] = 0;
+    return w;
+}
+
+CP_FN void cp_print_float(float v) {
+    char buf[48];
+    int n = cp_ftoa(v, -1, 0, buf);
+    cp_print_padded(buf, n, 0, 0, 0, true);
+}
+
+CP_FN void cp_print_float_fmt(float v, int width, char fill, char align, char plus, int prec, char type) {
+    char buf[48];
+    int n;
+    if (type == '%') {
+        n = cp_ftoa(v * 100.0f, prec < 0 ? 6 : prec, plus, buf);
+        buf[n++] = '%';
+        buf[n] = 0;
+    } else {
+        n = cp_ftoa(v, prec < 0 && type == 'f' ? 6 : prec, plus, buf);
+    }
+    cp_print_padded(buf, n, width, fill, align, true);
+}
+
+CP_FN void cp_print_str_fmt(const char* s, int width, char fill, char align) {
+    cp_print_padded(s, (int)strlen(s), width, fill, align, false);
+}
+
+CP_FN void cp_print_bool(bool b) { cp_print_str(b ? "true" : "false"); }
+
+/* integer arithmetic with Python's rules */
+CP_FN int32_t cp_floordiv(int32_t a, int32_t b) {
+    int32_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+CP_FN int32_t cp_mod(int32_t a, int32_t b) {
+    int32_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+CP_FN float cp_fmod(float a, float b) {
+    float r = fmodf(a, b);
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+CP_FN int32_t cp_ipow(int32_t b, int32_t e) {
+    int32_t r = 1;
+    while (e > 0) { if (e & 1) r *= b; b *= b; e >>= 1; }
+    return r;
+}
+CP_FN int32_t cp_iabs(int32_t v) { return v < 0 ? -v : v; }
+/* round half to even, like Python's round() */
+CP_FN float cp_rint(float x) {
+    float r = floorf(x + 0.5f);
+    if (r - x == 0.5f && fmodf(r, 2.0f) != 0.0f) r -= 1.0f;
+    return r;
+}
+
+/* xorshift32, the same sequence as the board module on a PC */
+static uint32_t cp_rng = 2463534242u;
+CP_FN void cp_random_seed(int32_t s) { cp_rng = s ? (uint32_t)s : 2463534242u; }
+CP_FN uint32_t cp_next(void) {
+    uint32_t x = cp_rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return cp_rng = x;
+}
+CP_FN int32_t cp_random_int(int32_t lo, int32_t hi) {
+    return lo + (int32_t)(cp_next() % (uint32_t)(hi - lo + 1));
+}
+CP_FN float cp_random(void) { return (float)(cp_next() >> 8) / 16777216.0f; }
+CP_FN int32_t cp_map_range(int32_t x, int32_t a, int32_t b, int32_t c, int32_t d) {
+    return (x - a) * (d - c) / (b - a) + c;
+}
+"""
+
+HOST = r"""
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CP_PINS 64
+static uint64_t cp_clock_us;
+static int32_t cp_pin_value[CP_PINS];
+CP_FN void cp_putc(char c) { putchar(c); }
+CP_FN void cp_init(void) {}
+CP_FN void cp_flush(void) { fflush(stdout); }
+CP_FN bool cp_pin_ok(int32_t p) { return p >= 0 && p < CP_PINS; }
+CP_FN void cp_pin_mode(int32_t p, int32_t m) { if (cp_pin_ok(p) && m == 2) cp_pin_value[p] = 1; }
+CP_FN void cp_digital_write(int32_t p, int32_t v) { if (cp_pin_ok(p)) cp_pin_value[p] = v ? 1 : 0; }
+CP_FN int32_t cp_digital_read(int32_t p) { return cp_pin_ok(p) ? (cp_pin_value[p] ? 1 : 0) : 0; }
+CP_FN int32_t cp_analog_read(int32_t p) { (void)p; return 0; }
+CP_FN void cp_analog_write(int32_t p, int32_t v) { if (cp_pin_ok(p)) cp_pin_value[p] = v; }
+CP_FN void cp_delay(int32_t ms) { if (ms > 0) cp_clock_us += (uint64_t)ms * 1000u; }
+CP_FN void cp_delay_us(int32_t us) { if (us > 0) cp_clock_us += (uint64_t)us; }
+CP_FN int32_t cp_micros(void) { cp_clock_us += 10; return (int32_t)(uint32_t)cp_clock_us; }
+CP_FN int32_t cp_millis(void) { cp_clock_us += 10; return (int32_t)(uint32_t)(cp_clock_us / 1000u); }
+CP_FN void cp_serial_begin(int32_t baud) { (void)baud; }
+CP_FN int32_t cp_serial_available(void) { return 0; }
+CP_FN int32_t cp_serial_read(void) { return -1; }
+CP_FN void cp_tone(int32_t pin, int32_t freq, int32_t ms) { (void)pin; (void)freq; (void)ms; }
+CP_FN void cp_no_tone(int32_t pin) { (void)pin; }
+CP_FN void cp_yield(void) {}
+CP_FN void cp_stop(void) { fflush(stdout); exit(0); }
+#define CP_MAIN int main(void)
+#define CP_MAIN_END return 0;
+"""
+
+AVR = r"""
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/pgmspace.h>
+#include <avr/sleep.h>
+#include <util/delay.h>
+
+#define CP_CYCLES_PER_US (F_CPU / 1000000L)
+#define CP_US_PER_OVF (64L * 256L / CP_CYCLES_PER_US)
+#define CP_MILLIS_INC (CP_US_PER_OVF / 1000)
+#define CP_FRACT_INC ((CP_US_PER_OVF % 1000) >> 3)
+#define CP_FRACT_MAX (1000 >> 3)
+
+static volatile uint32_t cp_ms;
+static volatile uint32_t cp_ovf;
+static volatile uint8_t cp_fract;
+
+ISR(TIMER0_OVF_vect) {
+    uint32_t m = cp_ms;
+    uint8_t f = cp_fract;
+    m += CP_MILLIS_INC;
+    f += CP_FRACT_INC;
+    if (f >= CP_FRACT_MAX) { f -= CP_FRACT_MAX; m += 1; }
+    cp_fract = f;
+    cp_ms = m;
+    cp_ovf++;
+}
+
+CP_FN uint32_t cp_micros_u(void) {
+    uint8_t s = SREG;
+    cli();
+    uint32_t m = cp_ovf;
+    uint8_t t = TCNT0;
+    if ((TIFR0 & _BV(TOV0)) && t < 255) m++;
+    SREG = s;
+    return ((m << 8) + t) * (64 / CP_CYCLES_PER_US);
+}
+
+CP_FN int32_t cp_micros(void) { return (int32_t)cp_micros_u(); }
+CP_FN int32_t cp_millis(void) {
+    uint8_t s = SREG;
+    cli();
+    uint32_t m = cp_ms;
+    SREG = s;
+    return (int32_t)m;
+}
+
+static volatile uint8_t cp_rx[64];
+static volatile uint8_t cp_rx_head, cp_rx_tail;
+static volatile uint8_t cp_tx[64];
+static volatile uint8_t cp_tx_head, cp_tx_tail;
+static bool cp_serial_on, cp_sent;
+
+ISR(USART_RX_vect) {
+    uint8_t c = UDR0;
+    uint8_t n = (uint8_t)((cp_rx_head + 1) & 63);
+    if (n != cp_rx_tail) { cp_rx[cp_rx_head] = c; cp_rx_head = n; }
+}
+
+/* the transmitter takes the next byte from the buffer: print() does not wait for the wire */
+ISR(USART_UDRE_vect) {
+    if (cp_tx_head == cp_tx_tail) {
+        UCSR0B &= (uint8_t)~_BV(UDRIE0);
+        return;
+    }
+    uint8_t c = cp_tx[cp_tx_tail];
+    cp_tx_tail = (uint8_t)((cp_tx_tail + 1) & 63);
+    UCSR0A |= _BV(TXC0);
+    UDR0 = c;
+}
+
+CP_FN void cp_serial_begin(int32_t baud) {
+    uint16_t ubrr = (uint16_t)((F_CPU / 4 / (uint32_t)baud - 1) / 2);
+    UCSR0A = _BV(U2X0);
+    UBRR0H = (uint8_t)(ubrr >> 8);
+    UBRR0L = (uint8_t)ubrr;
+    UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
+    UCSR0B = _BV(TXEN0) | _BV(RXEN0) | _BV(RXCIE0);
+    cp_serial_on = true;
+}
+
+CP_FN void cp_putc(char c) {
+    if (!cp_serial_on) cp_serial_begin(9600);
+    if (!(SREG & _BV(SREG_I))) {   /* interrupts off: send directly */
+        while (!(UCSR0A & _BV(UDRE0))) {}
+        UCSR0A |= _BV(TXC0);
+        UDR0 = (uint8_t)c;
+        cp_sent = true;
+        return;
+    }
+    uint8_t n = (uint8_t)((cp_tx_head + 1) & 63);
+    while (n == cp_tx_tail) {}     /* the buffer is full: wait for the transmitter */
+    cp_tx[cp_tx_head] = (uint8_t)c;
+    cp_tx_head = n;
+    UCSR0B |= _BV(UDRIE0);
+    cp_sent = true;
+}
+
+CP_FN void cp_flush(void) {
+    if (!cp_sent) return;
+    while (cp_tx_head != cp_tx_tail) {}
+    while (!(UCSR0A & _BV(TXC0))) {}
+}
+
+CP_FN int32_t cp_serial_available(void) { return (uint8_t)((cp_rx_head - cp_rx_tail) & 63); }
+CP_FN int32_t cp_serial_read(void) {
+    if (cp_rx_head == cp_rx_tail) return -1;
+    uint8_t c = cp_rx[cp_rx_tail];
+    cp_rx_tail = (uint8_t)((cp_rx_tail + 1) & 63);
+    return c;
+}
+
+/* Arduino Uno / Nano numbering: 0-7 port D, 8-13 port B, 14-19 (A0-A5) port C */
+CP_FN volatile uint8_t* cp_port(int32_t p) { return p < 8 ? &PORTD : p < 14 ? &PORTB : &PORTC; }
+CP_FN volatile uint8_t* cp_ddr(int32_t p) { return p < 8 ? &DDRD : p < 14 ? &DDRB : &DDRC; }
+CP_FN volatile uint8_t* cp_pinr(int32_t p) { return p < 8 ? &PIND : p < 14 ? &PINB : &PINC; }
+CP_FN uint8_t cp_bit(int32_t p) { return (uint8_t)_BV(p < 8 ? p : p < 14 ? p - 8 : p - 14); }
+CP_FN bool cp_pin_ok(int32_t p) { return p >= 0 && p < 20; }
+
+CP_FN void cp_pwm_off(int32_t p) {
+    switch (p) {
+        case 3: TCCR2A &= (uint8_t)~_BV(COM2B1); break;
+        case 5: TCCR0A &= (uint8_t)~_BV(COM0B1); break;
+        case 6: TCCR0A &= (uint8_t)~_BV(COM0A1); break;
+        case 9: TCCR1A &= (uint8_t)~_BV(COM1A1); break;
+        case 10: TCCR1A &= (uint8_t)~_BV(COM1B1); break;
+        case 11: TCCR2A &= (uint8_t)~_BV(COM2A1); break;
+    }
+}
+
+CP_FN void cp_pin_mode(int32_t p, int32_t m) {
+    if (!cp_pin_ok(p)) return;
+    uint8_t b = cp_bit(p);
+    uint8_t s = SREG;
+    cli();
+    if (m == 1) {
+        *cp_ddr(p) |= b;
+    } else {
+        *cp_ddr(p) &= (uint8_t)~b;
+        if (m == 2) *cp_port(p) |= b;
+        else *cp_port(p) &= (uint8_t)~b;
+    }
+    SREG = s;
+}
+
+CP_FN void cp_digital_write(int32_t p, int32_t v) {
+    if (!cp_pin_ok(p)) return;
+    cp_pwm_off(p);
+    uint8_t b = cp_bit(p);
+    uint8_t s = SREG;
+    cli();
+    if (v) *cp_port(p) |= b;
+    else *cp_port(p) &= (uint8_t)~b;
+    SREG = s;
+}
+
+CP_FN int32_t cp_digital_read(int32_t p) {
+    if (!cp_pin_ok(p)) return 0;
+    cp_pwm_off(p);
+    return (*cp_pinr(p) & cp_bit(p)) ? 1 : 0;
+}
+
+CP_FN int32_t cp_analog_read(int32_t p) {
+    uint8_t ch = (uint8_t)(p >= 14 ? p - 14 : p);
+    ADMUX = (uint8_t)(_BV(REFS0) | (ch & 7));
+    ADCSRA |= _BV(ADSC);
+    while (ADCSRA & _BV(ADSC)) {}
+    uint8_t lo = ADCL;
+    uint8_t hi = ADCH;
+    return ((int32_t)hi << 8) | lo;
+}
+
+CP_FN void cp_analog_write(int32_t p, int32_t v) {
+    if (!cp_pin_ok(p)) return;
+    cp_pin_mode(p, 1);
+    if (v <= 0) { cp_digital_write(p, 0); return; }
+    if (v >= 255) { cp_digital_write(p, 1); return; }
+    uint8_t d = (uint8_t)v;
+    switch (p) {
+        case 3: TCCR2A |= _BV(COM2B1); OCR2B = d; break;
+        case 5: TCCR0A |= _BV(COM0B1); OCR0B = d; break;
+        case 6: TCCR0A |= _BV(COM0A1); OCR0A = d; break;
+        case 9: TCCR1A |= _BV(COM1A1); OCR1A = d; break;
+        case 10: TCCR1A |= _BV(COM1B1); OCR1B = d; break;
+        case 11: TCCR2A |= _BV(COM2A1); OCR2A = d; break;
+        default: cp_digital_write(p, v >= 128);
+    }
+}
+
+CP_FN void cp_yield(void) {}
+
+CP_FN void cp_delay(int32_t ms) {
+    uint32_t start = cp_micros_u();
+    while (ms > 0) {
+        while (ms > 0 && (cp_micros_u() - start) >= 1000) { ms--; start += 1000; }
+    }
+}
+
+CP_FN void cp_delay_us(int32_t us) {
+    if (us >= 1000) { cp_delay(us / 1000); us %= 1000; }
+    while (us-- > 0) _delay_us(1);
+}
+
+/* tone(pin, freq, ms) on timer 2 would take PWM from pins 3 and 11: square waves by hand */
+CP_FN void cp_tone(int32_t pin, int32_t freq, int32_t ms) {
+    if (freq <= 0) return;
+    cp_pin_mode(pin, 1);
+    uint32_t half = 500000UL / (uint32_t)freq;
+    uint32_t cycles = ms > 0 ? (uint32_t)ms * (uint32_t)freq / 1000UL : 1;
+    for (uint32_t i = 0; i < cycles; i++) {
+        cp_digital_write(pin, 1);
+        cp_delay_us((int32_t)half);
+        cp_digital_write(pin, 0);
+        cp_delay_us((int32_t)half);
+    }
+}
+CP_FN void cp_no_tone(int32_t pin) { cp_digital_write(pin, 0); }
+
+CP_FN void cp_init(void) {
+    TCCR0A = _BV(WGM01) | _BV(WGM00);
+    TCCR0B = _BV(CS01) | _BV(CS00);
+    TIMSK0 = _BV(TOIE0);
+    TCCR1A = _BV(WGM10);
+    TCCR1B = _BV(CS11) | _BV(CS10);
+    TCCR2A = _BV(WGM20);
+    TCCR2B = _BV(CS22);
+    ADCSRA = _BV(ADEN) | _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+    sei();
+}
+
+CP_FN void cp_stop(void) {
+    cp_flush();
+    cli();
+    set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+    sleep_enable();
+    for (;;) sleep_cpu();
+}
+#define CP_MAIN int main(void)
+#define CP_MAIN_END return 0;
+"""
+
+ESP32 = r"""
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_idf_version.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
+
+CP_FN void cp_putc(char c) { putchar(c); }
+CP_FN void cp_flush(void) { fflush(stdout); }
+CP_FN void cp_init(void) {}
+
+CP_FN void cp_pin_mode(int32_t p, int32_t m) {
+    gpio_reset_pin((gpio_num_t)p);
+    gpio_set_direction((gpio_num_t)p, m == 1 ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT);
+    gpio_set_pull_mode((gpio_num_t)p, m == 2 ? GPIO_PULLUP_ONLY : GPIO_FLOATING);
+}
+
+static int8_t cp_ledc_pins[LEDC_CHANNEL_MAX];
+static bool cp_ledc_ready;
+
+CP_FN void cp_pwm_off(int32_t p) {
+    for (int i = 0; i < LEDC_CHANNEL_MAX; i++)
+        if (cp_ledc_ready && cp_ledc_pins[i] == p) {
+            ledc_stop(LEDC_LOW_SPEED_MODE, (ledc_channel_t)i, 0);
+            cp_ledc_pins[i] = -1;
+            gpio_set_direction((gpio_num_t)p, GPIO_MODE_INPUT_OUTPUT);
+        }
+}
+
+CP_FN void cp_digital_write(int32_t p, int32_t v) {
+    cp_pwm_off(p);
+    gpio_set_level((gpio_num_t)p, v ? 1 : 0);
+}
+
+CP_FN int32_t cp_digital_read(int32_t p) { return gpio_get_level((gpio_num_t)p); }
+
+static adc_oneshot_unit_handle_t cp_adc1;
+
+CP_FN int32_t cp_analog_read(int32_t p) {
+    adc_unit_t unit;
+    adc_channel_t ch;
+    if (adc_oneshot_io_to_channel((int)p, &unit, &ch) != ESP_OK || unit != ADC_UNIT_1) return 0;
+    if (!cp_adc1) {
+        adc_oneshot_unit_init_cfg_t cfg = {.unit_id = ADC_UNIT_1};
+        if (adc_oneshot_new_unit(&cfg, &cp_adc1) != ESP_OK) return 0;
+    }
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    adc_oneshot_chan_cfg_t cc = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_12};
+#else
+    adc_oneshot_chan_cfg_t cc = {.atten = ADC_ATTEN_DB_11, .bitwidth = ADC_BITWIDTH_12};
+#endif
+    adc_oneshot_config_channel(cp_adc1, ch, &cc);
+    int v = 0;
+    adc_oneshot_read(cp_adc1, ch, &v);
+    return v;
+}
+
+CP_FN void cp_analog_write(int32_t p, int32_t v) {
+    if (!cp_ledc_ready) {
+        for (int i = 0; i < LEDC_CHANNEL_MAX; i++) cp_ledc_pins[i] = -1;
+        ledc_timer_config_t t = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_8_BIT,
+                                 .timer_num = LEDC_TIMER_0, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK};
+        ledc_timer_config(&t);
+        cp_ledc_ready = true;
+    }
+    int ch = -1;
+    for (int i = 0; i < LEDC_CHANNEL_MAX && ch < 0; i++) if (cp_ledc_pins[i] == p) ch = i;
+    for (int i = 0; i < LEDC_CHANNEL_MAX && ch < 0; i++) if (cp_ledc_pins[i] < 0) {
+        ledc_channel_config_t c = {.gpio_num = (int)p, .speed_mode = LEDC_LOW_SPEED_MODE,
+                                   .channel = (ledc_channel_t)i, .timer_sel = LEDC_TIMER_0, .duty = 0, .hpoint = 0};
+        ledc_channel_config(&c);
+        cp_ledc_pins[i] = (int8_t)p;
+        ch = i;
+    }
+    if (ch < 0) return;
+    uint32_t d = v < 0 ? 0 : v > 255 ? 255 : (uint32_t)v;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)ch, d);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)ch);
+}
+
+static int64_t cp_last_yield;
+CP_FN void cp_yield(void) {   /* let the idle task run now and then (the task watchdog) */
+    int64_t now = esp_timer_get_time();
+    if (now - cp_last_yield > 100000) { vTaskDelay(1); cp_last_yield = esp_timer_get_time(); }
+}
+
+CP_FN void cp_delay(int32_t ms) {
+    if (ms <= 0) return;
+    if (ms >= (int32_t)portTICK_PERIOD_MS) vTaskDelay((TickType_t)(ms / portTICK_PERIOD_MS));
+    esp_rom_delay_us((uint32_t)(ms % portTICK_PERIOD_MS) * 1000u);
+    cp_last_yield = esp_timer_get_time();
+}
+CP_FN void cp_delay_us(int32_t us) {
+    if (us >= 10000) { cp_delay(us / 1000); us %= 1000; }
+    if (us > 0) esp_rom_delay_us((uint32_t)us);
+}
+CP_FN int32_t cp_micros(void) { return (int32_t)esp_timer_get_time(); }
+CP_FN int32_t cp_millis(void) { return (int32_t)(esp_timer_get_time() / 1000); }
+
+static int cp_pending = -1;
+CP_FN void cp_serial_begin(int32_t baud) { (void)baud; }
+CP_FN int32_t cp_serial_available(void) {
+    if (cp_pending < 0) {
+        int c = getchar();
+        if (c == EOF) clearerr(stdin);
+        else cp_pending = c;
+    }
+    return cp_pending >= 0 ? 1 : 0;
+}
+CP_FN int32_t cp_serial_read(void) {
+    if (!cp_serial_available()) return -1;
+    int c = cp_pending;
+    cp_pending = -1;
+    return c;
+}
+
+CP_FN void cp_tone(int32_t pin, int32_t freq, int32_t ms) {
+    if (freq <= 0) return;
+    ledc_timer_config_t t = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                             .timer_num = LEDC_TIMER_1, .freq_hz = (uint32_t)freq, .clk_cfg = LEDC_AUTO_CLK};
+    ledc_timer_config(&t);
+    ledc_channel_config_t c = {.gpio_num = (int)pin, .speed_mode = LEDC_LOW_SPEED_MODE,
+                               .channel = LEDC_CHANNEL_7, .timer_sel = LEDC_TIMER_1, .duty = 512, .hpoint = 0};
+    ledc_channel_config(&c);
+    if (ms > 0) { cp_delay(ms); ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7, 0); }
+}
+CP_FN void cp_no_tone(int32_t pin) { (void)pin; ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_7, 0); }
+
+CP_FN void cp_stop(void) {
+    fflush(stdout);
+    for (;;) vTaskDelay(1000 / portTICK_PERIOD_MS);
+}
+#define CP_MAIN void app_main(void)
+#define CP_MAIN_END
+"""
+
+# board constants per target: what `from board import *` gives a compiled program
+CONSTANTS = {
+    "host": {"LED_BUILTIN": 13, "A0": 14, "A1": 15, "A2": 16, "A3": 17, "A4": 18, "A5": 19},
+    "avr": {"LED_BUILTIN": 13, "A0": 14, "A1": 15, "A2": 16, "A3": 17, "A4": 18, "A5": 19},
+    "esp32": {"LED_BUILTIN": 2, "A0": 36, "A3": 39, "A4": 32, "A5": 33, "A6": 34, "A7": 35},
+}

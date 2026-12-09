@@ -19,6 +19,8 @@ static void usage(void) {
         "  copper <file.cppr> [args...]   run a program\n"
         "  copper run <file.cppr> [args]  run a program\n"
         "  copper build <file.cppr> [-o out] [--native | --llvm | --vm]\n"
+        "  copper build --target avr|esp32|host <sketch.cppr>\n"
+        "                                 compile a sketch for a microcontroller (see build --target x --help)\n"
         "                                 build a standalone executable (native code\n"
         "                                 when a C compiler is installed; see build --help)\n"
         "  copper check <file.cppr>       compile only, report syntax errors\n"
@@ -29,6 +31,12 @@ static void usage(void) {
         "  copper version                 print version\n"
         "  copper help                    show this help\n",
         COPPER_VERSION);
+}
+
+static bool hasOption(int argc, char** argv, const char* opt) {
+    for (int i = 2; i < argc; i++)
+        if (strcmp(argv[i], opt) == 0) return true;
+    return false;
 }
 
 static bool isPackageCommand(const char* c) {
@@ -160,6 +168,13 @@ int main(int argc, char** argv) {
         usage();
     } else if (argc >= 2 && (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
         printf("CopperLang %s (%s)\n", COPPER_VERSION, COPPER_OS);
+    } else if (argc >= 2 && strcmp(argv[1], "build") == 0 && hasOption(argc, argv, "--target")) {
+        /* microcontroller builds are CopperLang code in the standard library (mcu) */
+        initVM(argc - 1, argv + 1);
+        registerStdlib();
+        InterpretResult r = interpret("import mcu\nmcu.main()\n", "<copper>");
+        code = r == INTERPRET_OK ? 0 : 70;
+        freeVM();
     } else if (argc >= 2 && strcmp(argv[1], "build") == 0) {
         initVM(0, NULL);
         registerStdlib();

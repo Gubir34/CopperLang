@@ -1,0 +1,63 @@
+# arithmetic, formatting and control flow that a compiled sketch must do exactly like CopperLang
+from board import *
+import math
+
+NAME = "copper"
+SIZE = 5
+squares = [0] * SIZE
+weights = [0.5, 1.5, 2.0]
+total = 0
+
+def fib(n: int) -> int:
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def scale(x, factor=2.0):
+    return x * factor
+
+def describe(n):
+    if n < 0:
+        return -1
+    elif n == 0:
+        return 0
+    return 1
+
+def fill():
+    global total
+    for i in range(SIZE):
+        squares[i] = i * i
+        total += squares[i]
+
+fill()
+print("squares", squares, "total", total, "len", len(squares), "min", min(squares), "max", max(squares))
+print("weights", weights, "sum", sum(weights), "scaled", scale(3), scale(1.5, factor=4))
+print("fib", fib(15), "describe", describe(-5), describe(0), describe(7))
+print("div", 7 // 2, -7 // 2, 7 % 3, -7 % 3, 7.5 % 2, -7.5 // 2, 7 / 2, 2 ** 10)
+print("bits", 0xF0 | 0x0F, 0xFF & 0x3C, 5 ^ 3, ~5, 1 << 10, -16 >> 2)
+print("conv", int(-2.7), int(3.9), float(4), round(2.5), round(3.7), abs(-4), abs(-2.5), bool(0), bool(3))
+print(f"math {math.sqrt(2):.4f} {math.sin(math.pi / 6):.3f} {math.floor(2.7)} {math.ceil(2.1)} {2 ** 0.5:.4f}")
+n = 42
+print(f"[{n:5d}|{n:<5d}|{n:^5d}|{n:05d}|{-n:05d}|{n:+d}|{n:x}|{n:X}|{n:b}|{n:o}]")
+x = 3.14159
+print(f"[{x:8.3f}|{x:<8.2f}|{x:+.1f}|{0.25:%}|{0.256:.1%}|{NAME:>8}|{NAME:*^10}|{NAME}]")
+print("plain", 2.5, 0.1, 3.0, -4.0, 100.0, true, false, NAME, sep=" ", end=".\n")
+count = 0
+k = 0
+while true:
+    k += 1
+    if k % 2 == 0:
+        continue
+    if k > 9:
+        break
+    count += k
+print("loop", count, k, 1 < k < 20, k if k > 5 else -k, "copper" == NAME, NAME != "zinc")
+acc = 0.0
+for w in weights:
+    acc += w * 2
+values = [3, 1, 2]
+a, b = values[0], values[2]
+a, b = b, a
+print("acc", acc, "swap", a, b, "neg", values[-1], "map", map_range(512, 0, 1023, 0, 255), "clamp", clamp(15, 0, 10))
+random_seed(7)
+print("random", random_int(1, 6), random_int(1, 6), random_int(1, 100), random_int(-5, 5))

@@ -1,0 +1,8 @@
+2 15 -1 15 -1
+13 0 16 6
+5 3 4 1 6 15
+true false true true
+true true true 2
+ValueError: substring not found
+ValueError: substring not found
+TypeError: find(): slice indices must be integers or None

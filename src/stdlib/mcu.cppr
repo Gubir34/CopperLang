@@ -1,0 +1,2446 @@
+# mcu: compiles a static subset of CopperLang to C for microcontrollers (AVR boards such as
+# the Arduino Uno and Nano, ESP32 through ESP-IDF) or for this computer (--target host).
+# A sketch written against the board module runs on a PC as it is, and compiles for a board:
+#
+#     from board import *
+#
+#     def setup():
+#         pin_mode(LED_BUILTIN, OUTPUT)
+#
+#     def loop():
+#         digital_write(LED_BUILTIN, HIGH)
+#         delay(500)
+#         digital_write(LED_BUILTIN, LOW)
+#         delay(500)
+#
+#     run(setup, loop)
+#
+# copper build --target avr blink.cppr [--flash --port /dev/ttyUSB0]
+#
+# The subset: int (32-bit), float (32-bit), bool, string literals, fixed-size lists of
+# numbers, functions (types come from annotations, assignments and calls), if/elif/else,
+# while, for over range() or a list, print() with f-strings, math, and the board API.
+
+import os as _os
+import subprocess as _sp
+import sys as _sys
+import tempfile as _tempfile
+import _mcu_runtime as _rt
+
+TARGETS = ["host", "avr", "esp32"]
+
+
+class CompileError(Exception):
+    def __init__(self, message, line=0, path=nil):
+        super().__init__(message)
+        self.message = message
+        self.line = line
+        self.path = path
+
+    def __str__(self):
+        where = (self.path or "<input>") + ":" + str(self.line) + ": " if self.line else ""
+        return where + "error: " + self.message
+
+
+# ---------------------------------------------------------------- tokens
+
+class _Tok:
+    def __init__(self, kind, value, line):
+        self.kind = kind
+        self.value = value
+        self.line = line
+
+    def __repr__(self):
+        return self.kind + ":" + repr(self.value)
+
+
+_OPS = ["**=", "//=", ">>=", "<<=", "**", "//", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=",
+        "&=", "|=", "^=", "->", ":=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", "{", "}", ",",
+        ":", ".", ";", "@", "&", "|", "^", "~"]
+
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", "\"": "\"", "0": "\0", "a": "\a", "b": "\b",
+            "f": "\f", "v": "\v"}
+
+
+def _unescape(text, line):
+    out = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c != "\\" or i + 1 >= len(text):
+            out.append(c)
+            i += 1
+            continue
+        e = text[i + 1]
+        if e == "x" and i + 3 < len(text):
+            out.append(chr(int(text[i + 2:i + 4], 16)))
+            i += 4
+        elif e == "\n":
+            i += 2
+        elif e in _ESCAPES:
+            out.append(_ESCAPES[e])
+            i += 2
+        else:
+            out.append("\\" + e)
+            i += 2
+    return "".join(out)
+
+
+def _tokenize(src, path):
+    src = src.replace("\r\n", "\n").replace("\r", "\n")
+    if not src.endswith("\n"):
+        src += "\n"
+    toks = []
+    indents = [0]
+    depth = 0
+    i = 0
+    n = len(src)
+    line = 1
+    start = true
+    while i < n:
+        if start and depth == 0:
+            col = 0
+            j = i
+            while j < n and (src[j] == " " or src[j] == "\t"):
+                col = col + 1 if src[j] == " " else col + 8 - col % 8
+                j += 1
+            if j < n and (src[j] == "\n" or src[j] == "#"):
+                while j < n and src[j] != "\n":
+                    j += 1
+                i = j + 1
+                line += 1
+                continue
+            i = j
+            start = false
+            if col > indents[-1]:
+                indents.append(col)
+                toks.append(_Tok("indent", nil, line))
+            else:
+                while col < indents[-1]:
+                    indents.pop()
+                    toks.append(_Tok("dedent", nil, line))
+                if col != indents[-1]:
+                    raise CompileError("the indentation does not match any outer block", line, path)
+            continue
+        c = src[i]
+        if c == "\n":
+            i += 1
+            line += 1
+            if depth == 0:
+                toks.append(_Tok("newline", nil, line - 1))
+                start = true
+            continue
+        if c == " " or c == "\t":
+            i += 1
+            continue
+        if c == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "\\" and i + 1 < n and src[i + 1] == "\n":
+            i += 2
+            line += 1
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+            j = i
+            if c == "0" and i + 1 < n and src[i + 1] in "xXbBoO":
+                j = i + 2
+                while j < n and (src[j].isalnum() or src[j] == "_"):
+                    j += 1
+                text = src[i:j].replace("_", "")
+                base = {"x": 16, "b": 2, "o": 8}[text[1].lower()]
+                toks.append(_Tok("num", (int(text[2:], base), false), line))
+                i = j
+                continue
+            is_float = false
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+            if j < n and src[j] == "." and not (j + 1 < n and src[j + 1] == "."):
+                is_float = true
+                j += 1
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            if j < n and src[j] in "eE" and j + 1 < n and (src[j + 1].isdigit() or src[j + 1] in "+-"):
+                is_float = true
+                j += 2
+                while j < n and src[j].isdigit():
+                    j += 1
+            text = src[i:j].replace("_", "")
+            toks.append(_Tok("num", (float(text) if is_float else int(text), is_float), line))
+            i = j
+            continue
+        prefix = ""
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            if j < n and (src[j] == "'" or src[j] == "\"") and word.lower() in ("f", "r", "b", "rf", "fr", "rb", "br"):
+                prefix = word.lower()
+                i = j
+                c = src[i]
+            else:
+                toks.append(_Tok("name", word, line))
+                i = j
+                continue
+        if c == "'" or c == "\"":
+            quote = src[i:i + 3] if src[i:i + 3] in ("'''", "\"\"\"") else c
+            j = i + len(quote)
+            startline = line
+            while true:
+                if j >= n:
+                    raise CompileError("a string is not closed", startline, path)
+                if src[j] == "\\" and "r" not in prefix:
+                    if src[j + 1] == "\n":
+                        line += 1
+                    j += 2
+                    continue
+                if src[j:j + len(quote)] == quote:
+                    break
+                if src[j] == "\n":
+                    if len(quote) == 1:
+                        raise CompileError("a string is not closed", startline, path)
+                    line += 1
+                j += 1
+            body = src[i + len(quote):j]
+            i = j + len(quote)
+            if "f" in prefix:
+                toks.append(_Tok("fstr", (body, "r" in prefix), startline))
+            else:
+                toks.append(_Tok("str", body if "r" in prefix else _unescape(body, startline), startline))
+            continue
+        op = nil
+        for o in _OPS:
+            if src[i:i + len(o)] == o:
+                op = o
+                break
+        if op is nil:
+            raise CompileError("unexpected character " + repr(c), line, path)
+        if op in ("(", "[", "{"):
+            depth += 1
+        elif op in (")", "]", "}"):
+            depth -= 1
+        toks.append(_Tok("op", op, line))
+        i += len(op)
+    if toks and toks[-1].kind != "newline":
+        toks.append(_Tok("newline", nil, line))
+    while len(indents) > 1:
+        indents.pop()
+        toks.append(_Tok("dedent", nil, line))
+    toks.append(_Tok("eof", nil, line))
+    return toks
+
+
+# ---------------------------------------------------------------- syntax tree
+
+class N:
+    """A syntax tree node: kind, line and the fields of that kind."""
+
+    def __init__(self, kind, line, **fields):
+        self.kind = kind
+        self.line = line
+        for k, v in fields.items():
+            setattr(self, k, v)
+
+    def __repr__(self):
+        return "N(" + self.kind + ")"
+
+
+_COMPARE = ["<", ">", "==", "!=", "<=", ">="]
+_AUG = ["+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="]
+
+
+class _Parser:
+    def __init__(self, toks, path):
+        self.toks = toks
+        self.pos = 0
+        self.path = path
+
+    def err(self, msg, tok=nil):
+        raise CompileError(msg, (tok or self.toks[self.pos]).line, self.path)
+
+    def peek(self, k=0):
+        return self.toks[min(self.pos + k, len(self.toks) - 1)]
+
+    def next(self):
+        t = self.toks[self.pos]
+        self.pos += 1
+        return t
+
+    def check(self, kind, value=nil):
+        t = self.toks[self.pos]
+        return t.kind == kind and (value is nil or t.value == value)
+
+    def accept(self, kind, value=nil):
+        if self.check(kind, value):
+            return self.next()
+        return nil
+
+    def expect(self, kind, value=nil, what=nil):
+        if self.check(kind, value):
+            return self.next()
+        t = self.toks[self.pos]
+        found = t.value if t.value is not nil else t.kind
+        self.err("expected " + (what or repr(value or kind)) + ", found " + repr(found))
+
+    def module(self):
+        body = []
+        while not self.check("eof"):
+            if self.accept("newline"):
+                continue
+            body.extend(self.statement())
+        return body
+
+    def statement(self):
+        t = self.peek()
+        if t.kind == "name":
+            if t.value == "def":
+                return [self.funcdef()]
+            if t.value == "if":
+                return [self.if_stmt()]
+            if t.value == "while":
+                return [self.while_stmt()]
+            if t.value == "for":
+                return [self.for_stmt()]
+            if t.value == "class":
+                self.err("classes are not part of the microcontroller subset")
+            if t.value in ("try", "with", "lambda", "async", "yield", "match"):
+                self.err("'" + t.value + "' is not part of the microcontroller subset")
+        if t.kind == "op" and t.value == "@":
+            self.err("decorators are not part of the microcontroller subset")
+        return self.simple_line()
+
+    def simple_line(self):
+        stmts = [self.simple()]
+        while self.accept("op", ";"):
+            if self.check("newline"):
+                break
+            stmts.append(self.simple())
+        self.expect("newline", nil, "the end of the line")
+        return stmts
+
+    def suite(self):
+        self.expect("op", ":")
+        if self.accept("newline"):
+            self.expect("indent", nil, "an indented block")
+            body = []
+            while not self.accept("dedent"):
+                if self.accept("newline"):
+                    continue
+                body.extend(self.statement())
+            return body
+        return self.simple_line()
+
+    def funcdef(self):
+        line = self.next().line
+        name = self.expect("name", nil, "a function name").value
+        self.expect("op", "(")
+        params = []
+        while not self.check("op", ")"):
+            if self.check("op", "*") or self.check("op", "**"):
+                self.err("*args and **kwargs are not part of the microcontroller subset")
+            pname = self.expect("name", nil, "a parameter name").value
+            ann = nil
+            default = nil
+            if self.accept("op", ":"):
+                ann = self.expr()
+            if self.accept("op", "="):
+                default = self.expr()
+            params.append(N("param", line, name=pname, annotation=ann, default=default))
+            if not self.accept("op", ","):
+                break
+        self.expect("op", ")")
+        returns = nil
+        if self.accept("op", "->"):
+            returns = self.expr()
+        body = self.suite()
+        return N("def", line, name=name, params=params, returns=returns, body=body)
+
+    def if_stmt(self):
+        line = self.next().line
+        test = self.expr()
+        body = self.suite()
+        orelse = []
+        if self.check("name", "elif"):
+            orelse = [self.if_stmt()]
+        elif self.check("name", "else"):
+            self.next()
+            orelse = self.suite()
+        return N("if", line, test=test, body=body, orelse=orelse)
+
+    def while_stmt(self):
+        line = self.next().line
+        test = self.expr()
+        body = self.suite()
+        if self.check("name", "else"):
+            self.err("while ... else is not part of the microcontroller subset")
+        return N("while", line, test=test, body=body)
+
+    def for_stmt(self):
+        line = self.next().line
+        target = self.expect("name", nil, "a loop variable").value
+        if self.check("op", ","):
+            self.err("a for loop takes one variable here")
+        self.expect("name", "in")
+        it = self.expr()
+        body = self.suite()
+        if self.check("name", "else"):
+            self.err("for ... else is not part of the microcontroller subset")
+        return N("for", line, target=target, iter=it, body=body)
+
+    def simple(self):
+        t = self.peek()
+        line = t.line
+        if t.kind == "name":
+            v = t.value
+            if v == "pass":
+                self.next()
+                return N("pass", line)
+            if v == "break":
+                self.next()
+                return N("break", line)
+            if v == "continue":
+                self.next()
+                return N("continue", line)
+            if v == "return":
+                self.next()
+                value = nil if self.check("newline") or self.check("op", ";") else self.expr()
+                return N("return", line, value=value)
+            if v == "global" or v == "nonlocal":
+                self.next()
+                names = [self.expect("name").value]
+                while self.accept("op", ","):
+                    names.append(self.expect("name").value)
+                return N("global", line, names=names)
+            if v == "import":
+                self.next()
+                names = []
+                while true:
+                    mod = self.dotted()
+                    alias = self.expect("name").value if self.accept("name", "as") else mod
+                    names.append((mod, alias))
+                    if not self.accept("op", ","):
+                        break
+                return N("import", line, names=names)
+            if v == "from":
+                self.next()
+                mod = self.dotted()
+                self.expect("name", "import")
+                names = []
+                if self.accept("op", "*"):
+                    names = ["*"]
+                else:
+                    paren = self.accept("op", "(")
+                    while true:
+                        nm = self.expect("name").value
+                        alias = self.expect("name").value if self.accept("name", "as") else nm
+                        names.append((nm, alias))
+                        if not self.accept("op", ","):
+                            break
+                        if paren and self.check("op", ")"):
+                            break
+                    if paren:
+                        self.expect("op", ")")
+                return N("from", line, module=mod, names=names)
+            if v in ("del", "assert", "raise"):
+                self.err("'" + v + "' is not part of the microcontroller subset")
+        first = self.expr_or_tuple()
+        if self.check("op", ":") and first.kind == "name":
+            self.next()
+            ann = self.expr()
+            value = self.expr_or_tuple() if self.accept("op", "=") else nil
+            return N("annassign", line, target=first, annotation=ann, value=value)
+        if self.check("op") and self.peek().value in _AUG:
+            op = self.next().value[:-1]
+            value = self.expr_or_tuple()
+            return N("augassign", line, target=first, op=op, value=value)
+        if self.check("op", "="):
+            targets = [first]
+            value = nil
+            while self.accept("op", "="):
+                value = self.expr_or_tuple()
+                targets.append(value)
+            targets.pop()
+            return N("assign", line, targets=targets, value=value)
+        return N("expr", line, value=first)
+
+    def dotted(self):
+        name = self.expect("name", nil, "a module name").value
+        while self.accept("op", "."):
+            name += "." + self.expect("name").value
+        return name
+
+    def expr_or_tuple(self):
+        e = self.expr()
+        if self.check("op", ","):
+            items = [e]
+            while self.accept("op", ","):
+                if self.check("op", "=") or self.check("newline") or self.check("op", ")"):
+                    break
+                items.append(self.expr())
+            return N("tuple", e.line, items=items)
+        return e
+
+    def expr(self):
+        if self.check("name", "lambda"):
+            self.err("lambda is not part of the microcontroller subset")
+        e = self.or_test()
+        if self.check("name", "if"):
+            line = self.next().line
+            test = self.or_test()
+            self.expect("name", "else")
+            other = self.expr()
+            return N("ifexp", line, test=test, body=e, orelse=other)
+        return e
+
+    def or_test(self):
+        e = self.and_test()
+        while self.check("name", "or"):
+            line = self.next().line
+            e = N("boolop", line, op="||", left=e, right=self.and_test())
+        return e
+
+    def and_test(self):
+        e = self.not_test()
+        while self.check("name", "and"):
+            line = self.next().line
+            e = N("boolop", line, op="&&", left=e, right=self.not_test())
+        return e
+
+    def not_test(self):
+        if self.check("name", "not"):
+            line = self.next().line
+            return N("unary", line, op="not", operand=self.not_test())
+        return self.comparison()
+
+    def comparison(self):
+        e = self.bitor()
+        ops = []
+        operands = [e]
+        while true:
+            t = self.peek()
+            if t.kind == "op" and t.value in _COMPARE:
+                ops.append(self.next().value)
+            elif t.kind == "name" and t.value in ("in", "is") or (t.kind == "name" and t.value == "not" and
+                                                                   self.peek(1).value == "in"):
+                self.err("'" + t.value + "' comparisons are not part of the microcontroller subset")
+            else:
+                break
+            operands.append(self.bitor())
+        if not ops:
+            return e
+        return N("compare", e.line, ops=ops, operands=operands)
+
+    def binary(self, sub, ops):
+        e = sub()
+        while self.check("op") and self.peek().value in ops:
+            t = self.next()
+            e = N("binop", t.line, op=t.value, left=e, right=sub())
+        return e
+
+    def bitor(self):
+        return self.binary(self.bitxor, ["|"])
+
+    def bitxor(self):
+        return self.binary(self.bitand, ["^"])
+
+    def bitand(self):
+        return self.binary(self.shift, ["&"])
+
+    def shift(self):
+        return self.binary(self.arith, ["<<", ">>"])
+
+    def arith(self):
+        return self.binary(self.term, ["+", "-"])
+
+    def term(self):
+        return self.binary(self.factor, ["*", "/", "//", "%"])
+
+    def factor(self):
+        if self.check("op") and self.peek().value in ("-", "+", "~"):
+            t = self.next()
+            return N("unary", t.line, op=t.value, operand=self.factor())
+        return self.power()
+
+    def power(self):
+        e = self.atom_expr()
+        if self.check("op", "**"):
+            line = self.next().line
+            return N("binop", line, op="**", left=e, right=self.factor())
+        return e
+
+    def atom_expr(self):
+        e = self.atom()
+        while true:
+            if self.check("op", "("):
+                line = self.next().line
+                args = []
+                kwargs = []
+                while not self.check("op", ")"):
+                    if self.check("op", "*") or self.check("op", "**"):
+                        self.err("* and ** arguments are not part of the microcontroller subset")
+                    if self.check("name") and self.peek(1).kind == "op" and self.peek(1).value == "=":
+                        k = self.next().value
+                        self.next()
+                        kwargs.append((k, self.expr()))
+                    else:
+                        if kwargs:
+                            self.err("positional argument after keyword arguments")
+                        args.append(self.expr())
+                    if not self.accept("op", ","):
+                        break
+                self.expect("op", ")")
+                e = N("call", line, func=e, args=args, kwargs=kwargs)
+            elif self.check("op", "["):
+                line = self.next().line
+                if self.check("op", ":"):
+                    self.err("slices are not part of the microcontroller subset")
+                index = self.expr()
+                if self.check("op", ":"):
+                    self.err("slices are not part of the microcontroller subset")
+                self.expect("op", "]")
+                e = N("subscript", line, value=e, index=index)
+            elif self.check("op", "."):
+                line = self.next().line
+                e = N("attribute", line, value=e, attr=self.expect("name", nil, "an attribute name").value)
+            else:
+                return e
+
+    def atom(self):
+        t = self.next()
+        if t.kind == "num":
+            return N("num", t.line, value=t.value[0], is_float=t.value[1])
+        if t.kind == "str" or t.kind == "fstr":
+            parts = [t]
+            while self.check("str") or self.check("fstr"):
+                parts.append(self.next())
+            if all([p.kind == "str" for p in parts]):
+                return N("str", t.line, value="".join([p.value for p in parts]))
+            segments = []
+            for p in parts:
+                if p.kind == "str":
+                    segments.append(("text", p.value))
+                else:
+                    segments.extend(_fstring(p.value[0], p.value[1], p.line, self.path))
+            return N("fstr", t.line, segments=segments)
+        if t.kind == "name":
+            if t.value in ("True", "true"):
+                return N("bool", t.line, value=true)
+            if t.value in ("False", "false"):
+                return N("bool", t.line, value=false)
+            if t.value in ("None", "nil"):
+                return N("none", t.line)
+            return N("name", t.line, id=t.value)
+        if t.kind == "op" and t.value == "(":
+            if self.check("op", ")"):
+                self.err("empty tuples are not part of the microcontroller subset", t)
+            e = self.expr_or_tuple()
+            self.expect("op", ")")
+            return e
+        if t.kind == "op" and t.value == "[":
+            items = []
+            while not self.check("op", "]"):
+                items.append(self.expr())
+                if self.check("name", "for"):
+                    self.err("list comprehensions are not part of the microcontroller subset")
+                if not self.accept("op", ","):
+                    break
+            self.expect("op", "]")
+            return N("list", t.line, items=items)
+        if t.kind == "op" and t.value == "{":
+            self.err("dicts and sets are not part of the microcontroller subset", t)
+        if t.kind == "indent":
+            self.err("unexpected indentation", t)
+        found = t.value if t.value is not nil else t.kind
+        self.err("unexpected " + repr(found), t)
+
+
+def _fstring(body, raw, line, path):
+    """[("text", s) | ("expr", node, spec)] for an f-string body"""
+    out = []
+    text = []
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == "{" and body[i + 1:i + 2] == "{":
+            text.append("{")
+            i += 2
+            continue
+        if c == "}" and body[i + 1:i + 2] == "}":
+            text.append("}")
+            i += 2
+            continue
+        if c == "{":
+            if text:
+                out.append(("text", "".join(text) if raw else _unescape("".join(text), line)))
+                text = []
+            depth = 0
+            j = i + 1
+            while j < len(body):
+                if body[j] in "([{":
+                    depth += 1
+                elif body[j] in ")]}":
+                    if body[j] == "}" and depth == 0:
+                        break
+                    depth -= 1
+                elif body[j] == ":" and depth == 0:
+                    break
+                elif body[j] == "!" and depth == 0 and body[j + 1:j + 2] != "=":
+                    raise CompileError("!r and !s conversions are not part of the microcontroller subset", line, path)
+                j += 1
+            source = body[i + 1:j]
+            spec = ""
+            if j < len(body) and body[j] == ":":
+                k = body.find("}", j)
+                if k < 0:
+                    raise CompileError("an f-string field is not closed", line, path)
+                spec = body[j + 1:k]
+                j = k
+            if j >= len(body):
+                raise CompileError("an f-string field is not closed", line, path)
+            toks = _tokenize(source.strip(), path)
+            for tk in toks:
+                tk.line = line
+            p = _Parser(toks, path)
+            node = p.expr()
+            out.append(("expr", node, spec))
+            i = j + 1
+            continue
+        text.append(c)
+        i += 1
+    if text:
+        out.append(("text", "".join(text) if raw else _unescape("".join(text), line)))
+    return out
+
+
+# ---------------------------------------------------------------- types
+
+_C_TYPES = {"int": "int32_t", "float": "float", "bool": "bool", "str": "const char*", "void": "void"}
+
+_BOARD = {
+    "pin_mode": ("cp_pin_mode", ["int", "int"], "void"),
+    "digital_write": ("cp_digital_write", ["int", "int"], "void"),
+    "digital_read": ("cp_digital_read", ["int"], "int"),
+    "analog_read": ("cp_analog_read", ["int"], "int"),
+    "analog_write": ("cp_analog_write", ["int", "int"], "void"),
+    "delay": ("cp_delay", ["int"], "void"),
+    "delay_us": ("cp_delay_us", ["int"], "void"),
+    "millis": ("cp_millis", [], "int"),
+    "micros": ("cp_micros", [], "int"),
+    "serial_begin": ("cp_serial_begin", ["int"], "void"),
+    "serial_available": ("cp_serial_available", [], "int"),
+    "serial_read": ("cp_serial_read", [], "int"),
+    "tone": ("cp_tone", ["int", "int", "int"], "void"),
+    "no_tone": ("cp_no_tone", ["int"], "void"),
+    "random_int": ("cp_random_int", ["int", "int"], "int"),
+    "random_seed": ("cp_random_seed", ["int"], "void"),
+    "random": ("cp_random", [], "float"),
+    "map_range": ("cp_map_range", ["int", "int", "int", "int", "int"], "int"),
+    "stop": ("cp_stop", [], "void"),
+}
+_BOARD_DEFAULTS = {"tone": [nil, nil, 0]}
+_BOARD_CONSTS = {"HIGH": 1, "LOW": 0, "INPUT": 0, "OUTPUT": 1, "INPUT_PULLUP": 2}
+
+_MATH1 = {"sqrt": "sqrtf", "sin": "sinf", "cos": "cosf", "tan": "tanf", "asin": "asinf", "acos": "acosf",
+          "atan": "atanf", "exp": "expf", "log10": "log10f", "fabs": "fabsf", "sinh": "sinhf",
+          "cosh": "coshf", "tanh": "tanhf"}
+_MATH2 = {"atan2": "atan2f", "pow": "powf", "hypot": "hypotf", "fmod": "fmodf", "copysign": "copysignf"}
+_MATH_INT = {"floor": "floorf", "ceil": "ceilf", "trunc": "truncf"}
+_MATH_CONSTS = {"pi": 3.141592653589793, "e": 2.718281828459045, "tau": 6.283185307179586}
+
+_RESERVED_NAMES = ["print", "len", "abs", "min", "max", "int", "float", "bool", "round", "range", "clamp", "sum",
+                   "run"]
+
+
+def _is_arr(t):
+    return isinstance(t, tuple) and t[0] == "array"
+
+
+def _tname(t):
+    if _is_arr(t):
+        return "list of " + str(t[2]) + " " + t[1] + "s"
+    return str(t)
+
+
+def _a(t):
+    """the type name with "a" or "an" in front"""
+    name = _tname(t)
+    return ("an " if name[:1] in "aeiou" else "a ") + name
+
+
+def _num(t):
+    return t in ("int", "float", "bool")
+
+
+class _Func:
+    def __init__(self, node):
+        self.node = node
+        self.name = node.name
+        self.params = [p.name for p in node.params]
+        self.ptypes = [nil] * len(self.params)
+        self.defaults = [p.default for p in node.params]
+        self.ret = nil
+        self.ret_fixed = false
+        self.locals = {}
+        self.declared_globals = set()
+        self.assigned = set()
+        self.called = false
+
+
+class _Compiler:
+    def __init__(self, source, target, path):
+        if target not in TARGETS:
+            raise CompileError("unknown target " + repr(target) + " (one of " + ", ".join(TARGETS) + ")")
+        self.target = target
+        self.path = path or "<input>"
+        self.body = _Parser(_tokenize(source, self.path), self.path).module()
+        self.funcs = {}
+        self.globals = {}          # name -> type
+        self.global_nodes = {}     # name -> first module-level assignment
+        self.mutable = set()       # globals changed after their definition
+        self.consts = dict(_BOARD_CONSTS)
+        for k, v in _rt.CONSTANTS[target].items():
+            self.consts[k] = v
+        self.board_names = set()   # names usable without the board. prefix
+        self.board_alias = set()
+        self.math_alias = set()
+        self.math_names = set()
+        self.run_call = nil
+        self.toplevel = []
+        self.changed = false
+        self.temp = 0
+
+    def err(self, msg, node):
+        raise CompileError(msg, node.line if node is not nil else 0, self.path)
+
+    # ------------------------------------------------ collecting
+
+    def collect(self):
+        for st in self.body:
+            k = st.kind
+            if k == "def":
+                if st.name in self.funcs:
+                    self.err("function " + st.name + " is defined twice", st)
+                self.funcs[st.name] = _Func(st)
+            elif k == "import":
+                for mod, alias in st.names:
+                    if mod == "board":
+                        self.board_alias.add(alias)
+                    elif mod == "math":
+                        self.math_alias.add(alias)
+                    elif mod in ("time", "machine"):
+                        self.err("use the board module (delay, millis...) on a microcontroller", st)
+                    else:
+                        self.err("module " + mod + " is not available on a microcontroller", st)
+            elif k == "from":
+                if st.module == "board":
+                    if st.names == ["*"]:
+                        for name in list(_BOARD.keys()) + list(self.consts.keys()) + ["clamp", "run"]:
+                            self.board_names.add(name)
+                    else:
+                        for nm, alias in st.names:
+                            if alias != nm:
+                                self.err("renaming board functions is not supported", st)
+                            if nm not in _BOARD and nm not in self.consts and nm not in ("clamp", "run"):
+                                self.err("the board module has no " + nm, st)
+                            self.board_names.add(nm)
+                elif st.module == "math":
+                    for nm, alias in (st.names if st.names != ["*"] else
+                                      [(x, x) for x in list(_MATH1.keys()) + list(_MATH2.keys()) +
+                                       list(_MATH_INT.keys()) + list(_MATH_CONSTS.keys()) + ["log", "log2"]]):
+                        if alias != nm:
+                            self.err("renaming math functions is not supported", st)
+                        self.math_names.add(nm)
+                else:
+                    self.err("module " + st.module + " is not available on a microcontroller", st)
+            elif k == "expr" and st.value.kind == "call" and self.is_run(st.value.func):
+                self.run_call = st.value
+            elif k == "expr" and st.value.kind == "str":
+                pass   # a docstring
+            else:
+                self.toplevel.append(st)
+                if k in ("assign", "annassign", "augassign"):
+                    targets = st.targets if k == "assign" else [st.target]
+                    for t in targets:
+                        for nm in self.target_names(t):
+                            if nm in self.global_nodes or k == "augassign":
+                                self.mutable.add(nm)
+                            else:
+                                self.global_nodes[nm] = st
+                elif k == "for":
+                    self.mutable.add(st.target)
+                    self.global_nodes.setdefault(st.target, st)
+                    for nm in self.assigned_in(st.body):
+                        self.mutable.add(nm)
+                        self.global_nodes.setdefault(nm, st)
+                elif k in ("if", "while"):
+                    for nm in self.assigned_in([st]):
+                        self.mutable.add(nm)
+                        self.global_nodes.setdefault(nm, st)
+        for f in self.funcs.values():
+            for st in self.walk_statements(f.node.body):
+                if st.kind == "global":
+                    for nm in st.names:
+                        f.declared_globals.add(nm)
+                if st.kind == "def":
+                    self.err("functions inside functions are not part of the microcontroller subset", st)
+            f.assigned = set([nm for nm in self.assigned_in(f.node.body)])
+            for nm in f.assigned:
+                if nm in f.declared_globals:
+                    self.mutable.add(nm)
+            for i, p in enumerate(f.node.params):
+                if p.annotation is not nil:
+                    f.ptypes[i] = self.annotation(p.annotation)
+            if f.node.returns is not nil:
+                f.ret = self.annotation(f.node.returns)
+                f.ret_fixed = true
+
+    def is_run(self, func):
+        return ((func.kind == "name" and func.id == "run" and "run" in self.board_names) or
+                (func.kind == "attribute" and func.attr == "run" and func.value.kind == "name" and
+                 func.value.id in self.board_alias))
+
+    def target_names(self, t):
+        if t.kind == "name":
+            return [t.id]
+        if t.kind == "tuple":
+            out = []
+            for item in t.items:
+                out.extend(self.target_names(item))
+            return out
+        return []
+
+    def walk_statements(self, body):
+        out = []
+        for st in body:
+            out.append(st)
+            if st.kind in ("if",):
+                out.extend(self.walk_statements(st.body))
+                out.extend(self.walk_statements(st.orelse))
+            elif st.kind in ("while", "for", "def"):
+                out.extend(self.walk_statements(st.body))
+        return out
+
+    def assigned_in(self, body):
+        names = []
+        for st in self.walk_statements(body):
+            if st.kind == "assign":
+                for t in st.targets:
+                    names.extend(self.target_names(t))
+            elif st.kind in ("annassign", "augassign"):
+                names.extend(self.target_names(st.target))
+            elif st.kind == "for":
+                names.append(st.target)
+        return names
+
+    def annotation(self, node):
+        if node.kind == "name" and node.id in ("int", "float", "bool", "str"):
+            return node.id
+        if node.kind == "none" or (node.kind == "name" and node.id == "None"):
+            return "void"
+        if node.kind == "subscript" and node.value.kind == "name" and node.value.id == "list":
+            self.err("give list parameters no annotation: their element type and size come from the calls", node)
+        self.err("the microcontroller subset knows the types int, float, bool and str", node)
+
+    # ------------------------------------------------ types of expressions
+
+    def unify(self, a, b, node):
+        if a is nil:
+            return b
+        if b is nil or a == b:
+            return a
+        if _num(a) and _num(b):
+            if "float" in (a, b):
+                return "float"
+            return "int"
+        if _is_arr(a) and _is_arr(b):
+            if a[2] != b[2]:
+                self.err("lists of " + str(a[2]) + " and " + str(b[2]) + " elements do not mix (sizes are fixed)", node)
+            return ("array", self.unify(a[1], b[1], node), a[2])
+        self.err(_a(a) + " and " + _a(b) + " do not mix", node)
+
+    def lookup(self, name, fn, node):
+        """the type of a variable name (nil while unknown)"""
+        if fn is not nil and name in fn.params and name not in fn.declared_globals:
+            return fn.ptypes[fn.params.index(name)]
+        if fn is not nil and name in fn.assigned and name not in fn.declared_globals:
+            return fn.locals.get(name)
+        if name in self.global_nodes:
+            return self.globals.get(name)
+        if name in self.board_names and name in self.consts:
+            return "int"
+        if name in self.math_names and name in _MATH_CONSTS:
+            return "float"
+        if name in self.funcs:
+            self.err("a function (" + name + ") is not a value here", node)
+        self.err("unknown name " + repr(name), node)
+
+    def const_int(self, e):
+        """the value of a constant int expression, or nil"""
+        if e.kind == "num" and not e.is_float:
+            return e.value
+        if e.kind == "bool":
+            return 1 if e.value else 0
+        if e.kind == "unary" and e.op == "-":
+            v = self.const_int(e.operand)
+            return -v if v is not nil else nil
+        if e.kind == "name":
+            if e.id in self.board_names and e.id in self.consts:
+                return self.consts[e.id]
+            st = self.global_nodes.get(e.id)
+            if st is not nil and e.id not in self.mutable and st.kind == "assign" and len(st.targets) == 1 and \
+                    st.targets[0].kind == "name":
+                return self.const_int(st.value)
+            return nil
+        if e.kind == "attribute" and e.value.kind == "name" and e.value.id in self.board_alias and e.attr in self.consts:
+            return self.consts[e.attr]
+        if e.kind == "binop":
+            a = self.const_int(e.left)
+            b = self.const_int(e.right)
+            if a is nil or b is nil:
+                return nil
+            if e.op == "+":
+                return a + b
+            if e.op == "-":
+                return a - b
+            if e.op == "*":
+                return a * b
+            if e.op == "//" and b != 0:
+                return a // b
+            if e.op == "%" and b != 0:
+                return a % b
+            if e.op == "<<":
+                return a << b
+            if e.op == ">>":
+                return a >> b
+            if e.op == "&":
+                return a & b
+            if e.op == "|":
+                return a | b
+            if e.op == "**" and b >= 0:
+                return a ** b
+        return nil
+
+    def is_const(self, e):
+        """a compile-time constant (fine in a C static initializer)"""
+        if e.kind in ("num", "bool", "str"):
+            return true
+        if e.kind == "unary":
+            return self.is_const(e.operand)
+        if e.kind == "binop":
+            return self.is_const(e.left) and self.is_const(e.right) and e.op not in ("//", "%", "**", "/")
+        if e.kind == "name":
+            if e.id in self.board_names and e.id in self.consts:
+                return true
+            if e.id in self.math_names and e.id in _MATH_CONSTS:
+                return true
+            st = self.global_nodes.get(e.id)
+            return st is not nil and e.id not in self.mutable and st.kind == "assign" and self.is_const(st.value)
+        if e.kind == "attribute":
+            return self.module_const(e) is not nil
+        if e.kind == "list":
+            return all([self.is_const(x) for x in e.items])
+        return false
+
+    def module_const(self, e):
+        if e.value.kind == "name":
+            if e.value.id in self.board_alias and e.attr in self.consts:
+                return ("int", self.consts[e.attr])
+            if e.value.id in self.math_alias and e.attr in _MATH_CONSTS:
+                return ("float", _MATH_CONSTS[e.attr])
+        return nil
+
+    def type_of(self, e, fn):
+        k = e.kind
+        if k == "num":
+            return "float" if e.is_float else "int"
+        if k == "bool":
+            return "bool"
+        if k == "str":
+            return "str"
+        if k == "fstr":
+            return "fstr"
+        if k == "none":
+            self.err("None has no place in the microcontroller subset", e)
+        if k == "name":
+            return self.lookup(e.id, fn, e)
+        if k == "attribute":
+            c = self.module_const(e)
+            if c is not nil:
+                return c[0]
+            self.err("unknown attribute " + e.attr, e)
+        if k == "list":
+            if not e.items:
+                self.err("an empty list has no size: write [0] * n", e)
+            t = nil
+            for item in e.items:
+                it = self.type_of(item, fn)
+                if it is not nil and not _num(it):
+                    self.err("lists hold numbers in the microcontroller subset", item)
+                t = self.unify(t, it, item)
+            return ("array", t, len(e.items)) if t is not nil else nil
+        if k == "tuple":
+            self.err("tuples are only for assigning several variables at once", e)
+        if k == "unary":
+            t = self.type_of(e.operand, fn)
+            if e.op == "not":
+                return "bool"
+            if t is nil:
+                return nil
+            if not _num(t):
+                self.err("'" + e.op + "' needs a number, not a " + _tname(t), e)
+            if e.op == "~":
+                if t == "float":
+                    self.err("'~' needs an int", e)
+                return "int"
+            return "int" if t == "bool" else t
+        if k == "binop":
+            if e.op == "*" and e.left.kind == "list":
+                n = self.const_int(e.right)
+                if n is nil:
+                    self.err("the size of a list must be a constant (a number, or a constant global)", e.right)
+                inner = self.type_of(e.left, fn)
+                if inner is nil:
+                    return nil
+                return ("array", inner[1], inner[2] * n)
+            a = self.type_of(e.left, fn)
+            b = self.type_of(e.right, fn)
+            if a is nil or b is nil:
+                return nil
+            if a == "str" or b == "str" or a == "fstr" or b == "fstr":
+                self.err("strings cannot be joined or changed on a microcontroller: print the parts instead " +
+                         "(print(\"x =\", x) or print(f\"x = {x}\"))", e)
+            if _is_arr(a) or _is_arr(b):
+                self.err("lists cannot be computed with: use a loop", e)
+            if e.op == "/":
+                return "float"
+            if e.op in ("&", "|", "^", "<<", ">>"):
+                if a == "float" or b == "float":
+                    self.err("'" + e.op + "' needs ints", e)
+                return "int"
+            if e.op == "**":
+                if a != "float" and b != "float":
+                    n = self.const_int(e.right)
+                    if n is not nil and n >= 0:
+                        return "int"
+                return "float"
+            return "float" if "float" in (a, b) else "int"
+        if k == "compare":
+            types = [self.type_of(x, fn) for x in e.operands]
+            for t in types:
+                if t is not nil and (_is_arr(t) or t == "fstr"):
+                    self.err("only numbers and strings can be compared", e)
+            if "str" in types and any([t is not nil and t != "str" for t in types]):
+                self.err("a string compares only with a string", e)
+            if "str" in types and any([op not in ("==", "!=") for op in e.ops]):
+                self.err("strings compare with == and != only", e)
+            return "bool"
+        if k == "boolop":
+            self.type_of(e.left, fn)
+            self.type_of(e.right, fn)
+            return "bool"
+        if k == "ifexp":
+            self.type_of(e.test, fn)
+            a = self.type_of(e.body, fn)
+            b = self.type_of(e.orelse, fn)
+            if a is nil or b is nil:
+                return nil
+            return self.unify(a, b, e)
+        if k == "subscript":
+            t = self.type_of(e.value, fn)
+            it = self.type_of(e.index, fn)
+            if it is not nil and it not in ("int", "bool"):
+                self.err("list indices are ints", e.index)
+            if t is nil:
+                return nil
+            if not _is_arr(t):
+                self.err("only lists can be indexed in the microcontroller subset", e)
+            return t[1]
+        if k == "call":
+            return self.call_type(e, fn)
+        self.err("unsupported expression", e)
+
+    def resolve_call(self, func):
+        """("user", _Func) | ("board", name) | ("math", name) | ("builtin", name)"""
+        if func.kind == "name":
+            name = func.id
+            if name in self.funcs:
+                return ("user", self.funcs[name])
+            if name in self.board_names and (name in _BOARD or name in ("clamp", "run")):
+                return ("board", name)
+            if name in self.math_names:
+                return ("math", name)
+            if name in _RESERVED_NAMES:
+                return ("builtin", name)
+            self.err("unknown function " + repr(name), func)
+        if func.kind == "attribute" and func.value.kind == "name":
+            mod = func.value.id
+            if mod in self.board_alias:
+                if func.attr in _BOARD or func.attr in ("clamp", "run"):
+                    return ("board", func.attr)
+                self.err("the board module has no " + func.attr, func)
+            if mod in self.math_alias:
+                return ("math", func.attr)
+            if mod == "serial" or mod == "Serial":
+                self.err("use print() and serial_read() for the serial port", func)
+        self.err("only functions can be called here (no methods in the microcontroller subset)", func)
+
+    def bind_args(self, f, call):
+        """the argument nodes of a call to a user function, in parameter order (defaults filled in)"""
+        args = list(call.args)
+        if len(args) > len(f.params):
+            self.err(f.name + "() takes " + str(len(f.params)) + " arguments", call)
+        out = args + [nil] * (len(f.params) - len(args))
+        for k, v in call.kwargs:
+            if k not in f.params:
+                self.err(f.name + "() has no parameter " + k, call)
+            i = f.params.index(k)
+            if out[i] is not nil:
+                self.err(f.name + "() got two values for " + k, call)
+            out[i] = v
+        for i, a in enumerate(out):
+            if a is nil:
+                if f.defaults[i] is nil:
+                    self.err(f.name + "() needs a value for " + f.params[i], call)
+                out[i] = f.defaults[i]
+        return out
+
+    def call_type(self, e, fn):
+        kind, what = self.resolve_call(e.func)
+        if kind == "user":
+            f = what
+            args = self.bind_args(f, e)
+            for i, a in enumerate(args):
+                t = self.type_of(a, fn)
+                if t is not nil:
+                    if t in ("str", "fstr") and f.ptypes[i] not in (nil, "str"):
+                        self.err(f.name + "() takes a number for " + f.params[i] + ", not a string", a)
+                    if t == "fstr":
+                        self.err("f-strings are for print()", a)
+                    if f.ptypes[i] is nil or (f.ptypes[i] != t and not (f.ptypes[i] == "float" and _num(t))):
+                        if f.node.params[i].annotation is not nil and f.ptypes[i] != t:
+                            if not (f.ptypes[i] == "float" and _num(t)) and not (f.ptypes[i] == "int" and t == "bool"):
+                                self.err("argument " + f.params[i] + " of " + f.name + "() is a " + f.ptypes[i] +
+                                         ", not a " + _tname(t), a)
+                        else:
+                            new = self.unify(f.ptypes[i], t, a)
+                            if new != f.ptypes[i]:
+                                f.ptypes[i] = new
+                                self.changed = true
+            return f.ret
+        for a in e.args:
+            self.type_of(a, fn)
+        for kname, a in e.kwargs:
+            self.type_of(a, fn)
+        if kind == "board":
+            if what == "clamp":
+                if len(e.args) != 3:
+                    self.err("clamp(x, low, high)", e)
+                t = nil
+                for a in e.args:
+                    t = self.unify(t, self.type_of(a, fn), a)
+                return t
+            if what == "run":
+                self.err("run() goes at the end of the sketch, outside the functions", e)
+            cfn, ptypes, ret = _BOARD[what]
+            defaults = _BOARD_DEFAULTS.get(what)
+            need = len(ptypes) if defaults is nil else len([d for d in defaults if d is nil])
+            if e.kwargs or len(e.args) < need or len(e.args) > len(ptypes):
+                self.err(what + "() takes " + str(len(ptypes)) + " arguments", e)
+            for a, pt in zip(e.args, ptypes):
+                t = self.type_of(a, fn)
+                if t is not nil and t not in ("int", "bool"):
+                    if t == "float":
+                        self.err(what + "() takes ints: convert with int()", a)
+                    self.err(what + "() takes ints, not a " + _tname(t), a)
+            return ret
+        if kind == "math":
+            name = what
+            for a in e.args:
+                t = self.type_of(a, fn)
+                if t is not nil and not _num(t):
+                    self.err("math." + name + "() takes numbers", a)
+            if name in _MATH1:
+                if len(e.args) != 1:
+                    self.err("math." + name + "() takes one argument", e)
+                return "float"
+            if name in _MATH2:
+                if len(e.args) != 2:
+                    self.err("math." + name + "() takes two arguments", e)
+                return "float"
+            if name in _MATH_INT:
+                if len(e.args) != 1:
+                    self.err("math." + name + "() takes one argument", e)
+                return "int"
+            if name == "log":
+                if len(e.args) not in (1, 2):
+                    self.err("math.log(x) or math.log(x, base)", e)
+                return "float"
+            if name == "log2":
+                if len(e.args) != 1:
+                    self.err("math.log2() takes one argument", e)
+                return "float"
+            if name in ("radians", "degrees"):
+                return "float"
+            if name in ("isnan", "isinf"):
+                return "bool"
+            self.err("math." + name + " is not available on a microcontroller", e)
+        name = what
+        if name == "print":
+            return "void"
+        if name == "len":
+            if len(e.args) != 1:
+                self.err("len() takes one argument", e)
+            t = self.type_of(e.args[0], fn)
+            if t is not nil and not _is_arr(t) and t != "str":
+                self.err("len() of a " + _tname(t), e)
+            return "int"
+        if name in ("abs",):
+            if len(e.args) != 1:
+                self.err("abs() takes one argument", e)
+            t = self.type_of(e.args[0], fn)
+            return nil if t is nil else ("int" if t == "bool" else t)
+        if name in ("min", "max"):
+            if len(e.args) == 1:
+                t = self.type_of(e.args[0], fn)
+                if t is nil:
+                    return nil
+                if not _is_arr(t):
+                    self.err(name + "() of one argument needs a list", e)
+                return t[1]
+            if len(e.args) < 2:
+                self.err(name + "() needs two or more numbers, or a list", e)
+            t = nil
+            for a in e.args:
+                at = self.type_of(a, fn)
+                if at is nil:
+                    return nil
+                if not _num(at):
+                    self.err(name + "() takes numbers", a)
+                t = self.unify(t, at, a)
+            return t
+        if name == "sum":
+            t = self.type_of(e.args[0], fn) if len(e.args) == 1 else nil
+            if len(e.args) != 1:
+                self.err("sum() takes one list", e)
+            if t is nil:
+                return nil
+            if not _is_arr(t):
+                self.err("sum() takes a list", e)
+            return "int" if t[1] == "bool" else t[1]
+        if name in ("int", "float", "bool"):
+            if len(e.args) != 1:
+                self.err(name + "() takes one argument", e)
+            t = self.type_of(e.args[0], fn)
+            if t is not nil and not _num(t):
+                self.err(name + "() takes a number here", e)
+            return name
+        if name == "round":
+            if len(e.args) == 2:
+                return "float"
+            if len(e.args) != 1:
+                self.err("round(x) or round(x, digits)", e)
+            return "int"
+        if name == "range":
+            self.err("range() goes in a for loop", e)
+        if name == "run":
+            self.err("run() needs `from board import *`", e)
+        self.err("unknown function " + name, e)
+
+    # ------------------------------------------------ inference
+
+    def iterate(self):
+        for it in range(40):
+            self.changed = false
+            self.infer_body(self.toplevel, nil)
+            for f in self.funcs.values():
+                for i, d in enumerate(f.defaults):
+                    if d is not nil and f.node.params[i].annotation is nil:
+                        t = self.type_of(d, nil)
+                        if t is not nil:
+                            if not _num(t) and t != "str":
+                                self.err("a default value is a number or a string", d)
+                            new = self.unify(f.ptypes[i], t, d)
+                            if new != f.ptypes[i]:
+                                f.ptypes[i] = new
+                                self.changed = true
+                self.infer_body(f.node.body, f)
+            if not self.changed:
+                return
+
+    def infer(self):
+        self.iterate()
+        # parameters that no call and no default tells about are ints
+        unknown = false
+        for f in self.funcs.values():
+            for i, t in enumerate(f.ptypes):
+                if t is nil:
+                    f.ptypes[i] = "int"
+                    unknown = true
+        if unknown:
+            self.iterate()
+        for f in self.funcs.values():
+            if f.ret is nil:
+                f.ret = "void"
+            for name in f.assigned:
+                if name not in f.declared_globals and f.locals.get(name) is nil:
+                    self.err("cannot tell the type of " + name + " in " + f.name + "()", f.node)
+        for name in self.global_nodes:
+            if self.globals.get(name) is nil:
+                self.err("cannot tell the type of the global " + name, self.global_nodes[name])
+        # a final pass reports errors with the settled types
+        self.infer_body(self.toplevel, nil)
+        for f in self.funcs.values():
+            self.infer_body(f.node.body, f)
+
+    def set_var(self, name, t, fn, node):
+        if t is nil:
+            return
+        if t == "fstr":
+            self.err("f-strings are for print()", node)
+        if fn is not nil and name in fn.params and name not in fn.declared_globals:
+            i = fn.params.index(name)
+            new = self.unify(fn.ptypes[i], t, node)
+            if fn.node.params[i].annotation is not nil and new != fn.ptypes[i]:
+                self.err(name + " is declared " + fn.ptypes[i], node)
+            if new != fn.ptypes[i]:
+                fn.ptypes[i] = new
+                self.changed = true
+            return
+        if fn is not nil and name not in fn.declared_globals:
+            new = self.unify(fn.locals.get(name), t, node)
+            if new != fn.locals.get(name):
+                fn.locals[name] = new
+                self.changed = true
+            return
+        if fn is not nil and name not in self.global_nodes:
+            self.err("global " + name + " is not defined at the top of the sketch", node)
+        new = self.unify(self.globals.get(name), t, node)
+        if new != self.globals.get(name):
+            self.globals[name] = new
+            self.changed = true
+
+    def assign_types(self, target, value_type, fn, node):
+        if target.kind == "name":
+            self.set_var(target.id, value_type, fn, node)
+        elif target.kind == "subscript":
+            at = self.type_of(target.value, fn)
+            self.type_of(target.index, fn)
+            if at is not nil:
+                if not _is_arr(at):
+                    self.err("only list items can be assigned", target)
+                if value_type is not nil:
+                    if not _num(value_type):
+                        self.err("lists hold numbers", node)
+                    elem = self.unify(at[1], value_type, node)
+                    if elem != at[1] and target.value.kind == "name":
+                        self.set_var(target.value.id, ("array", elem, at[2]), fn, node)
+        else:
+            self.err("cannot assign to this", target)
+
+    def infer_body(self, body, fn):
+        for st in body:
+            k = st.kind
+            if k == "assign":
+                if st.value.kind == "tuple":
+                    for t in st.targets:
+                        if t.kind != "tuple" or len(t.items) != len(st.value.items):
+                            self.err("the number of values does not match", st)
+                        for target, v in zip(t.items, st.value.items):
+                            self.assign_types(target, self.type_of(v, fn), fn, st)
+                else:
+                    vt = self.type_of(st.value, fn)
+                    if vt == "void":
+                        self.err("this function returns nothing", st.value)
+                    for t in st.targets:
+                        if t.kind == "tuple":
+                            self.err("unpacking needs as many values as names", st)
+                        self.assign_types(t, vt, fn, st)
+            elif k == "annassign":
+                declared = self.annotation(st.annotation)
+                self.set_var(st.target.id, declared, fn, st)
+                if st.value is not nil:
+                    vt = self.type_of(st.value, fn)
+                    if vt is not nil and vt != declared and not (declared == "float" and _num(vt)):
+                        self.err(st.target.id + " is declared " + declared + ", the value is " + _a(vt), st)
+            elif k == "augassign":
+                fake = N("binop", st.line, op=st.op, left=st.target, right=st.value)
+                self.assign_types(st.target, self.type_of(fake, fn), fn, st)
+            elif k == "if" or k == "while":
+                self.type_of(st.test, fn)
+                self.infer_body(st.body, fn)
+                if k == "if":
+                    self.infer_body(st.orelse, fn)
+            elif k == "for":
+                it = st.iter
+                if it.kind == "call" and it.func.kind == "name" and it.func.id == "range" and "range" not in self.funcs:
+                    if len(it.args) < 1 or len(it.args) > 3 or it.kwargs:
+                        self.err("range(stop), range(start, stop) or range(start, stop, step)", it)
+                    for a in it.args:
+                        t = self.type_of(a, fn)
+                        if t is not nil and t not in ("int", "bool"):
+                            self.err("range() takes ints", a)
+                    if len(it.args) == 3 and self.const_int(it.args[2]) == 0:
+                        self.err("range() step must not be zero", it)
+                    self.set_var(st.target, "int", fn, st)
+                else:
+                    t = self.type_of(it, fn)
+                    if t is not nil:
+                        if not _is_arr(t):
+                            self.err("for loops go over range() or a list", it)
+                        self.set_var(st.target, t[1], fn, st)
+                self.infer_body(st.body, fn)
+            elif k == "return":
+                if fn is nil:
+                    self.err("return outside a function", st)
+                t = self.type_of(st.value, fn) if st.value is not nil else "void"
+                if t is not nil:
+                    if _is_arr(t):
+                        self.err("functions cannot return lists", st)
+                    if t == "fstr":
+                        self.err("f-strings are for print()", st)
+                    if fn.ret_fixed:
+                        if t != fn.ret and not (fn.ret == "float" and _num(t)) and not (fn.ret == "int" and t == "bool"):
+                            self.err(fn.name + "() returns " + fn.ret + ", not " + _tname(t), st)
+                    else:
+                        if fn.ret is not nil and (fn.ret == "void") != (t == "void"):
+                            self.err(fn.name + "() returns a value on one path and nothing on another", st)
+                        new = self.unify(fn.ret, t, st)
+                        if new != fn.ret:
+                            fn.ret = new
+                            self.changed = true
+            elif k == "expr":
+                if st.value.kind != "str":
+                    self.type_of(st.value, fn)
+            elif k in ("pass", "break", "continue", "global", "import", "from"):
+                pass
+            elif k == "def":
+                self.err("functions are defined at the top of the sketch", st)
+            else:
+                self.err("unsupported statement", st)
+
+    # ------------------------------------------------ C code
+
+    def cname(self, name, fn):
+        if fn is not nil and name not in fn.declared_globals and (name in fn.params or name in fn.assigned):
+            return "v_" + name
+        return "g_" + name
+
+    def ctype(self, t):
+        if _is_arr(t):
+            return _C_TYPES[t[1]]
+        return _C_TYPES[t]
+
+    def decl(self, t, cname):
+        if _is_arr(t):
+            return _C_TYPES[t[1]] + " " + cname + "[" + str(t[2]) + "]"
+        return _C_TYPES[t] + " " + cname
+
+    def new_temp(self):
+        self.temp += 1
+        return "t" + str(self.temp)
+
+    def lit(self, v, t):
+        if t == "float":
+            s = repr(float(v))
+            if "inf" in s or "nan" in s:
+                return "(" + ("-" if v < 0 else "") + "INFINITY)" if "inf" in s else "NAN"
+            if "e" not in s and "." not in s:
+                s += ".0"
+            return s + "f"
+        if t == "bool":
+            return "true" if v else "false"
+        if v < -2147483648 or v > 2147483647:
+            raise CompileError("the number " + str(v) + " does not fit in 32 bits", 0, self.path)
+        if v == -2147483648:
+            return "INT32_MIN"
+        return "INT32_C(" + str(v) + ")"
+
+    def cstr(self, s):
+        out = ["\""]
+        for b in s.encode():
+            if b == 92:
+                out.append("\\\\")
+            elif b == 34:
+                out.append("\\\"")
+            elif b == 10:
+                out.append("\\n")
+            elif b == 9:
+                out.append("\\t")
+            elif b == 13:
+                out.append("\\r")
+            elif 32 <= b < 127:
+                out.append(chr(b))
+            else:
+                out.append("\\" + format(b, "03o"))
+        out.append("\"")
+        return "".join(out)
+
+    def conv(self, code, have, want):
+        """code of type have, as type want"""
+        if have == want or want is nil or _is_arr(want):
+            return code
+        if want == "float" and have in ("int", "bool"):
+            return "(float)(" + code + ")"
+        if want == "int" and have == "bool":
+            return "(int32_t)(" + code + ")"
+        if want == "bool":
+            return self.truth(code, have)
+        return code
+
+    def truth(self, code, t):
+        if t == "bool":
+            return code
+        if t == "int":
+            return "(" + code + " != 0)"
+        if t == "float":
+            return "(" + code + " != 0.0f)"
+        if t == "str":
+            return "(" + code + "[0] != 0)"
+        if _is_arr(t):
+            return "(" + str(t[2]) + " != 0)"
+        return code
+
+    def cond(self, e, fn):
+        return self.truth(self.expr(e, fn), self.type_of(e, fn))
+
+    def expr(self, e, fn):
+        """the C code of an expression"""
+        k = e.kind
+        t = self.type_of(e, fn)
+        if k == "num":
+            return self.lit(e.value, "float" if e.is_float else "int")
+        if k == "bool":
+            return "true" if e.value else "false"
+        if k == "str":
+            return self.cstr(e.value)
+        if k == "name":
+            if e.id in self.board_names and e.id in self.consts and not self.is_variable(e.id, fn):
+                return self.lit(self.consts[e.id], "int")
+            if e.id in self.math_names and e.id in _MATH_CONSTS and not self.is_variable(e.id, fn):
+                return self.lit(_MATH_CONSTS[e.id], "float")
+            return self.cname(e.id, fn)
+        if k == "attribute":
+            c = self.module_const(e)
+            return self.lit(c[1], c[0])
+        if k == "unary":
+            if e.op == "not":
+                return "(!" + self.cond(e.operand, fn) + ")"
+            ot = self.type_of(e.operand, fn)
+            code = self.conv(self.expr(e.operand, fn), ot, "int" if ot == "bool" else ot)
+            return "(" + e.op + code + ")" if e.op != "+" else code
+        if k == "binop":
+            return self.binop(e, fn, t)
+        if k == "compare":
+            parts = []
+            for i, op in enumerate(e.ops):
+                a, b = e.operands[i], e.operands[i + 1]
+                at, bt = self.type_of(a, fn), self.type_of(b, fn)
+                if at == "str":
+                    cmp = "(strcmp(" + self.expr(a, fn) + ", " + self.expr(b, fn) + ") " + op + " 0)"
+                else:
+                    common = "float" if "float" in (at, bt) else "int"
+                    cmp = ("(" + self.conv(self.expr(a, fn), at, common) + " " + op + " " +
+                           self.conv(self.expr(b, fn), bt, common) + ")")
+                parts.append(cmp)
+            return parts[0] if len(parts) == 1 else "(" + " && ".join(parts) + ")"
+        if k == "boolop":
+            return "(" + self.cond(e.left, fn) + " " + e.op + " " + self.cond(e.right, fn) + ")"
+        if k == "ifexp":
+            return ("(" + self.cond(e.test, fn) + " ? " + self.conv(self.expr(e.body, fn), self.type_of(e.body, fn), t) +
+                    " : " + self.conv(self.expr(e.orelse, fn), self.type_of(e.orelse, fn), t) + ")")
+        if k == "subscript":
+            at = self.type_of(e.value, fn)
+            return self.expr(e.value, fn) + "[" + self.index(e.index, at, fn) + "]"
+        if k == "call":
+            return self.call(e, fn)
+        if k == "list":
+            self.err("a list literal goes in an assignment", e)
+        if k == "fstr":
+            self.err("f-strings are for print()", e)
+        self.err("unsupported expression", e)
+
+    def is_variable(self, name, fn):
+        if fn is not nil and name not in fn.declared_globals and (name in fn.params or name in fn.assigned):
+            return true
+        return name in self.global_nodes
+
+    def index(self, e, at, fn):
+        c = self.const_int(e)
+        if c is not nil:
+            if c < 0:
+                c += at[2]
+            if c < 0 or c >= at[2]:
+                self.err("index " + str(self.const_int(e)) + " is outside a list of " + str(at[2]), e)
+            return str(c)
+        return self.conv(self.expr(e, fn), self.type_of(e, fn), "int")
+
+    def binop(self, e, fn, t):
+        a, b = self.type_of(e.left, fn), self.type_of(e.right, fn)
+        op = e.op
+        if op == "/":
+            return "(" + self.conv(self.expr(e.left, fn), a, "float") + " / " + self.conv(self.expr(e.right, fn), b, "float") + ")"
+        if op == "**":
+            if t == "int":
+                return "cp_ipow(" + self.conv(self.expr(e.left, fn), a, "int") + ", " + self.conv(self.expr(e.right, fn), b, "int") + ")"
+            return "powf(" + self.conv(self.expr(e.left, fn), a, "float") + ", " + self.conv(self.expr(e.right, fn), b, "float") + ")"
+        common = "float" if t == "float" else "int"
+        x = self.conv(self.expr(e.left, fn), a, common)
+        y = self.conv(self.expr(e.right, fn), b, common)
+        if op == "//":
+            return "cp_floordiv(" + x + ", " + y + ")" if common == "int" else "floorf(" + x + " / " + y + ")"
+        if op == "%":
+            return "cp_mod(" + x + ", " + y + ")" if common == "int" else "cp_fmod(" + x + ", " + y + ")"
+        if op == ">>" or op == "<<":
+            return "(int32_t)(" + x + " " + op + " " + y + ")"
+        return "(" + x + " " + op + " " + y + ")"
+
+    def call(self, e, fn):
+        kind, what = self.resolve_call(e.func)
+        if kind == "user":
+            f = what
+            args = self.bind_args(f, e)
+            codes = []
+            for i, a in enumerate(args):
+                pt = f.ptypes[i]
+                if _is_arr(pt):
+                    if a.kind != "name":
+                        self.err("pass a list variable to " + f.name + "()", a)
+                    codes.append(self.expr(a, fn))
+                else:
+                    codes.append(self.conv(self.expr(a, fn), self.type_of(a, fn), pt))
+            return "f_" + f.name + "(" + ", ".join(codes) + ")"
+        if kind == "board":
+            if what == "clamp":
+                t = self.type_of(e, fn)
+                x, lo, hi = [self.conv(self.expr(a, fn), self.type_of(a, fn), t) for a in e.args]
+                tmp = "(" + x + ")"
+                return "(" + tmp + " < (" + lo + ") ? (" + lo + ") : " + tmp + " > (" + hi + ") ? (" + hi + ") : " + tmp + ")"
+            cfn, ptypes, ret = _BOARD[what]
+            codes = [self.conv(self.expr(a, fn), self.type_of(a, fn), "int") for a in e.args]
+            defaults = _BOARD_DEFAULTS.get(what)
+            while defaults is not nil and len(codes) < len(ptypes):
+                codes.append(self.lit(defaults[len(codes)], "int"))
+            return cfn + "(" + ", ".join(codes) + ")"
+        if kind == "math":
+            name = what
+            fargs = [self.conv(self.expr(a, fn), self.type_of(a, fn), "float") for a in e.args]
+            if name in _MATH1:
+                return _MATH1[name] + "(" + fargs[0] + ")"
+            if name in _MATH2:
+                return _MATH2[name] + "(" + fargs[0] + ", " + fargs[1] + ")"
+            if name in _MATH_INT:
+                return "(int32_t)" + _MATH_INT[name] + "(" + fargs[0] + ")"
+            if name == "log":
+                return "logf(" + fargs[0] + ")" if len(fargs) == 1 else "(logf(" + fargs[0] + ") / logf(" + fargs[1] + "))"
+            if name == "log2":
+                return "(logf(" + fargs[0] + ") * 1.44269504f)"
+            if name == "radians":
+                return "(" + fargs[0] + " * 0.017453292519943295f)"
+            if name == "degrees":
+                return "(" + fargs[0] + " * 57.29577951308232f)"
+            if name == "isnan":
+                return "(isnan(" + fargs[0] + ") != 0)"
+            if name == "isinf":
+                return "(isinf(" + fargs[0] + ") != 0)"
+        name = what
+        if name == "print":
+            self.err("print() is a statement here, not a value", e)
+        if name == "len":
+            t = self.type_of(e.args[0], fn)
+            if t == "str":
+                return "(int32_t)strlen(" + self.expr(e.args[0], fn) + ")"
+            return self.lit(t[2], "int")
+        if name == "abs":
+            t = self.type_of(e.args[0], fn)
+            code = self.expr(e.args[0], fn)
+            return "fabsf(" + code + ")" if t == "float" else "cp_iabs(" + self.conv(code, t, "int") + ")"
+        if name in ("min", "max"):
+            t = self.type_of(e, fn)
+            op = "<" if name == "min" else ">"
+            if len(e.args) == 1:
+                at = self.type_of(e.args[0], fn)
+                return self.reduce_array(e.args[0], at, fn, op)
+            codes = [self.conv(self.expr(a, fn), self.type_of(a, fn), t) for a in e.args]
+            out = codes[0]
+            for c in codes[1:]:
+                tmp_a = "(" + out + ")"
+                out = "(" + tmp_a + " " + op + " (" + c + ") ? " + tmp_a + " : (" + c + "))"
+            return out
+        if name == "sum":
+            at = self.type_of(e.args[0], fn)
+            return self.reduce_array(e.args[0], at, fn, "+")
+        if name == "int":
+            at = self.type_of(e.args[0], fn)
+            return "(int32_t)(" + self.expr(e.args[0], fn) + ")"
+        if name == "float":
+            return "(float)(" + self.expr(e.args[0], fn) + ")"
+        if name == "bool":
+            return self.cond(e.args[0], fn)
+        if name == "round":
+            x = self.conv(self.expr(e.args[0], fn), self.type_of(e.args[0], fn), "float")
+            if len(e.args) == 2:
+                p = self.conv(self.expr(e.args[1], fn), self.type_of(e.args[1], fn), "float")
+                return "(cp_rint(" + x + " * powf(10.0f, " + p + ")) / powf(10.0f, " + p + "))"
+            return "(int32_t)cp_rint(" + x + ")"
+        self.err("unsupported call", e)
+
+    def reduce_array(self, arg, at, fn, op):
+        if arg.kind != "name":
+            self.err("give this function a list variable", arg)
+        arr = self.expr(arg, fn)
+        helper = {"<": "min", ">": "max", "+": "sum"}[op] + "_" + at[1] + "_" + str(at[2])
+        self.helpers[helper] = (op, at)
+        return "cp_" + helper + "(" + arr + ")"
+
+    # ------------------------------------------------ statements
+
+    def emit(self, line):
+        self.out.append("    " * self.depth + line)
+
+    def block(self, body, fn):
+        self.depth += 1
+        for st in body:
+            self.stmt(st, fn)
+        if not body:
+            self.emit(";")
+        self.depth -= 1
+
+    def assign_to(self, target, value, fn):
+        """C statements for target = value (value a node)"""
+        if target.kind == "name":
+            tt = self.lookup(target.id, fn, target)
+            dest = self.cname(target.id, fn)
+            if _is_arr(tt):
+                self.array_assign(dest, tt, value, fn)
+                return
+            self.emit(dest + " = " + self.conv(self.expr(value, fn), self.type_of(value, fn), tt) + ";")
+        elif target.kind == "subscript":
+            at = self.type_of(target.value, fn)
+            dest = self.expr(target.value, fn) + "[" + self.index(target.index, at, fn) + "]"
+            self.emit(dest + " = " + self.conv(self.expr(value, fn), self.type_of(value, fn), at[1]) + ";")
+
+    def array_assign(self, dest, tt, value, fn):
+        vt = self.type_of(value, fn)
+        if not _is_arr(vt):
+            self.err("a list variable takes a list", value)
+        if value.kind == "list":
+            for i, item in enumerate(value.items):
+                self.emit(dest + "[" + str(i) + "] = " + self.conv(self.expr(item, fn), self.type_of(item, fn), tt[1]) + ";")
+        elif value.kind == "binop" and value.op == "*" and value.left.kind == "list":
+            items = value.left.items
+            i = self.new_temp()
+            self.emit("for (int " + i + " = 0; " + i + " < " + str(tt[2]) + "; " + i + "++) {")
+            self.depth += 1
+            if len(items) == 1:
+                self.emit(dest + "[" + i + "] = " + self.conv(self.expr(items[0], fn), self.type_of(items[0], fn), tt[1]) + ";")
+            else:
+                self.emit("switch (" + i + " % " + str(len(items)) + ") {")
+                for j, item in enumerate(items):
+                    self.emit("case " + str(j) + ": " + dest + "[" + i + "] = " +
+                              self.conv(self.expr(item, fn), self.type_of(item, fn), tt[1]) + "; break;")
+                self.emit("}")
+            self.depth -= 1
+            self.emit("}")
+        elif value.kind == "name":
+            src = self.expr(value, fn)
+            if vt[1] == tt[1]:
+                self.emit("memcpy(" + dest + ", " + src + ", sizeof(" + dest + "));")
+            else:
+                i = self.new_temp()
+                self.emit("for (int " + i + " = 0; " + i + " < " + str(tt[2]) + "; " + i + "++) " + dest + "[" + i +
+                          "] = " + self.conv(src + "[" + i + "]", vt[1], tt[1]) + ";")
+        else:
+            self.err("a list variable takes a list literal, [x] * n, or another list", value)
+
+    def stmt(self, st, fn):
+        k = st.kind
+        if k == "assign":
+            if st.value.kind == "tuple":
+                temps = []
+                for v in st.value.items:
+                    vt = self.type_of(v, fn)
+                    tmp = self.new_temp()
+                    temps.append((tmp, vt))
+                    self.emit(self.decl(vt, tmp) + " = " + self.expr(v, fn) + ";")
+                for t in st.targets:
+                    for target, (tmp, vt) in zip(t.items, temps):
+                        self.assign_temp(target, tmp, vt, fn)
+                return
+            for t in st.targets:
+                self.assign_to(t, st.value, fn)
+        elif k == "annassign":
+            if st.value is not nil:
+                self.assign_to(st.target, st.value, fn)
+        elif k == "augassign":
+            fake = N("binop", st.line, op=st.op, left=st.target, right=st.value)
+            self.assign_to(st.target, fake, fn)
+        elif k == "expr":
+            v = st.value
+            if v.kind == "str":
+                return
+            if v.kind == "call" and v.func.kind == "name" and v.func.id == "print" and "print" not in self.funcs:
+                self.print_call(v, fn)
+                return
+            self.emit(self.expr(v, fn) + ";")
+        elif k == "if":
+            self.emit("if (" + self.cond(st.test, fn) + ") {")
+            self.block(st.body, fn)
+            orelse = st.orelse
+            while len(orelse) == 1 and orelse[0].kind == "if":
+                inner = orelse[0]
+                self.emit("} else if (" + self.cond(inner.test, fn) + ") {")
+                self.block(inner.body, fn)
+                orelse = inner.orelse
+            if orelse:
+                self.emit("} else {")
+                self.block(orelse, fn)
+            self.emit("}")
+        elif k == "while":
+            self.emit("while (" + self.cond(st.test, fn) + ") {")
+            self.depth += 1
+            self.emit("cp_yield();")
+            self.depth -= 1
+            self.block(st.body, fn)
+            self.emit("}")
+        elif k == "for":
+            self.for_stmt(st, fn)
+        elif k == "return":
+            if st.value is nil:
+                self.emit("return;")
+            else:
+                self.emit("return " + self.conv(self.expr(st.value, fn), self.type_of(st.value, fn), fn.ret) + ";")
+        elif k == "pass":
+            self.emit(";")
+        elif k == "break":
+            self.emit("break;")
+        elif k == "continue":
+            self.emit("continue;")
+        elif k in ("global", "import", "from"):
+            pass
+        else:
+            self.err("unsupported statement", st)
+
+    def assign_temp(self, target, tmp, vt, fn):
+        if target.kind == "name":
+            tt = self.lookup(target.id, fn, target)
+            self.emit(self.cname(target.id, fn) + " = " + self.conv(tmp, vt, tt) + ";")
+        elif target.kind == "subscript":
+            at = self.type_of(target.value, fn)
+            self.emit(self.expr(target.value, fn) + "[" + self.index(target.index, at, fn) + "] = " +
+                      self.conv(tmp, vt, at[1]) + ";")
+        else:
+            self.err("cannot assign to this", target)
+
+    def for_stmt(self, st, fn):
+        var = self.cname(st.target, fn)
+        it = st.iter
+        if it.kind == "call" and it.func.kind == "name" and it.func.id == "range" and "range" not in self.funcs:
+            args = [self.conv(self.expr(a, fn), self.type_of(a, fn), "int") for a in it.args]
+            start = args[0] if len(args) > 1 else "INT32_C(0)"
+            stop = args[1] if len(args) > 1 else args[0]
+            step = args[2] if len(args) == 3 else "INT32_C(1)"
+            cstep = self.const_int(it.args[2]) if len(args) == 3 else 1
+            end = self.new_temp()
+            if cstep is not nil:
+                cmp = " < " if cstep > 0 else " > "
+                self.emit("{ int32_t " + end + " = " + stop + "; for (" + var + " = " + start + "; " + var + cmp +
+                          end + "; " + var + " += " + step + ") {")
+            else:
+                s = self.new_temp()
+                self.emit("{ int32_t " + end + " = " + stop + ", " + s + " = " + step + "; for (" + var + " = " + start +
+                          "; " + s + " > 0 ? " + var + " < " + end + " : " + var + " > " + end + "; " + var + " += " + s +
+                          ") {")
+            self.depth += 1
+            self.emit("cp_yield();")
+            self.depth -= 1
+            self.block(st.body, fn)
+            self.emit("} }")
+            return
+        at = self.type_of(it, fn)
+        if it.kind != "name":
+            self.err("loop over a list variable", it)
+        i = self.new_temp()
+        self.emit("for (int " + i + " = 0; " + i + " < " + str(at[2]) + "; " + i + "++) {")
+        self.depth += 1
+        tt = self.lookup(st.target, fn, st)
+        self.emit(var + " = " + self.conv(self.expr(it, fn) + "[" + i + "]", at[1], tt) + ";")
+        self.depth -= 1
+        self.block(st.body, fn)
+        self.emit("}")
+
+    def print_call(self, e, fn):
+        sep = " "
+        end = "\n"
+        for kname, v in e.kwargs:
+            if kname not in ("sep", "end"):
+                self.err("print() takes sep= and end=", e)
+            if v.kind != "str":
+                self.err("print(" + kname + "=...) takes a string literal", v)
+            if kname == "sep":
+                sep = v.value
+            else:
+                end = v.value
+        for i, a in enumerate(e.args):
+            if i and sep:
+                self.emit("cp_print_lit(CP_LIT(" + self.cstr(sep) + "));")
+            self.print_value(a, fn, "")
+        if end:
+            self.emit("cp_print_lit(CP_LIT(" + self.cstr(end) + "));")
+
+    def print_value(self, a, fn, spec):
+        if a.kind == "str" and not spec:
+            if a.value:
+                self.emit("cp_print_lit(CP_LIT(" + self.cstr(a.value) + "));")
+            return
+        if a.kind == "fstr":
+            for seg in a.segments:
+                if seg[0] == "text":
+                    if seg[1]:
+                        self.emit("cp_print_lit(CP_LIT(" + self.cstr(seg[1]) + "));")
+                else:
+                    self.print_value(seg[1], fn, seg[2])
+            return
+        t = self.type_of(a, fn)
+        code = self.expr(a, fn)
+        if _is_arr(t):
+            if spec:
+                self.err("lists print without a format", a)
+            i = self.new_temp()
+            self.emit("cp_print_lit(CP_LIT(\"[\"));")
+            self.emit("for (int " + i + " = 0; " + i + " < " + str(t[2]) + "; " + i + "++) {")
+            self.depth += 1
+            self.emit("if (" + i + ") cp_print_lit(CP_LIT(\", \"));")
+            elem = code + "[" + i + "]"
+            self.emit({"int": "cp_print_int(", "float": "cp_print_float(", "bool": "cp_print_bool("}[t[1]] + elem + ");")
+            self.depth -= 1
+            self.emit("}")
+            self.emit("cp_print_lit(CP_LIT(\"]\"));")
+            return
+        if not spec:
+            if t == "int":
+                self.emit("cp_print_int(" + code + ");")
+            elif t == "float":
+                self.emit("cp_print_float(" + code + ");")
+            elif t == "bool":
+                self.emit("cp_print_bool(" + code + ");")
+            elif t == "str":
+                self.emit("cp_print_str(" + code + ");")
+            else:
+                self.err("print() cannot show this", a)
+            return
+        fill, align, plus, width, prec, kind = self.parse_spec(spec, a)
+        fill_c = "0" if fill is nil else "'" + ("\\'" if fill == "'" else "\\\\" if fill == "\\" else fill) + "'"
+        align_c = "0" if align is nil else "'" + align + "'"
+        plus_c = "0" if plus is nil else "'" + plus + "'"
+        if kind in ("f", "e", "g", "%") or (kind is nil and (t == "float" or prec is not nil)):
+            if t not in ("int", "float", "bool"):
+                self.err("a number format needs a number", a)
+            self.emit("cp_print_float_fmt(" + self.conv(code, t, "float") + ", " + str(width) + ", " + fill_c + ", " +
+                      align_c + ", " + plus_c + ", " + str(-1 if prec is nil else prec) + ", '" + (kind or "g") + "');")
+        elif kind in ("d", "x", "X", "b", "o") or (kind is nil and t in ("int", "bool")):
+            if t == "float":
+                self.err("format '" + kind + "' needs an int: use int()", a)
+            self.emit("cp_print_int_fmt(" + self.conv(code, t, "int") + ", " + str(width) + ", " + fill_c + ", " +
+                      align_c + ", " + plus_c + ", '" + (kind or "d") + "');")
+        elif kind == "s" or t == "str":
+            if t != "str":
+                self.err("format 's' needs a string", a)
+            self.emit("cp_print_str_fmt(" + code + ", " + str(width) + ", " + fill_c + ", " + align_c + ");")
+        else:
+            self.err("unsupported format " + repr(spec), a)
+
+    def parse_spec(self, spec, node):
+        fill = align = plus = kind = prec = nil
+        width = 0
+        i = 0
+        if len(spec) >= 2 and spec[1] in "<>^":
+            fill, align = spec[0], spec[1]
+            i = 2
+        elif spec[:1] in ("<", ">", "^"):
+            align = spec[0]
+            i = 1
+        if i < len(spec) and spec[i] in "+- ":
+            plus = spec[i] if spec[i] != "-" else nil
+            i += 1
+        if i < len(spec) and spec[i] == "0":
+            fill = "0" if fill is nil else fill
+            i += 1
+        j = i
+        while j < len(spec) and spec[j].isdigit():
+            j += 1
+        if j > i:
+            width = int(spec[i:j])
+        i = j
+        if i < len(spec) and spec[i] == ",":
+            self.err("the ',' format is not available on a microcontroller", node)
+        if i < len(spec) and spec[i] == ".":
+            j = i + 1
+            while j < len(spec) and spec[j].isdigit():
+                j += 1
+            prec = int(spec[i + 1:j])
+            i = j
+        if i < len(spec):
+            kind = spec[i]
+            i += 1
+        if i != len(spec) or (kind is not nil and kind not in "dxXbofeg%s"):
+            self.err("unsupported format " + repr(spec), node)
+        if kind in ("e", "g"):
+            kind = "g"
+        return fill, align, plus, width, prec, kind
+
+    # ------------------------------------------------ the program
+
+    def generate(self):
+        self.collect()
+        self.infer()
+        self.helpers = {}
+        self.line_directives = false
+        self.out = []
+        self.depth = 0
+        main_body = []
+        # globals
+        globals_out = []
+        for name, st in self.global_nodes.items():
+            t = self.globals[name]
+            cname = "g_" + name
+            if (name not in self.mutable and st.kind == "assign" and len(st.targets) == 1 and
+                    st.targets[0].kind == "name" and self.is_const(st.value)):
+                if _is_arr(t):
+                    vals = self.array_init(st.value, t, nil)
+                    globals_out.append("static " + self.decl(t, cname) + " = {" + vals + "};")
+                else:
+                    qualified = "static const char* const " + cname if t == "str" else "static const " + self.decl(t, cname)
+                    globals_out.append(qualified + " = " +
+                                       self.conv(self.expr(st.value, nil), self.type_of(st.value, nil), t) + ";")
+                st.static_done = true
+            else:
+                globals_out.append("static " + self.decl(t, cname) + ";")
+        # functions
+        protos = []
+        bodies = []
+        for f in self.funcs.values():
+            params = []
+            for i, p in enumerate(f.params):
+                pt = f.ptypes[i]
+                params.append(self.ctype(pt) + ("* " if _is_arr(pt) else " ") + "v_" + p)
+            sig = "static " + _C_TYPES[f.ret] + " f_" + f.name + "(" + (", ".join(params) if params else "void") + ")"
+            protos.append(sig + ";")
+            self.out = []
+            self.depth = 1
+            for name in sorted(f.assigned):
+                if name in f.declared_globals or name in f.params:
+                    continue
+                t = f.locals[name]
+                if _is_arr(t):
+                    self.emit(self.decl(t, "v_" + name) + ";")
+                    self.emit("memset(v_" + name + ", 0, sizeof(v_" + name + "));")
+                else:
+                    self.emit(self.decl(t, "v_" + name) + " = " + self.zero(t) + ";")
+            for st in f.node.body:
+                self.stmt(st, f)
+            bodies.append(sig + " {")
+            bodies.extend(self.out)
+            bodies.append("}")
+            bodies.append("")
+        # main: top-level code, then setup() and loop()
+        self.out = []
+        self.depth = 1
+        self.emit("cp_init();")
+        for st in self.toplevel:
+            if getattr(st, "static_done", false):
+                continue
+            self.stmt(st, nil)
+        has_setup = "setup" in self.funcs
+        has_loop = "loop" in self.funcs
+        if self.run_call is not nil:
+            args = self.run_call.args
+            names = [a.id if a.kind == "name" else nil for a in args]
+            if len(names) < 2 or names[0] is nil or names[1] is nil or names[0] not in self.funcs or \
+                    names[1] not in self.funcs:
+                self.err("run(setup, loop): two functions defined in this sketch", self.run_call)
+            setup_name, loop_name = names[0], names[1]
+            loops = nil
+            for kname, v in self.run_call.kwargs:
+                if kname == "loops":
+                    loops = self.const_int(v)
+                    if loops is nil:
+                        self.err("run(loops=...) takes a constant", v)
+                elif kname != "realtime":
+                    self.err("run() takes loops= (and realtime= on a PC)", v)
+            if len(args) > 2:
+                self.err("run(setup, loop, loops=n)", self.run_call)
+            for nm in (setup_name, loop_name):
+                if self.funcs[nm].params:
+                    self.err(nm + "() takes no parameters when run() calls it", self.run_call)
+            self.emit("f_" + setup_name + "();")
+            if loops is nil:
+                self.emit("for (;;) {")
+                self.emit("    f_" + loop_name + "();")
+                self.emit("    cp_yield();")
+                self.emit("}")
+            else:
+                self.emit("for (int32_t n = 0; n < " + str(loops) + "; n++) {")
+                self.emit("    f_" + loop_name + "();")
+                self.emit("    cp_yield();")
+                self.emit("}")
+        elif has_setup and has_loop:
+            self.err("finish the sketch with run(setup, loop) (from board import *)", self.funcs["loop"].node)
+        self.emit("cp_flush();")
+        self.emit("cp_stop();")
+        self.emit("CP_MAIN_END")
+        main_out = self.out
+        lines = ["/* generated by CopperLang mcu from " + _os.path.basename(self.path) + " for " + self.target + " */",
+                 _rt.PRELUDE]
+        lines.append({"host": _rt.HOST, "avr": _rt.AVR, "esp32": _rt.ESP32}[self.target])
+        lines.append(_rt.COMMON)
+        for name, (op, at) in self.helpers.items():
+            et = _C_TYPES[at[1]] if at[1] != "bool" else "int32_t"
+            rt = "int32_t" if at[1] == "bool" else _C_TYPES[at[1]]
+            lines.append("static " + rt + " cp_" + name + "(const " + _C_TYPES[at[1]] + "* a) {")
+            lines.append("    " + rt + " r = a[0];")
+            if op == "+":
+                lines.append("    for (int i = 1; i < " + str(at[2]) + "; i++) r += a[i];")
+            else:
+                lines.append("    for (int i = 1; i < " + str(at[2]) + "; i++) if (a[i] " + op + " r) r = a[i];")
+            lines.append("    return r;")
+            lines.append("}")
+        lines.append("/* globals */")
+        lines.extend(globals_out)
+        lines.append("")
+        lines.append("/* functions */")
+        lines.extend(protos)
+        lines.append("")
+        lines.extend(bodies)
+        lines.append("CP_MAIN {")
+        lines.extend(main_out)
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+
+    def zero(self, t):
+        return {"int": "0", "float": "0.0f", "bool": "false", "str": "\"\""}[t]
+
+    def array_init(self, value, t, fn):
+        if value.kind == "list":
+            return ", ".join([self.conv(self.expr(x, fn), self.type_of(x, fn), t[1]) for x in value.items])
+        if value.kind == "binop" and value.op == "*" and value.left.kind == "list":
+            items = [self.conv(self.expr(x, fn), self.type_of(x, fn), t[1]) for x in value.left.items]
+            n = t[2] // len(items)
+            return ", ".join(items * n)
+        self.err("a list global needs a list literal or [x] * n", value)
+
+
+def compile(source, target="host", path=nil):
+    """The C source for a CopperLang sketch (raises CompileError with the line of a problem)."""
+    return _Compiler(source, target, path).generate()
+
+
+def check(source, target="host", path=nil):
+    """None if the sketch fits the microcontroller subset; else the CompileError."""
+    try:
+        compile(source, target, path)
+        return nil
+    except CompileError as e:
+        return e
+
+
+# ---------------------------------------------------------------- building
+
+def find_cc():
+    """The host's C compiler command, or nil."""
+    env = _os.environ.get("CC")
+    if env:
+        return env
+    for name in ["cc", "gcc", "clang", "cl"]:
+        if _sp.which(name):
+            return name
+    return nil
+
+
+def _run(args, cwd=nil, quiet=false):
+    p = _sp.run(args, capture_output=true, cwd=cwd)
+    if p.returncode != 0:
+        msg = (p.stdout + p.stderr).strip()
+        raise CompileError(" ".join(args[:1]) + " failed:\n" + msg)
+    return p.stdout + p.stderr
+
+
+def build(path, target="host", out=nil, emit_c=nil, mcu="atmega328p", f_cpu=16000000, cc=nil, quiet=false):
+    """Compiles the sketch at path for target and returns the output file (or project folder)."""
+    source = read_file(path)
+    name = _os.path.splitext(_os.path.basename(path))[0]
+    code = compile(source, target, path)
+    if emit_c:
+        write_file(emit_c, code)
+    if target == "host":
+        cc = cc or find_cc()
+        if cc is nil:
+            raise CompileError("no C compiler found (install gcc or clang, or set CC)")
+        exe = out or (name + (".exe" if _os.name == "windows" else ""))
+        work = _tempfile.mkdtemp(prefix="copper_mcu_")
+        src = _os.path.join(work, name + ".c")
+        write_file(src, code)
+        if _os.path.basename(cc).lower() in ("cl", "cl.exe"):
+            _run([cc, "/nologo", "/O2", "/Fe" + exe, "/Fo" + _os.path.join(work, name + ".obj"), src])
+        else:
+            _run([cc, "-std=c99", "-O2", "-o", exe, src, "-lm"])
+        return exe
+    if target == "avr":
+        gcc = _sp.which("avr-gcc")
+        if gcc is nil:
+            raise CompileError("avr-gcc is not installed (Debian/Ubuntu: apt install gcc-avr avr-libc; " +
+                               "macOS: brew install avr-gcc; Windows: the Arduino IDE has one)")
+        hexfile = out or (name + ".hex")
+        work = _tempfile.mkdtemp(prefix="copper_mcu_")
+        src = _os.path.join(work, name + ".c")
+        elf = _os.path.join(work, name + ".elf")
+        write_file(src, code)
+        _run([gcc, "-std=gnu99", "-mmcu=" + mcu, "-DF_CPU=" + str(f_cpu) + "UL", "-Os", "-ffunction-sections",
+              "-fdata-sections", "-Wl,--gc-sections", "-o", elf, src, "-lm"])
+        objcopy = _sp.which("avr-objcopy") or "avr-objcopy"
+        _run([objcopy, "-O", "ihex", "-R", ".eeprom", elf, hexfile])
+        if hexfile.endswith(".hex"):
+            _copy(elf, hexfile[:-4] + ".elf")   # for simulators and debuggers
+        if not quiet:
+            size = _sp.which("avr-size")
+            if size:
+                info = _run([size, elf]).strip().split("\n")
+                if len(info) >= 2:
+                    cols = info[1].split()
+                    flash = int(cols[0]) + int(cols[1])
+                    ram = int(cols[1]) + int(cols[2])
+                    print(name + ": " + str(flash) + " bytes of flash, " + str(ram) + " bytes of RAM in use (" + mcu + ")")
+        return hexfile
+    if target == "esp32":
+        folder = out or (name + "_esp32")
+        main_dir = _os.path.join(folder, "main")
+        _os.makedirs(main_dir, exist_ok=true)
+        write_file(_os.path.join(folder, "CMakeLists.txt"),
+                   "cmake_minimum_required(VERSION 3.16)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n" +
+                   "project(" + name + ")\n")
+        write_file(_os.path.join(main_dir, "CMakeLists.txt"),
+                   "idf_component_register(SRCS \"main.c\" INCLUDE_DIRS \".\" PRIV_REQUIRES driver esp_adc esp_timer)\n")
+        write_file(_os.path.join(main_dir, "main.c"), code)
+        write_file(_os.path.join(folder, "sdkconfig.defaults"), "CONFIG_ESP_TASK_WDT_PANIC=n\n")
+        return folder
+    raise CompileError("unknown target " + repr(target))
+
+
+def _copy(src, dst):
+    with open(src, "rb") as a:
+        data = a.read()
+    with open(dst, "wb") as b:
+        b.write(data)
+
+
+_USAGE = """usage: copper build --target avr|esp32|host sketch.cppr [options]
+  --target avr     an AVR board (Arduino Uno, Nano: atmega328p); needs avr-gcc
+  --target esp32   an ESP32: writes an ESP-IDF project and builds it when idf.py is found
+  --target host    this computer (the board is simulated), to try a sketch
+  -o OUT           the output file (.hex for avr, a folder for esp32, a program for host)
+  --emit-c FILE    also write the generated C
+  --mcu NAME       the AVR chip (default atmega328p)
+  --f-cpu HZ       the AVR clock (default 16000000)
+  --flash          upload after building (avr: avrdude, esp32: idf.py flash)
+  --port PORT      the serial port of the board (for --flash)
+  --cc COMPILER    the C compiler for --target host
+"""
+
+
+def main(argv=nil):
+    argv = list(argv if argv is not nil else _sys.argv[1:])
+    if argv and argv[0] == "build":
+        argv = argv[1:]
+    opts = {"target": nil, "out": nil, "emit_c": nil, "mcu": "atmega328p", "f_cpu": 16000000, "flash": false,
+            "port": nil, "cc": nil, "programmer": "arduino", "upload_baud": 115200}
+    src = nil
+    i = 0
+    takes = ["--target", "-o", "--emit-c", "--mcu", "--f-cpu", "--port", "--cc", "--programmer", "--upload-baud"]
+    while i < len(argv):
+        a = argv[i]
+        if a in takes and i + 1 >= len(argv):
+            print("copper build: " + a + " needs a value", file=_sys.stderr)
+            _sys.exit(64)
+
+        def value():
+            return argv[i + 1]
+        if a == "--target":
+            opts["target"] = value()
+            i += 1
+        elif a == "-o":
+            opts["out"] = value()
+            i += 1
+        elif a == "--emit-c":
+            opts["emit_c"] = value()
+            i += 1
+        elif a == "--mcu":
+            opts["mcu"] = value()
+            i += 1
+        elif a == "--f-cpu":
+            opts["f_cpu"] = int(value())
+            i += 1
+        elif a == "--port":
+            opts["port"] = value()
+            i += 1
+        elif a == "--cc":
+            opts["cc"] = value()
+            i += 1
+        elif a == "--programmer":
+            opts["programmer"] = value()
+            i += 1
+        elif a == "--upload-baud":
+            opts["upload_baud"] = int(value())
+            i += 1
+        elif a == "--flash":
+            opts["flash"] = true
+        elif a in ("-h", "--help"):
+            print(_USAGE, end="")
+            return 0
+        elif a.startswith("-"):
+            print("copper build: unknown option " + a, file=_sys.stderr)
+            print(_USAGE, end="", file=_sys.stderr)
+            _sys.exit(64)
+        else:
+            src = a
+        i += 1
+    if src is nil or opts["target"] is nil:
+        print(_USAGE, end="", file=_sys.stderr)
+        _sys.exit(64)
+    try:
+        result = build(src, opts["target"], opts["out"], opts["emit_c"], opts["mcu"], opts["f_cpu"], opts["cc"])
+        target = opts["target"]
+        if target == "esp32":
+            idf = _sp.which("idf.py")
+            if idf is nil:
+                print("wrote the ESP-IDF project " + result + "; build it with: cd " + result + " && idf.py build")
+                if opts["flash"]:
+                    print("copper build: --flash needs ESP-IDF (idf.py on PATH)", file=_sys.stderr)
+                    _sys.exit(1)
+                return 0
+            p = _sp.run([idf, "build"], cwd=result)
+            if p.returncode != 0:
+                _sys.exit(p.returncode)
+            if opts["flash"]:
+                cmd = [idf] + (["-p", opts["port"]] if opts["port"] else []) + ["flash"]
+                _sys.exit(_sp.run(cmd, cwd=result).returncode)
+            return 0
+        print("built " + result)
+        if opts["flash"]:
+            if target != "avr":
+                print("copper build: --flash is for --target avr and esp32", file=_sys.stderr)
+                _sys.exit(64)
+            avrdude = _sp.which("avrdude")
+            if avrdude is nil:
+                print("copper build: avrdude is not installed", file=_sys.stderr)
+                _sys.exit(1)
+            if opts["port"] is nil:
+                print("copper build: --flash needs --port (the board's serial port)", file=_sys.stderr)
+                _sys.exit(64)
+            part = {"atmega328p": "m328p", "atmega328": "m328", "atmega168": "m168", "atmega2560": "m2560"}.get(
+                opts["mcu"], opts["mcu"])
+            _sys.exit(_sp.run([avrdude, "-p", part, "-c", opts["programmer"], "-P", opts["port"], "-b",
+                          str(opts["upload_baud"]), "-D", "-U", "flash:w:" + result + ":i"]).returncode)
+        return 0
+    except CompileError as e:
+        print(str(e), file=_sys.stderr)
+        _sys.exit(1)

@@ -1,0 +1,12 @@
+# str.find, rfind, index, rindex, count, startswith and endswith with start and end positions
+s = "héllo wörld, héllo"
+print(s.find("llo"), s.find("llo", 4), s.find("llo", 4, 10), s.find("llo", -5), s.find("llo", 100))
+print(s.rfind("héllo"), s.rfind("héllo", 0, 10), s.rfind("l", -3), s.rindex("wö", 0, 9))
+print(s.count("l"), s.count("l", 5), s.count("", 15), s.count("é", 2, 15), s.index("w"), s.index("l", 10))
+print(s.startswith("wö", 6), s.startswith("wö", 6, 7), s.startswith(("x", "hé")), s.startswith("hé", -5))
+print(s.endswith("wörld", 0, 11), s.endswith(("x", "lo")), s.endswith("é", 0, 2), "abc".find("c", nil, nil))
+for bad in [lambda: s.index("zz", 3), lambda: s.rindex("héllo", 1, 5), lambda: s.find("l", "1")]:
+    try:
+        bad()
+    except Exception as e:
+        print(type(e) + ":", e)

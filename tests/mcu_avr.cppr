@@ -1,0 +1,38 @@
+# sketches compiled for an Arduino Uno (atmega328p) and run in the simavr simulator
+import os, re, sys, subprocess, tempfile
+
+avr_gcc = subprocess.which("avr-gcc")
+simavr = subprocess.which("simavr")
+if avr_gcc is nil or simavr is nil:
+    print("SKIPPED: avr-gcc and simavr are not installed")
+    sys.exit(0)
+exe = os.environ.get("COPPER_EXE") or sys.executable
+work = tempfile.mkdtemp(prefix="copper_mcu_avr_")
+
+def simulate(name):
+    hexfile = os.path.join(work, name + ".hex")
+    built = subprocess.run([exe, "build", "--target", "avr", os.path.join("mcu", name + ".cppr"), "-o", hexfile],
+                           capture_output=true, text=true)
+    if built.returncode != 0:
+        return "build failed: " + built.stdout + built.stderr
+    size = re.search(r"(\d+) bytes of flash, (\d+) bytes of RAM", built.stdout)
+    fits = size is not nil and int(size.group(1)) < 32768 and int(size.group(2)) < 2048
+    p = subprocess.Popen([simavr, "-m", "atmega328p", "-f", "16000000", hexfile[:-4] + ".elf"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=true)
+    try:
+        out, err = p.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        out += "(timed out)\n"
+    lines = []
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", out).split("\n"):
+        if line.startswith("Loaded ") or not line:
+            continue
+        lines.append(line[:-1] if line.endswith(".") else line)   # simavr shows the newline as '.'
+    return "fits: " + str(fits) + "\n" + "\n".join(lines)
+
+print("== calc")
+print(simulate("calc"))
+print("== pins")
+print(re.sub(r"\d+ ms", "N ms", simulate("pins")))   # printing takes real time on the board
