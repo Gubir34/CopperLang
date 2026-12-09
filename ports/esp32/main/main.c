@@ -18,6 +18,7 @@
 #include "esp_vfs_dev.h"
 #endif
 
+#include "console.h"
 #include "modules/modules.h"
 #include "vm.h"
 
@@ -28,11 +29,11 @@ extern const char* const copper_main_name;
 size_t copper_gc_min_heap = 64 * 1024;
 
 #ifndef COPPER_TASK_STACK
-#define COPPER_TASK_STACK (40 * 1024)
+#define COPPER_TASK_STACK (32 * 1024)
 #endif
 
 static void consoleInit(void) {
-    /* blocking reads from the console go through the UART driver */
+    /* the console is read through the UART driver (console.h) */
     setvbuf(stdin, NULL, _IONBF, 0);
     uart_driver_install((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM, 1024, 0, 0, NULL, 0);
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
@@ -42,18 +43,62 @@ static void consoleInit(void) {
 #endif
 }
 
+#define CONSOLE ((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM)
+
+/* bytes read early (while looking for Ctrl-C) wait here for their reader */
+static uint8_t pending[256];
+static unsigned pendingHead, pendingTail;
+static volatile int interrupts;
+
+static void pendingPush(uint8_t c) {
+    unsigned next = (pendingHead + 1) % sizeof pending;
+    if (next != pendingTail) {
+        pending[pendingHead] = c;
+        pendingHead = next;
+    }
+}
+
+int console_getc(int timeoutMs) {
+    if (pendingHead != pendingTail) {
+        uint8_t c = pending[pendingTail];
+        pendingTail = (pendingTail + 1) % sizeof pending;
+        return c;
+    }
+    uint8_t c;
+    TickType_t wait = timeoutMs < 0 ? portMAX_DELAY : pdMS_TO_TICKS(timeoutMs);
+    return uart_read_bytes(CONSOLE, &c, 1, wait) == 1 ? c : -1;
+}
+
+int console_available(void) {
+    size_t n = 0;
+    uart_get_buffered_data_len(CONSOLE, &n);
+    return (int)((pendingHead + sizeof pending - pendingTail) % sizeof pending + n);
+}
+
+bool console_poll_interrupt(void) {
+    size_t n = 0;
+    uart_get_buffered_data_len(CONSOLE, &n);
+    while (n-- > 0) {
+        uint8_t c;
+        if (uart_read_bytes(CONSOLE, &c, 1, 0) != 1) break;
+        if (c == 3) interrupts++;
+        else pendingPush(c);
+    }
+    if (interrupts > 0) {
+        interrupts--;
+        return true;
+    }
+    return false;
+}
+
 /* one line with echo, backspace and Ctrl-C (cancel); -1 at Ctrl-D on an empty line */
 static int readLine(char* buf, int cap, const char* prompt) {
     fputs(prompt, stdout);
     fflush(stdout);
     int n = 0;
     for (;;) {
-        int c = fgetc(stdin);
-        if (c == EOF) {
-            clearerr(stdin);
-            vTaskDelay(1);
-            continue;
-        }
+        int c = console_getc(-1);
+        if (c < 0) continue;
         if (c == '\r' || c == '\n') {
             fputs("\n", stdout);
             buf[n] = '\0';
@@ -76,10 +121,10 @@ static int readLine(char* buf, int cap, const char* prompt) {
             continue;
         }
         if (c == 27) {   /* arrow keys and other escape sequences: ignored */
-            int c2 = fgetc(stdin);
+            int c2 = console_getc(50);
             if (c2 == '[' || c2 == 'O') {
                 int c3;
-                do { c3 = fgetc(stdin); } while (c3 != EOF && !(c3 >= '@' && c3 <= '~'));
+                do { c3 = console_getc(50); } while (c3 >= 0 && !(c3 >= '@' && c3 <= '~'));
             }
             continue;
         }
@@ -89,6 +134,19 @@ static int readLine(char* buf, int cap, const char* prompt) {
             fflush(stdout);
         }
     }
+}
+
+char* console_read_line(const char* prompt) {
+    char buf[256];
+    int n = readLine(buf, sizeof buf, prompt);
+    if (n == -1) return NULL;
+    if (n < 0) n = 0;
+    char* r = (char*)malloc((size_t)n + 1);
+    if (r) {
+        memcpy(r, buf, (size_t)n);
+        r[n] = '\0';
+    }
+    return r;
 }
 
 static int bracketBalance(const char* s) {
@@ -195,6 +253,8 @@ static void copperTask(void* arg) {
     size_t psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (psram > 1024 * 1024) copper_gc_min_heap = 512 * 1024;   /* collect less often */
     initVM(0, NULL);
+    vm.pollInterrupt = console_poll_interrupt;   /* Ctrl-C stops a running program */
+    vm.readLine = console_read_line;             /* input() with echo */
     registerStdlib();
     registerBoard();
     esp_chip_info_t chip;

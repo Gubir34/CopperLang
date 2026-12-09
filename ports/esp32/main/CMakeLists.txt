@@ -34,7 +34,7 @@ endif()
 idf_component_register(
   SRCS "main.c" "board.c" ${core} ${module_sources} "${stdlib_c}" "${main_c}"
   INCLUDE_DIRS "." "posix" "${COPPER_ROOT}/src"
-  PRIV_REQUIRES driver esp_adc esp_timer esp_driver_uart vfs fatfs spi_flash esp_partition wear_levelling)
+  PRIV_REQUIRES driver esp_adc esp_timer esp_driver_uart vfs fatfs spi_flash esp_partition wear_levelling esp_psram)
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
   COPPER_EMBEDDED FRAMES_MAX=192 STACK_MAX=4096 HANDLERS_MAX=64 GC_MIN_HEAP=copper_gc_min_heap)

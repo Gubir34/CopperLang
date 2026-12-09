@@ -85,6 +85,15 @@ NATIVE(n_print) {
 }
 
 NATIVE(n_input) {
+    if (vm.readLine != NULL) {   /* a port's own line editor (a board's serial console) */
+        ObjString* p = argc > 0 ? vm_toString(args[0]) : NULL;
+        if (argc > 0 && !p) return false;
+        char* line = vm.readLine(p ? p->chars : "");
+        if (!line) RETURN(NIL_VAL);
+        ObjString* s = copyString(line, (int)strlen(line));
+        free(line);
+        RETURN(OBJ_VAL(s));
+    }
     if (argc > 0) {
         ObjString* p = vm_toString(args[0]);
         if (!p) return false;
@@ -2208,9 +2217,11 @@ void initBuiltins(void) {
     defineNative(b, "append_file", n_append_file, 2, 2);
     defineNative(b, "file_exists", n_file_exists, 1, 1);
 
-    vm.errorClass = errorSub("Error", NULL);
-    defineNative(&vm.errorClass->methods, "__init__", n_error_init, 1, 2);
-    defineNative(&vm.errorClass->methods, "__str__", n_error_str, 1, 1);
+    /* BaseException: Exception (Error) and the ones that are not errors (KeyboardInterrupt) */
+    ObjClass* baseException = errorSub("BaseException", NULL);
+    defineNative(&baseException->methods, "__init__", n_error_init, 1, 2);
+    defineNative(&baseException->methods, "__str__", n_error_str, 1, 1);
+    vm.errorClass = errorSub("Error", baseException);
     defineValue(b, "Exception", OBJ_VAL(vm.errorClass));  /* Python alias */
     vm.typeError = errorSub("TypeError", vm.errorClass);
     vm.valueError = errorSub("ValueError", vm.errorClass);
@@ -2224,6 +2235,8 @@ void initBuiltins(void) {
     vm.assertError = errorSub("AssertionError", vm.errorClass);
     vm.recursionError = errorSub("RecursionError", vm.errorClass);
     vm.stopIteration = errorSub("StopIteration", vm.errorClass);
+    /* not an Exception: `except Exception` lets Ctrl-C through, as in Python */
+    vm.keyboardInterrupt = errorSub("KeyboardInterrupt", baseException);
     defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
     ObjClass* unicodeError = errorSub("UnicodeError", vm.valueError);
     unicodeEncodeError = errorSub("UnicodeEncodeError", unicodeError);

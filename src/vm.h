@@ -138,6 +138,13 @@ typedef struct {
     ObjClass* assertError;
     ObjClass* recursionError;
     ObjClass* stopIteration;
+    ObjClass* keyboardInterrupt;
+    /* hooks a port may set: pollInterrupt() is asked now and then while loops run (true raises
+       KeyboardInterrupt, e.g. Ctrl-C on a board's console); readLine() reads a line for input()
+       (a malloc'd string without the newline, NULL at the end of input) */
+    bool (*pollInterrupt)(void);
+    int pollCountdown;
+    char* (*readLine)(const char* prompt);
 
     ObjList* argv;
     char* mainDir;        /* directory of the main script, for imports */

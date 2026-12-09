@@ -19,11 +19,11 @@
 #include "soc/soc_caps.h"
 
 #include "builtins.h"
+#include "console.h"
 #include "memory.h"
 #include "object.h"
 #include "vm.h"
 
-#define CONSOLE_UART ((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM)
 
 static bool pinArg(Value v, const char* fname, int* out) {
     int64_t p;
@@ -152,11 +152,22 @@ static void delayMs(int64_t ms) {
     esp_rom_delay_us((uint32_t)(ms % portTICK_PERIOD_MS) * 1000u);
 }
 
+/* waits in steps, so that Ctrl-C can stop a long delay */
+static bool sleepMs(int64_t ms) {
+    while (ms > 0) {
+        int64_t step = ms > 20 ? 20 : ms;
+        delayMs(step);
+        ms -= step;
+        if (console_poll_interrupt()) return vm_raise(vm.keyboardInterrupt, "");
+    }
+    return true;
+}
+
 NATIVE(b_delay) {
     UNUSED;
     double ms;
     if (!argNumber(args[0], "delay", 1, &ms)) return false;
-    delayMs((int64_t)ms);
+    if (!sleepMs((int64_t)ms)) return false;
     RETURN(NIL_VAL);
 }
 
@@ -189,16 +200,12 @@ NATIVE(b_serial_begin) {
 
 NATIVE(b_serial_available) {
     UNUSED;
-    size_t n = 0;
-    uart_get_buffered_data_len(CONSOLE_UART, &n);
-    RETURN(INT_VAL((int64_t)n));
+    RETURN(INT_VAL(console_available()));
 }
 
 NATIVE(b_serial_read) {
     UNUSED;
-    uint8_t c;
-    int n = uart_read_bytes(CONSOLE_UART, &c, 1, 0);
-    RETURN(INT_VAL(n == 1 ? c : -1));
+    RETURN(INT_VAL(console_getc(0)));
 }
 
 NATIVE(b_tone) {
@@ -214,8 +221,9 @@ NATIVE(b_tone) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)ch, 512);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, (ledc_channel_t)ch);
     if (ms > 0) {
-        delayMs(ms);
+        bool ok = sleepMs(ms);
         pwmOff(pin);
+        if (!ok) return false;
     }
     RETURN(NIL_VAL);
 }
@@ -261,6 +269,11 @@ NATIVE(m_mem_free) {
 NATIVE(m_mem_used) {
     UNUSED;
     RETURN(INT_VAL((int64_t)vm.bytesAllocated));   /* by CopperLang objects */
+}
+
+NATIVE(m_stack_free) {
+    UNUSED;   /* the least free stack this task has had (the high-water mark), in bytes */
+    RETURN(INT_VAL((int64_t)uxTaskGetStackHighWaterMark(NULL) * (int64_t)sizeof(StackType_t)));
 }
 
 NATIVE(m_deepsleep) {
@@ -339,6 +352,7 @@ static ObjModule* initMachine(void) {
     defineNative(g, "mem_free", m_mem_free, 0, 0);
     defineNative(g, "mem_used", m_mem_used, 0, 0);
     defineNative(g, "deepsleep", m_deepsleep, 0, 1);
+    defineNative(g, "stack_free", m_stack_free, 0, 0);
     defineNative(g, "reset_cause", m_reset_cause, 0, 0);
     defineNative(g, "_pwm", m_pwm, 3, 3);
     defineNative(g, "_pwm_stop", m_pwm_stop, 1, 1);

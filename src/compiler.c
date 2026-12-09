@@ -84,8 +84,7 @@ typedef struct Unwind {
 typedef struct Loop {
     struct Loop* enclosing;
     int start;
-    int breakJumps[256];
-    int breakCount;
+    int breakBase;       /* where this loop's breaks start in the compiler's break list */
     int tryDepth;        /* compiler tryDepth when loop started */
     int tempsAtBreak;    /* temps to pop on break */
     int tempsAtContinue; /* temps to pop on continue */
@@ -96,6 +95,13 @@ typedef struct {
     const char* name;
     int length;
 } NameRef;
+
+/* forward jumps waiting for their target: a growing list (nested statements use it last in, first out) */
+typedef struct {
+    int* items;
+    int count;
+    int capacity;
+} JumpList;
 
 typedef struct Compiler {
     struct Compiler* enclosing;
@@ -112,6 +118,8 @@ typedef struct Compiler {
     int tryDepth;
     int temps;           /* hidden values on the stack (iterators, match subjects, ...) */
     Unwind* unwind;      /* innermost finally / with */
+    JumpList breaks;     /* the breaks of the open loops */
+    JumpList ends;       /* the exits of open if / try / match statements and chained comparisons */
 } Compiler;
 
 static Parser P;
@@ -258,6 +266,9 @@ static void initCompiler(Compiler* c, FunctionType type, const char* name, int n
     c->tryDepth = 0;
     c->temps = 0;
     c->unwind = NULL;
+    c->breaks.items = c->ends.items = NULL;
+    c->breaks.count = c->ends.count = 0;
+    c->breaks.capacity = c->ends.capacity = 0;
     current = c;
     c->function = newFunction(compilingModule);
     c->function->name = copyString(name, nameLen);
@@ -272,6 +283,43 @@ static void initCompiler(Compiler* c, FunctionType type, const char* name, int n
         local->name = "";
         local->length = 0;
     }
+}
+
+/* compilers live on the heap: a function nested in functions would take kilobytes of the C stack
+   at each level (small boards have little) */
+static Compiler* newCompiler(void) {
+    Compiler* c = (Compiler*)malloc(sizeof(Compiler));
+    if (!c) {
+        fprintf(stderr, "copper: out of memory\n");
+        exit(70);
+    }
+    return c;
+}
+
+static void freeCompiler(Compiler* c) {
+    free(c->breaks.items);
+    free(c->ends.items);
+    free(c);
+}
+
+static void jumpAdd(JumpList* l, int jump) {
+    if (l->count == l->capacity) {
+        l->capacity = l->capacity ? l->capacity * 2 : 16;
+        l->items = (int*)realloc(l->items, sizeof(int) * (size_t)l->capacity);
+        if (!l->items) {
+            fprintf(stderr, "copper: out of memory\n");
+            exit(70);
+        }
+    }
+    l->items[l->count++] = jump;
+}
+
+static void patchJump(int offset);
+
+/* patches the jumps added since base, and forgets them */
+static void jumpsPatchFrom(JumpList* l, int base) {
+    for (int i = base; i < l->count; i++) patchJump(l->items[i]);
+    l->count = base;
 }
 
 static ObjFunction* endCompiler(void) {
@@ -987,15 +1035,14 @@ static void comparison(void) {
         return;
     }
     /* chained comparison: a < b < c  ==>  a < b and b < c (b evaluated once) */
-    int failJumps[64];
-    int nf = 0;
+    int failBase = current->ends.count;
     for (;;) {
         /* stack: [a b] */
         emitByte(OP_DUP);   /* a b b */
         emitByte(OP_ROT3);  /* b b a */
         emitByte(OP_SWAP);  /* b a b */
         emitCompareOp(op, negate); /* b r */
-        if (nf < 64) failJumps[nf++] = emitJump(OP_JUMP_IF_FALSE);
+        jumpAdd(&current->ends, emitJump(OP_JUMP_IF_FALSE));
         emitByte(OP_POP);   /* b */
         advance();
         op = readCompareOp(&negate);
@@ -1004,7 +1051,7 @@ static void comparison(void) {
     }
     emitCompareOp(op, negate);
     int end = emitJump(OP_JUMP);
-    for (int i = 0; i < nf; i++) patchJump(failJumps[i]);
+    jumpsPatchFrom(&current->ends, failBase);
     emitByte(OP_SWAP);
     emitByte(OP_POP);
     patchJump(end);
@@ -1488,17 +1535,17 @@ static void generatorExpression(int eltStart, int codeStart) {
         iterEnd++;
     }
 
-    Compiler c;
-    initCompiler(&c, TYPE_LAMBDA, "<genexpr>", 9);
-    vm_pushRoot(OBJ_VAL(c.function));
-    c.function->isGenerator = true;
-    c.function->arity = 1;
+    Compiler* c = newCompiler();
+    initCompiler(c, TYPE_LAMBDA, "<genexpr>", 9);
+    vm_pushRoot(OBJ_VAL(c->function));
+    c->function->isGenerator = true;
+    c->function->arity = 1;
     addLocal("", 0);   /* slot 1: the iterator, never found by name */
     ObjString* paramName = cstr(".0");
     vm_pushRoot(OBJ_VAL(paramName));
     ObjString** names = ALLOCATE(ObjString*, 1);   /* may collect: paramNames is still NULL */
     names[0] = paramName;
-    c.function->paramNames = names;
+    c->function->paramNames = names;
     vm_popRoot();
     addComprehensionTargets(forPos, closerPos);
     emitBytes(OP_GET_LOCAL, 1);
@@ -1514,7 +1561,8 @@ static void generatorExpression(int eltStart, int codeStart) {
     ObjFunction* f = endCompiler();
     ParamInfo info;
     info.numDefaults = 0;
-    emitClosure(f, &c, &info);
+    emitClosure(f, c, &info);
+    freeCompiler(c);
     vm_popRoot();
 
     P.pos = iterStart;
@@ -1780,9 +1828,9 @@ static void emitClosure(ObjFunction* f, Compiler* fc, ParamInfo* info) {
 }
 
 static void lambda(void) {
-    Compiler c;
-    initCompiler(&c, TYPE_LAMBDA, "<lambda>", 8);
-    vm_pushRoot(OBJ_VAL(c.function));
+    Compiler* c = newCompiler();
+    initCompiler(c, TYPE_LAMBDA, "<lambda>", 8);
+    vm_pushRoot(OBJ_VAL(c->function));
     ParamInfo info;
     consume(T_LPAREN, "expected '(' after 'fn'");
     parameters(&info, T_RPAREN, false);
@@ -1792,15 +1840,16 @@ static void lambda(void) {
     emitByte(OP_RETURN);
     ObjFunction* f = current->function;
     current = current->enclosing;
-    emitClosure(f, &c, &info);
+    emitClosure(f, c, &info);
+    freeCompiler(c);
     vm_popRoot();
 }
 
 /* Python-style: lambda x, y=1: expr */
 static void pyLambda(void) {
-    Compiler c;
-    initCompiler(&c, TYPE_LAMBDA, "<lambda>", 8);
-    vm_pushRoot(OBJ_VAL(c.function));
+    Compiler* c = newCompiler();
+    initCompiler(c, TYPE_LAMBDA, "<lambda>", 8);
+    vm_pushRoot(OBJ_VAL(c->function));
     ParamInfo info;
     parameters(&info, T_COLON, false);
     consume(T_COLON, "expected ':' after lambda parameters");
@@ -1808,7 +1857,8 @@ static void pyLambda(void) {
     emitByte(OP_RETURN);
     ObjFunction* f = current->function;
     current = current->enclosing;
-    emitClosure(f, &c, &info);
+    emitClosure(f, c, &info);
+    freeCompiler(c);
     vm_popRoot();
 }
 
@@ -2265,8 +2315,7 @@ static void breakStatement(void) {
     for (int i = loop->tryDepth; i < current->tryDepth; i++) emitByte(OP_END_TRY);
     current->tryDepth = savedDepth;
     emitPopTemps(current->temps - loop->tempsAtBreak);
-    if (loop->breakCount == 256) error("too many 'break' statements in loop");
-    loop->breakJumps[loop->breakCount++] = emitJump(OP_JUMP);
+    jumpAdd(&current->breaks, emitJump(OP_JUMP));
 }
 
 static void continueStatement(void) {
@@ -2505,10 +2554,9 @@ static void ifStatement(void) {
     expression();
     int thenJump = emitJump(OP_POP_JUMP_IF_FALSE);
     block();
-    int endJumps[256];
-    int ne = 0;
+    int endBase = current->ends.count;
     while (check(T_ELIF) || check(T_ELSE)) {
-        if (ne < 256) endJumps[ne++] = emitJump(OP_JUMP);
+        jumpAdd(&current->ends, emitJump(OP_JUMP));
         patchJump(thenJump);
         thenJump = -1;
         if (match(T_ELIF)) {
@@ -2522,13 +2570,13 @@ static void ifStatement(void) {
         }
     }
     if (thenJump >= 0) patchJump(thenJump);
-    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+    jumpsPatchFrom(&current->ends, endBase);
 }
 
 static void beginLoop(Loop* loop, int start) {
     loop->enclosing = current->loop;
     loop->start = start;
-    loop->breakCount = 0;
+    loop->breakBase = current->breaks.count;
     loop->tryDepth = current->tryDepth;
     loop->unwind = current->unwind;
     current->loop = loop;
@@ -2548,7 +2596,7 @@ static void whileStatement(void) {
     patchJump(exitJump);
     current->loop = loop.enclosing;
     if (match(T_ELSE)) block();
-    for (int i = 0; i < loop.breakCount; i++) patchJump(loop.breakJumps[i]);
+    jumpsPatchFrom(&current->breaks, loop.breakBase);
 }
 
 static void forStatement(void) {
@@ -2583,7 +2631,7 @@ static void forStatement(void) {
     current->temps--;
     current->loop = loop.enclosing;
     if (match(T_ELSE)) block();
-    for (int i = 0; i < loop.breakCount; i++) patchJump(loop.breakJumps[i]);
+    jumpsPatchFrom(&current->breaks, loop.breakBase);
 }
 
 static void tryStatement(void) {
@@ -2639,8 +2687,7 @@ static void tryStatement(void) {
     int toElse = emitJump(OP_JUMP);
     patchJump(tryJump);
 
-    int endJumps[64];
-    int ne = 0;
+    int endBase = current->ends.count;
     bool catchAll = false;
     if (hasExcept) {
         while (match(T_EXCEPT)) {
@@ -2660,14 +2707,14 @@ static void tryStatement(void) {
             }
             emitByte(OP_POP);
             block();
-            if (ne < 64) endJumps[ne++] = emitJump(OP_JUMP);
+            jumpAdd(&current->ends, emitJump(OP_JUMP));
             if (next >= 0) patchJump(next);
         }
     }
     if (!catchAll) emitByte(OP_RAISE);   /* no handler matched: re-raise */
     patchJump(toElse);
     if (match(T_ELSE)) block();
-    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+    jumpsPatchFrom(&current->ends, endBase);
 
     if (hasFinally) {
         current->unwind = fin.enclosing;
@@ -2764,8 +2811,7 @@ static void matchStatement(void) {
     consume(T_COLON, "expected ':' after match subject");
     consume(T_NEWLINE, "expected newline after 'match ...:'");
     if (!match(T_INDENT)) errorAtCurrent("expected indented 'case' blocks");
-    int endJumps[256];
-    int ne = 0;
+    int endBase = current->ends.count;
     while (!check(T_DEDENT) && !check(T_EOF)) {
         if (match(T_NEWLINE)) continue;
         if (!(check(T_NAME) && tokEq(CUR, "case"))) errorAtCurrent("expected 'case'");
@@ -2774,20 +2820,19 @@ static void matchStatement(void) {
         if (check(T_NAME) && tokEq(CUR, "_") && (checkAt(1, T_COLON) || checkAt(1, T_IF))) {
             advance();
         } else {
-            int okJumps[64];
-            int nok = 0;
+            int okBase = current->ends.count;
             for (;;) {
                 emitByte(OP_DUP);
                 parsePrecedence(PREC_BOR + 1);
                 emitByte(OP_EQ);
                 if (match(T_COMMA) || match(T_PIPE)) {
-                    if (nok < 64) okJumps[nok++] = emitJump(OP_JUMP_IF_TRUE);
+                    jumpAdd(&current->ends, emitJump(OP_JUMP_IF_TRUE));
                     emitByte(OP_POP);
                     continue;
                 }
                 break;
             }
-            for (int i = 0; i < nok; i++) patchJump(okJumps[i]);
+            jumpsPatchFrom(&current->ends, okBase);
             nextCase = emitJump(OP_POP_JUMP_IF_FALSE);
         }
         int guardJump = -1;
@@ -2796,20 +2841,20 @@ static void matchStatement(void) {
             guardJump = emitJump(OP_POP_JUMP_IF_FALSE);
         }
         block();
-        if (ne < 256) endJumps[ne++] = emitJump(OP_JUMP);
+        jumpAdd(&current->ends, emitJump(OP_JUMP));
         if (nextCase >= 0) patchJump(nextCase);
         if (guardJump >= 0) patchJump(guardJump);
     }
     match(T_DEDENT);
-    for (int i = 0; i < ne; i++) patchJump(endJumps[i]);
+    jumpsPatchFrom(&current->ends, endBase);
     emitByte(OP_POP);
     current->temps--;
 }
 
 static void function(FunctionType type, Token* name) {
-    Compiler c;
-    initCompiler(&c, type, name->start, name->length);
-    vm_pushRoot(OBJ_VAL(c.function));
+    Compiler* c = newCompiler();
+    initCompiler(c, type, name->start, name->length);
+    vm_pushRoot(OBJ_VAL(c->function));
     ParamInfo info;
     consume(T_LPAREN, "expected '(' after function name");
     parameters(&info, T_RPAREN, type == TYPE_METHOD || type == TYPE_INIT);
@@ -2820,7 +2865,8 @@ static void function(FunctionType type, Token* name) {
     current->function->doc = docstring(P.pos + 1);
     block();
     ObjFunction* f = endCompiler();
-    emitClosure(f, &c, &info);
+    emitClosure(f, c, &info);
+    freeCompiler(c);
     vm_popRoot();
 }
 
@@ -3010,26 +3056,32 @@ ObjFunction* compile(const char* source, const char* path, ObjModule* module, bo
 
     Compiler* saved = current;
     current = NULL;
-    Compiler c;
+    Compiler* c = newCompiler();
     int savedRoots = vm.tempRootCount;
     ClassCtx savedClassCtx = classCtx;
     classCtx.owner = NULL;
     if (setjmp(P.onError) != 0) {
         classCtx = savedClassCtx;
         vm.tempRootCount = savedRoots;
+        while (current != NULL) {   /* the compilers of the functions being compiled when it failed */
+            Compiler* outer = current->enclosing;
+            freeCompiler(current);
+            current = outer;
+        }
         current = saved;
         compilingModule = NULL;
         freeSubSources();
         freeTokens(&list);
         return NULL;
     }
-    initCompiler(&c, TYPE_SCRIPT, "<module>", 8);
+    initCompiler(c, TYPE_SCRIPT, "<module>", 8);
     if (CUR->type == T_ERROR) errorAtCurrent("");
     while (!check(T_EOF)) {
         if (match(T_NEWLINE)) continue;
         statement();
     }
     ObjFunction* f = endCompiler();
+    freeCompiler(c);
     current = saved;
     classCtx = savedClassCtx;
     compilingModule = NULL;

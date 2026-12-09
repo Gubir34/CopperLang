@@ -1,0 +1,30 @@
+# long elif chains, many breaks, long chained comparisons and many match alternatives (each once
+# had a fixed-size array in the compiler)
+import os, sys, tempfile
+
+lines = ["def pick(x):", "    if x == 0:", "        return 0"]
+for i in range(1, 300):
+    lines += ["    elif x == " + str(i) + ":", "        return " + str(i * 2)]
+lines += ["    return -1", "", "def first_break(n):", "    for i in range(1000):"]
+for i in range(300):
+    lines += ["        if i == " + str(i) + " and n == " + str(i) + ":", "            break"]
+lines += ["    return i", ""]
+lines += ["ok = " + " < ".join([str(i) for i in range(70)]), "bad = " + " < ".join([str(i) for i in range(69)]) + " < 5"]
+lines += ["def classify(v):", "    match v:", "        case " + " | ".join([str(i) for i in range(80)]) + ":",
+          "            return 'small'", "        case _:", "            return 'big'"]
+work = tempfile.mkdtemp(prefix="copper_limits_")
+write_file(os.path.join(work, "generated_limits.cppr"), "\n".join(lines) + "\n")
+os.chdir(work)
+g = __import__("generated_limits")
+print(g.pick(0), g.pick(1), g.pick(299), g.pick(500), g.first_break(0), g.first_break(299), g.first_break(400))
+print(g.ok, g.bad, g.classify(79), g.classify(80))
+
+# functions in functions: each level used to take kilobytes of the C stack while compiling
+deep = "def outer(x):\n"
+for d in range(1, 40):
+    deep += "    " * d + "def level" + str(d) + "(x):\n"
+deep += "    " * 40 + "return x * 2\n"
+for d in range(39, 0, -1):
+    deep += "    " * d + "return level" + str(d) + "(x) + 1\n"
+write_file(os.path.join(work, "generated_deep.cppr"), deep)
+print(__import__("generated_deep").outer(1))

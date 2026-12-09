@@ -2697,7 +2697,18 @@ static bool run(int baseFrame, bool step) {
                 if ((instruction == OP_JUMP_IF_TRUE) == (t != 0)) frame->ip += off;
                 break;
             }
-            case OP_LOOP: { uint16_t off = READ_SHORT(); frame->ip -= off; break; }
+            case OP_LOOP: {
+                uint16_t off = READ_SHORT();
+                frame->ip -= off;
+                if (--vm.pollCountdown <= 0) {
+                    vm.pollCountdown = 1024;
+                    if (vm.pollInterrupt != NULL && vm.pollInterrupt()) {
+                        vm_raise(vm.keyboardInterrupt, "");
+                        THROW();
+                    }
+                }
+                break;
+            }
 
             case OP_CALL: {
                 int argc = READ_BYTE();
@@ -3181,8 +3192,8 @@ static bool run(int baseFrame, bool step) {
                     vm_raise(vm.errorClass, "%s", AS_CSTRING(v));
                     THROW();
                 }
-                if (!IS_INSTANCE(v) || !classIsSubclass(AS_INSTANCE(v)->klass, vm.errorClass)) {
-                    vm_raise(vm.typeError, "exceptions must derive from Error (got %s)", valueTypeName(v));
+                if (!IS_INSTANCE(v) || !classIsSubclass(AS_INSTANCE(v)->klass, vm.errorClass->superclass)) {
+                    vm_raise(vm.typeError, "exceptions must derive from BaseException (got %s)", valueTypeName(v));
                     THROW();
                 }
                 vm_raiseValue(v);
@@ -3581,6 +3592,10 @@ void initVM(int argc, char** argv) {
     vm.errorClass = vm.typeError = vm.valueError = vm.indexError = vm.keyError = NULL;
     vm.zeroDivError = vm.nameError = vm.attrError = vm.ioError = vm.importError = NULL;
     vm.assertError = vm.recursionError = vm.stopIteration = NULL;
+    vm.keyboardInterrupt = NULL;
+    vm.pollInterrupt = NULL;
+    vm.pollCountdown = 1024;
+    vm.readLine = NULL;
 
     initTable(&vm.strings);
     initTable(&vm.builtins);
