@@ -1,0 +1,49 @@
+import os, sys, subprocess, tempfile, time, shutil
+from subprocess import Popen, PIPE, STDOUT, DEVNULL
+
+exe = os.environ.get("COPPER_EXE") or sys.executable
+work = tempfile.mkdtemp(prefix="copper_popen_")
+def script(name, src):
+    path = os.path.join(work, name)
+    write_file(path, src)
+    return path
+lines = script("lines.cppr", 'import sys, time\nprint("one", flush=true)\ntime.sleep(0.4)\nprint("two")\nsys.stderr.write("err\\n")\nsys.exit(4)\n')
+upper = script("upper.cppr", 'import sys\nwhile true:\n    line = sys.stdin.readline()\n    if line == "":\n        break\n    sys.stdout.write(line.upper())\n')
+mixed = script("mixed.cppr", 'import sys\nsys.stdout.write("x\\ny\\n")\nsys.stdout.flush()\nsys.stderr.write("e\\n")\n')
+big = script("big.cppr", 'import sys\ndata = sys.stdin.read()\nsys.stdout.write(data)\nsys.stderr.write("z" * 200000)\n')
+sleepy = script("sleepy.cppr", 'import time\ntime.sleep(10)\n')
+
+p = Popen([exe, lines], stdout=PIPE, stderr=PIPE)
+first = p.stdout.readline()
+t1 = time.monotonic()
+second = p.stdout.readline()
+t2 = time.monotonic()
+print(repr(first), repr(second), t2 - t1 >= 0.25, repr(p.stdout.readline()), p.stderr.read().strip(), p.wait(), p.returncode)
+
+p = Popen([exe, upper], stdin=PIPE, stdout=PIPE)
+p.stdin.write("a\nb\n")
+p.stdin.write([99, 10])
+p.stdin.close()
+print([line for line in p.stdout], p.wait())
+
+p = Popen([exe, mixed], stdout=PIPE, stderr=STDOUT)
+print(repr(p.communicate()[0]), p.returncode)
+p = Popen([exe, big], stdin=PIPE, stdout=PIPE, stderr=PIPE)
+out, err = p.communicate("ping", timeout=30)
+print(repr(out), len(err), p.returncode)
+
+p = Popen([exe, sleepy])
+try:
+    p.wait(timeout=0.2)
+except subprocess.TimeoutExpired as e:
+    print("TimeoutExpired", e.timeout)
+p.kill()
+print(p.wait() != 0, p.poll() == p.returncode)
+with Popen([exe, mixed], stdout=PIPE, stderr=DEVNULL, text=false) as p2:
+    print(p2.stdout.read() in ([120, 10, 121, 10], [120, 13, 10, 121, 13, 10]))
+print(p2.returncode)
+try:
+    Popen(["no-such-program-xyz"])
+except OSError as e:
+    print("OSError raised")
+shutil.rmtree(work, ignore_errors=true)

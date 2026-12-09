@@ -10,7 +10,7 @@ endif()
 file(GLOB CORE_SOURCES src/*.c)
 list(REMOVE_ITEM CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c)
 set(MODULE_SOURCES src/modules/stdlib.c src/modules/tui.c src/modules/stubs.c src/modules/re.c
-                   src/modules/hashing.c src/modules/system.c src/modules/ffi.c src/modules/python.c src/modules/binary.c src/modules/serial.c)
+                   src/modules/hashing.c src/modules/system.c src/modules/ffi.c src/modules/python.c src/modules/binary.c src/modules/serial.c src/modules/net.c)
 
 # the standard library modules written in CopperLang are compiled into the executable
 file(GLOB STDLIB_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/stdlib/*.cppr)
@@ -35,6 +35,9 @@ else()
     target_compile_options(copper_core PRIVATE -Wno-maybe-uninitialized -Wno-stringop-overflow)
   endif()
   target_link_libraries(copper_core PUBLIC m ${CMAKE_DL_LIBS})
+endif()
+if(WIN32)
+  target_link_libraries(copper_core PUBLIC ws2_32)   # the socket module
 endif()
 
 # ---------------------------------------------------------------- GUI (libui-ng)

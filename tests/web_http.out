@@ -1,0 +1,15 @@
+200 true {'hello': 'ali'} application/json 16
+{'body': '{"a": [1, 2]}', 'json': {'a': [1, 2]}, 'type': 'application/json', 'auth': 'Bearer T0K3N'}
+{'body': 'k=v+w', 'json': nil, 'type': 'application/x-www-form-urlencoded', 'auth': 'Basic dXNlcjpwYXNz'}
+404 {'error': 'Not Found', 'status': 404}
+200 {'try': 3}
+set {'session': 'abc123'} 1
+{'multipart': true, 'has_file': true, 'has_field': true}
+200 [('message', 'one'), ('done', 'two\nlines')]
+['{"hello": "world"}']
+HTTP/1.1 200 OK true {"hello": "a"}
+HTTP/1.1 200 OK hello world []
+HTTP/1.1 400 Bad Request
+Timeout: true
+ConnectionError
+done

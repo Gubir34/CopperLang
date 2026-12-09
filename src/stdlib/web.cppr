@@ -1,0 +1,517 @@
+# web: a small web framework in the style of Flask, on the socket module.
+#
+#     app = web.App()
+#
+#     @app.get("/users/<int:id>")
+#     def user(req, id):
+#         return {"id": id}            # dicts and lists go out as JSON
+#
+#     app.run(port=8000)
+#
+# Requests are served one after another; each handler gets a Request and returns a str,
+# dict/list (JSON), bytes (a list of ints), a Response, nil (204) or (body, status[, headers]).
+import json as _json
+import os as _os
+import re as _re
+import socket as _socket
+import sys as _sys
+import time as _time
+import http as _http
+
+STATUS = {100: "Continue", 200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 301: "Moved Permanently",
+          302: "Found", 303: "See Other", 304: "Not Modified", 307: "Temporary Redirect", 308: "Permanent Redirect",
+          400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+          406: "Not Acceptable", 408: "Request Timeout", 409: "Conflict", 410: "Gone", 411: "Length Required",
+          413: "Payload Too Large", 415: "Unsupported Media Type", 422: "Unprocessable Entity",
+          429: "Too Many Requests", 500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway",
+          503: "Service Unavailable", 504: "Gateway Timeout"}
+
+MIME = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8", ".json": "application/json", ".txt": "text/plain; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8", ".xml": "application/xml", ".svg": "image/svg+xml", ".png": "image/png",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".ico": "image/x-icon",
+        ".webp": "image/webp", ".pdf": "application/pdf", ".wasm": "application/wasm", ".md": "text/markdown; charset=utf-8"}
+
+MAX_BODY = 16 * 1024 * 1024
+
+
+class HTTPException(Exception):
+    def __init__(self, status, message=nil):
+        super().__init__(str(status) + " " + STATUS.get(status, "") + (": " + message if message else ""))
+        self.status = status
+        self.message = message
+
+
+def abort(status, message=nil):
+    """Stops the handler with an error response: abort(404), abort(400, "missing name")."""
+    raise HTTPException(status, message)
+
+
+def _parse_query(qs):
+    single = {}
+    multi = {}
+    if not qs:
+        return single, multi
+    for part in qs.split("&"):
+        if part == "":
+            continue
+        key, sep, value = part.partition("=")
+        key = _http.unquote_plus(key)
+        value = _http.unquote_plus(value)
+        multi.setdefault(key, []).append(value)
+        if key not in single:
+            single[key] = value
+    return single, multi
+
+
+class Request:
+    """method, path, args (query, first values), query (query, all values), headers, body (text),
+    data (bytes), json, form, cookies, params (from the route), remote_addr."""
+
+    def __init__(self, method, target, headers, data, remote_addr="127.0.0.1", version="HTTP/1.1"):
+        self.method = method.upper()
+        path, sep, qs = target.partition("?")
+        self.path = _http.unquote(path) or "/"
+        self.query_string = qs
+        self.args, self.query = _parse_query(qs)
+        self.headers = headers if isinstance(headers, _http.CaseInsensitiveDict) else _http.CaseInsensitiveDict(headers or {})
+        self.data = data if data is not nil else []
+        self.remote_addr = remote_addr
+        self.version = version
+        self.params = {}
+        self.url = target
+        self._json = nil
+        self._json_done = false
+        self.state = {}   # for before_request hooks to pass things on
+
+    @property
+    def body(self):
+        return str(self.data, "utf-8", "replace") if isinstance(self.data, list) else str(self.data)
+
+    @property
+    def content_type(self):
+        return self.headers.get("content-type", "")
+
+    @property
+    def json(self):
+        """The body parsed as JSON (nil when it is not JSON); a malformed body is a 400."""
+        if not self._json_done:
+            self._json_done = true
+            if "json" in self.content_type or (self.content_type == "" and self.body.strip()[:1] in ("{", "[")):
+                try:
+                    self._json = _json.loads(self.body) if self.body.strip() else nil
+                except ValueError:
+                    abort(400, "malformed JSON body")
+        return self._json
+
+    @property
+    def form(self):
+        if "application/x-www-form-urlencoded" in self.content_type:
+            return _parse_query(self.body)[0]
+        return {}
+
+    @property
+    def cookies(self):
+        out = {}
+        for part in self.headers.get("cookie", "").split(";"):
+            k, sep, v = part.strip().partition("=")
+            if k:
+                out[k] = _http.unquote(v)
+        return out
+
+    def __repr__(self):
+        return "<Request " + self.method + " " + self.url + ">"
+
+
+class Response:
+    """Response(body, status=200, headers=nil, content_type=nil)"""
+
+    def __init__(self, body="", status=200, headers=nil, content_type=nil):
+        self.status = status
+        self.headers = _http.CaseInsensitiveDict(headers or {})
+        self._cookies = []
+        raw = isinstance(body, list) and content_type is not nil and "json" not in content_type
+        if isinstance(body, dict) or isinstance(body, tuple) or (isinstance(body, list) and not raw):
+            body = _json.dumps(body)   # lists are JSON; bytes need an explicit content_type
+            content_type = content_type or "application/json"
+        elif raw:
+            pass
+        elif body is nil:
+            body = ""
+        else:
+            body = str(body)
+        self.body = body
+        if content_type:
+            self.headers["Content-Type"] = content_type
+        elif "content-type" not in self.headers:
+            self.headers["Content-Type"] = "text/html; charset=utf-8"
+
+    @property
+    def text(self):
+        return self.body if isinstance(self.body, str) else str(self.body, "utf-8", "replace")
+
+    def json(self):
+        return _json.loads(self.text)
+
+    def set_cookie(self, name, value, max_age=nil, path="/", httponly=true, samesite="Lax", secure=false):
+        c = str(name) + "=" + _http.quote(str(value), "") + "; Path=" + path
+        if max_age is not nil:
+            c += "; Max-Age=" + str(max_age)
+        if httponly:
+            c += "; HttpOnly"
+        if samesite:
+            c += "; SameSite=" + samesite
+        if secure:
+            c += "; Secure"
+        self._cookies.append(c)
+
+    def payload(self):
+        return self.body.encode() if isinstance(self.body, str) else self.body
+
+    def to_bytes(self, head_only=false):
+        payload = self.payload()
+        lines = ["HTTP/1.1 " + str(self.status) + " " + STATUS.get(self.status, "")]
+        if self.status != 204 and self.status != 304:
+            self.headers["Content-Length"] = str(len(payload))
+        for k, v in self.headers.items():
+            lines.append(str(k) + ": " + str(v))
+        for c in self._cookies:
+            lines.append("Set-Cookie: " + c)
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode()
+        return head if head_only or self.status in (204, 304) else head + payload
+
+    def __repr__(self):
+        return "<Response " + str(self.status) + ">"
+
+
+def jsonify(value=nil, status=200, **fields):
+    """A JSON response: jsonify({"ok": true}) or jsonify(ok=true)."""
+    return Response(_json.dumps(value if value is not nil else fields), status, content_type="application/json")
+
+
+def redirect(location, status=302):
+    return Response("", status, {"Location": location})
+
+
+def send_file(path, content_type=nil):
+    if not _os.path.isfile(path):
+        abort(404)
+    ext = _os.path.splitext(path)[1].lower()
+    data = open(path, "rb").read()
+    return Response(list(data.encode()) if isinstance(data, str) else data, 200,
+                    content_type=content_type or MIME.get(ext, "application/octet-stream"))
+
+
+_CONVERTERS = {"int": ("-?[0-9]+", int), "float": ("-?[0-9]+(?:\\.[0-9]+)?", float), "str": ("[^/]+", str),
+               "path": (".+", str), "": ("[^/]+", str)}
+
+
+class _Route:
+    def __init__(self, pattern, methods, handler):
+        self.pattern = pattern
+        self.methods = [m.upper() for m in methods]
+        if "GET" in self.methods and "HEAD" not in self.methods:
+            self.methods.append("HEAD")
+        self.handler = handler
+        self.names = []
+        self.casts = []
+        rx = "^"
+        pos = 0
+        for m in _re.finditer(r"<(?:(\w+):)?(\w+)>", pattern):
+            rx += _re.escape(pattern[pos:m.start()])
+            kind = m.group(1) or ""
+            if kind not in _CONVERTERS:
+                raise ValueError("unknown route converter '" + kind + "' in " + pattern)
+            rx += "(" + _CONVERTERS[kind][0] + ")"
+            self.names.append(m.group(2))
+            self.casts.append(_CONVERTERS[kind][1])
+            pos = m.end()
+        rx += _re.escape(pattern[pos:]) + "$"
+        self.rx = _re.compile(rx)
+
+    def match(self, path):
+        m = self.rx.match(path)
+        if m is nil:
+            return nil
+        params = {}
+        for i in range(len(self.names)):
+            params[self.names[i]] = self.casts[i](m.group(i + 1))
+        return params
+
+
+class App:
+    """routes with @app.get/post/put/patch/delete("/path/<int:id>") or @app.route(path, methods=[...])"""
+
+    def __init__(self, name="app"):
+        self.name = name
+        self.routes = []
+        self.before = []
+        self.after = []
+        self.error_handlers = {}
+        self.statics = []
+        self.cors_origins = nil
+        self.quiet = false
+        self.debug = false
+
+    def route(self, path, methods=nil):
+        def decorate(handler):
+            self.routes.append(_Route(path, methods or ["GET"], handler))
+            return handler
+        return decorate
+
+    def get(self, path):
+        return self.route(path, ["GET"])
+
+    def post(self, path):
+        return self.route(path, ["POST"])
+
+    def put(self, path):
+        return self.route(path, ["PUT"])
+
+    def patch(self, path):
+        return self.route(path, ["PATCH"])
+
+    def delete(self, path):
+        return self.route(path, ["DELETE"])
+
+    def before_request(self, fn):
+        """fn(req) runs first; returning a response skips the handler."""
+        self.before.append(fn)
+        return fn
+
+    def after_request(self, fn):
+        """fn(req, response) may change or replace the response."""
+        self.after.append(fn)
+        return fn
+
+    def errorhandler(self, status):
+        def decorate(fn):
+            self.error_handlers[status] = fn
+            return fn
+        return decorate
+
+    def static(self, prefix, directory):
+        """Serves files under directory at prefix: app.static("/static", "public")."""
+        self.statics.append((prefix.rstrip("/") + "/", _os.path.abspath(directory)))
+
+    def cors(self, origins="*"):
+        """Allows browsers on other origins to call the API."""
+        self.cors_origins = origins
+
+    # ---------------------------------------------------------------- dispatch
+
+    def _make_response(self, value):
+        if isinstance(value, Response):
+            return value
+        if isinstance(value, tuple):
+            body = value[0]
+            status = 200
+            headers = nil
+            for extra in value[1:]:
+                if isinstance(extra, int):
+                    status = extra
+                elif isinstance(extra, dict):
+                    headers = extra
+            r = self._make_response(body)
+            r.status = status
+            for k, v in (headers or {}).items():
+                r.headers[k] = v
+            return r
+        if value is nil:
+            return Response("", 204)
+        return Response(value)
+
+    def _error(self, status, message, req):
+        handler = self.error_handlers.get(status)
+        if handler is not nil:
+            return self._make_response(handler(req, HTTPException(status, message)))
+        body = {"error": STATUS.get(status, "Error"), "status": status}
+        if message:
+            body["message"] = message
+        return Response(body, status)
+
+    def _static(self, req):
+        for prefix, directory in self.statics:
+            if req.path.startswith(prefix):
+                rel = req.path[len(prefix):]
+                full = _os.path.abspath(_os.path.join(directory, rel))
+                if full == directory or not full.startswith(directory + _os.sep):
+                    abort(404)
+                return send_file(full)
+        return nil
+
+    def dispatch(self, req):
+        """The response for one request (routing, hooks, errors)."""
+        try:
+            for hook in self.before:
+                early = hook(req)
+                if early is not nil:
+                    return self._finish(req, self._make_response(early))
+            if req.method == "OPTIONS" and self.cors_origins is not nil:
+                return self._finish(req, Response("", 204))
+            allowed = []
+            for route in self.routes:
+                params = route.match(req.path)
+                if params is nil:
+                    continue
+                if req.method not in route.methods:
+                    allowed.extend(route.methods)
+                    continue
+                req.params = params
+                return self._finish(req, self._make_response(route.handler(req, **params)))
+            static = self._static(req) if req.method in ("GET", "HEAD") else nil
+            if static is not nil:
+                return self._finish(req, static)
+            if allowed:
+                r = self._error(405, nil, req)
+                r.headers["Allow"] = ", ".join(sorted(set(allowed)))
+                return self._finish(req, r)
+            return self._finish(req, self._error(404, nil, req))
+        except HTTPException as e:
+            return self._finish(req, self._error(e.status, e.message, req))
+        except Exception as e:
+            print("error in " + req.method + " " + req.path + ": " + type(e) + ": " + str(e), file=_sys.stderr)
+            return self._finish(req, self._error(500, str(e) if self.debug else nil, req))
+
+    def _finish(self, req, response):
+        for hook in self.after:
+            changed = hook(req, response)
+            if changed is not nil:
+                response = self._make_response(changed)
+        if self.cors_origins is not nil:
+            response.headers["Access-Control-Allow-Origin"] = self.cors_origins
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        return response
+
+    # ---------------------------------------------------------------- the server
+
+    def _read_request(self, conn, addr):
+        head = conn.recv_until("\r\n\r\n", 65536)
+        if not head:
+            return nil
+        text = str(head, "latin-1")
+        if not text.endswith("\r\n\r\n"):
+            return nil   # the client went away in the middle
+        lines = text[:-4].split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) != 3:
+            raise HTTPException(400, "bad request line")
+        headers = _http.CaseInsensitiveDict()
+        for line in lines[1:]:
+            k, sep, v = line.partition(":")
+            if sep:
+                headers[k.strip()] = v.strip()
+        data = []
+        if headers.get("transfer-encoding", "").lower() == "chunked":
+            while true:
+                size = int(str(conn.recv_until("\r\n", 1024), "latin-1").split(";")[0].strip() or "0", 16)
+                if size == 0:
+                    conn.recv_until("\r\n", 65536)
+                    break
+                if len(data) + size > MAX_BODY:
+                    raise HTTPException(413)
+                data += conn.recv_exact(size)
+                conn.recv_exact(2)
+        elif headers.get("content-length"):
+            n = int(headers["content-length"])
+            if n > MAX_BODY:
+                raise HTTPException(413)
+            data = conn.recv_exact(n)
+        return Request(parts[0], parts[1], headers, data, addr[0], parts[2])
+
+    def handle(self, conn, addr):
+        """Serves the requests of one connection (keep-alive), then closes it."""
+        try:
+            while true:
+                try:
+                    req = self._read_request(conn, addr)
+                except HTTPException as e:
+                    conn.sendall(self._error(e.status, e.message, nil).to_bytes())
+                    return
+                except ValueError:
+                    conn.sendall(self._error(400, "malformed request", nil).to_bytes())
+                    return
+                if req is nil:
+                    return
+                started = _time.monotonic()
+                response = self.dispatch(req)
+                keep = req.headers.get("connection", "").lower() != "close" and req.version == "HTTP/1.1"
+                response.headers["Connection"] = "keep-alive" if keep else "close"
+                conn.sendall(response.to_bytes(req.method == "HEAD"))
+                if not self.quiet:
+                    ms = int((_time.monotonic() - started) * 1000)
+                    print(addr[0] + " \"" + req.method + " " + req.url + " " + req.version + "\" " +
+                          str(response.status) + " " + str(ms) + "ms", file=_sys.stderr)
+                if not keep:
+                    return
+        except OSError:
+            pass   # the client hung up or timed out
+        finally:
+            conn.close()
+
+    def serve(self, sock, timeout=10):
+        """Serves forever on a listening socket (run() makes one)."""
+        while true:
+            conn, addr = sock.accept()
+            conn.settimeout(timeout)
+            self.handle(conn, addr)
+
+    def run(self, host="127.0.0.1", port=8000, quiet=false, debug=false):
+        """Starts the server; Ctrl-C stops it. host="0.0.0.0" listens on every interface."""
+        self.quiet = quiet
+        self.debug = debug
+        sock = _socket.create_server((host, port))
+        actual = sock.getsockname()[1]
+        print(" * " + self.name + " running on http://" + (host if host != "0.0.0.0" else "localhost") + ":" +
+              str(actual) + "/ (Ctrl-C to stop)", file=_sys.stderr)
+        try:
+            self.serve(sock)
+        finally:
+            sock.close()
+
+    def test_client(self):
+        """Calls the app without a network: client.get("/users/1").json()"""
+        return TestClient(self)
+
+
+class TestClient:
+    def __init__(self, app):
+        self.app = app
+        self.cookies = {}
+
+    def request(self, method, path, json=nil, data=nil, headers=nil, query=nil):
+        hdrs = _http.CaseInsensitiveDict(headers or {})
+        body = []
+        if json is not nil:
+            body = _json.dumps(json).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(data, dict):
+            body = _http.urlencode(data).encode()
+            hdrs.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        elif data is not nil:
+            body = data.encode() if isinstance(data, str) else data
+        if self.cookies:
+            hdrs["Cookie"] = "; ".join([k + "=" + v for k, v in self.cookies.items()])
+        if query:
+            path += ("&" if "?" in path else "?") + _http.urlencode(query)
+        response = self.app.dispatch(Request(method, path, hdrs, body))
+        for c in response._cookies:
+            k, sep, rest = c.partition("=")
+            self.cookies[k] = rest.split(";")[0]
+        return response
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, **kwargs):
+        return self.request("POST", path, **kwargs)
+
+    def put(self, path, **kwargs):
+        return self.request("PUT", path, **kwargs)
+
+    def patch(self, path, **kwargs):
+        return self.request("PATCH", path, **kwargs)
+
+    def delete(self, path, **kwargs):
+        return self.request("DELETE", path, **kwargs)

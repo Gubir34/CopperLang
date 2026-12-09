@@ -143,7 +143,8 @@ follow their Python namesakes:
 | time | `time`, `datetime` (`date`, `time`, `datetime`, `timedelta`, `timezone`, `strftime`/`strptime`) |
 | files and system | `os` (with `os.path`, `os.environ`, `os.walk`, `os.stat`), `pathlib`, `shutil`, `glob`, `fnmatch`, `tempfile`, `sys`, `subprocess` |
 | binary data | `struct`, `crc`, `binascii`, `serial` (see Talking to boards) |
-| other | `uuid`, `logging`, `http` (a small requests-style client: `http.get(url).json()`, uses the system `curl`) |
+| network | `http` (requests-style client), `web` (Flask-style server), `socket`, `select` (see Web APIs) |
+| other | `uuid`, `logging` |
 | interfaces | `tui` (terminal UI), `gui` (native widgets), both described below |
 
 ```python
@@ -205,6 +206,53 @@ A package is a directory of `.cppr` files with a `copper.json`; `import name` lo
 installed next to them, and `copper.lock` records the exact commit of every git package,
 so a fresh `copper install` gets the same code. Git sources need `git`, archives `curl` and
 `tar` (all present on current Windows, macOS and Linux).
+
+## Web APIs: a server framework and an HTTP client
+
+`web` writes HTTP APIs in the style of Flask, on the built-in `socket` module; `http` calls
+APIs in the style of requests (through the system's `curl`, so HTTPS just works).
+
+```python
+import web
+
+app = web.App("shop")
+items = {}
+
+@app.get("/items/<int:id>")
+def get_item(req, id):
+    if id not in items:
+        web.abort(404, "no such item")
+    return items[id]                       # dicts and lists are sent as JSON
+
+@app.post("/items")
+def add_item(req):
+    item = req.json                        # also req.args, req.form, req.headers, req.cookies
+    items[len(items) + 1] = item
+    return item, 201
+
+app.run(port=8000)                         # app.test_client() calls it without a network
+```
+
+```python
+import http
+
+api = http.Session("https://api.example.com/v1", token="...", retries=3, timeout=10)
+user = api.get("/users/42").json()
+api.post("/upload", files={"photo": "cat.jpg"}, data={"title": "Cat"})
+with http.get("https://example.com/stream", stream=True) as r:   # read as it arrives
+    for event in r.iter_sse():                                     # server-sent events
+        print(event["data"])
+```
+
+* `web`: routes with `<int:id>`, `<float:x>`, `<path:rest>` parameters, `@app.before_request`,
+  `@app.after_request`, `@app.errorhandler(404)`, `app.static("/static", "public")`,
+  `app.cors()`, cookies, chunked request bodies, keep-alive, JSON errors.
+* `http`: `get`/`post`/`put`/`patch`/`delete` with `params`, `json`, `data`, `files`, `headers`,
+  `auth=(user, password)`, `token=` (Bearer), `timeout`, `retries` (429/5xx and connection
+  errors, honouring `Retry-After`), `stream=True`; `Session` keeps a base URL, headers and
+  cookies. Header values never appear on curl's command line.
+* `socket` (TCP and UDP, `create_server`, `create_connection`, timeouts, IPv6) and `select`
+  are there for other protocols; `subprocess.Popen` talks to programs while they run.
 
 ## Talking to boards: serial ports and binary data
 

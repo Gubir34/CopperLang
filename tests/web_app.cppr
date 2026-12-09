@@ -1,0 +1,83 @@
+import web, json
+app = web.App("demo")
+items = {}
+
+@app.get("/")
+def index(req):
+    return "<h1>hello</h1>"
+
+@app.get("/users/<int:id>")
+def user(req, id):
+    if id > 100:
+        web.abort(404, "no such user")
+    return {"id": id, "name": "user" + str(id), "q": req.args.get("q")}
+
+@app.post("/items")
+def create(req):
+    data = req.json
+    if not data or "name" not in data:
+        web.abort(400, "name is required")
+    items[data["name"]] = data
+    return data, 201, {"X-Created": "1"}
+
+@app.route("/items/<name>", methods=["GET", "DELETE"])
+def item(req, name):
+    if name not in items:
+        web.abort(404)
+    if req.method == "DELETE":
+        items.pop(name)
+        return nil
+    return items[name]
+
+@app.get("/files/<path:rest>")
+def files(req, rest):
+    return web.jsonify(rest=rest)
+
+@app.get("/boom")
+def boom(req):
+    return 1 / 0
+
+@app.get("/list")
+def lst(req):
+    return [1, 2, 3]
+
+@app.post("/form")
+def form(req):
+    r = web.Response("ok")
+    r.set_cookie("session", "s 1")
+    return {"form": req.form, "cookies": req.cookies}
+
+@app.errorhandler(404)
+def nf(req, e):
+    return {"oops": e.message or "not found"}, 404
+
+@app.before_request
+def auth(req):
+    if req.path.startswith("/admin") and req.headers.get("Authorization") != "Bearer secret":
+        return {"error": "unauthorized"}, 401
+
+@app.get("/admin/stats")
+def stats(req):
+    return {"items": len(items)}
+
+app.quiet = true
+c = app.test_client()
+r = c.get("/")
+print(r.status, r.headers["Content-Type"], r.text)
+r = c.get("/users/7?q=x%20y")
+print(r.status, r.json(), r.headers["content-type"])
+print(c.get("/users/700").status, c.get("/users/700").json(), c.get("/users/abc").json())
+r = c.post("/items", json={"name": "pen", "price": 2})
+print(r.status, r.json(), r.headers["X-Created"])
+print(c.post("/items", json={"x": 1}).json(), c.post("/items", data="{bad json", headers={"Content-Type": "application/json"}).json())
+print(c.get("/items/pen").json(), c.delete("/items/pen").status, c.get("/items/pen").status)
+r = c.post("/users/1")
+print(r.status, r.headers["Allow"], r.json())
+print(c.get("/files/a/b/c.txt").json(), c.get("/list").text, c.get("/list").headers["Content-Type"])
+print(c.get("/boom").status, c.get("/boom").json())
+print(c.post("/form", data={"a": "1", "b": "x y"}, headers={"Cookie": "t=9"}).json())
+print(c.get("/admin/stats").status, c.get("/admin/stats", headers={"Authorization": "Bearer secret"}).json())
+print(c.request("HEAD", "/").status, web.Response([137, 80], content_type="image/png").payload(), web.Response([1, 2]).text)
+app.cors()
+r = c.request("OPTIONS", "/items")
+print(r.status, r.headers["Access-Control-Allow-Origin"])

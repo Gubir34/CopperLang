@@ -947,4 +947,5 @@ void registerStdlib(void) {
     registerPython();
     registerBinary();
     registerSerial();
+    registerNet();
 }

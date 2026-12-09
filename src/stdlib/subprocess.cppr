@@ -95,3 +95,116 @@ def getoutput(cmd):
     return getstatusoutput(cmd)[1]
 
 which = _subprocess.which
+
+
+class _Reader:
+    """The read end of a child's stdout or stderr: read(), readline(), iteration over lines."""
+
+    def __init__(self, proc, stream, text):
+        self._p = proc
+        self._s = stream
+        self._text = text
+
+    def read(self, size=-1):
+        return self._p.read(self._s, size, self._text)
+
+    def readline(self):
+        return self._p.readline(self._s, self._text)
+
+    def readlines(self):
+        return list(self)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self._p.readline(self._s, self._text)
+        if not line:
+            raise StopIteration
+        return line
+
+    def close(self):
+        pass
+
+
+class _Writer:
+    """The child's stdin."""
+
+    def __init__(self, proc):
+        self._p = proc
+
+    def write(self, data):
+        return self._p.write(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self._p.close_stdin()
+
+
+def _mode(v):
+    if v is nil:
+        return 0
+    if v == PIPE:
+        return 1
+    if v == DEVNULL:
+        return 2
+    if v == STDOUT:
+        return 3
+    raise ValueError("stdin, stdout and stderr take PIPE, DEVNULL, STDOUT or nil")
+
+
+class Popen:
+    """A child process that keeps running while you talk to it:
+    p = Popen(["ping", "-c", "3", "host"], stdout=PIPE); for line in p.stdout: ..."""
+
+    def __init__(self, args, stdin=nil, stdout=nil, stderr=nil, shell=false, cwd=nil, env=nil, text=true,
+                 encoding=nil, universal_newlines=nil, bufsize=-1):
+        if universal_newlines is not nil:
+            text = universal_newlines
+        self.args = args
+        self._text = text
+        self._p = _subprocess.spawn(args, shell, cwd, env, _mode(stdin), _mode(stdout), _mode(stderr))
+        self.pid = self._p.pid()
+        self.returncode = nil
+        self.stdin = _Writer(self._p) if stdin == PIPE else nil
+        self.stdout = _Reader(self._p, 1, text) if stdout == PIPE else nil
+        self.stderr = _Reader(self._p, 2, text) if stderr == PIPE else nil
+
+    def poll(self):
+        if self.returncode is nil:
+            self.returncode = self._p.poll()
+        return self.returncode
+
+    def wait(self, timeout=nil):
+        code = self._p.wait(timeout)
+        if code is nil:
+            raise TimeoutExpired(self.args, timeout)
+        self.returncode = code
+        return code
+
+    def communicate(self, input=nil, timeout=nil):
+        r = self._p.communicate(input, timeout, self._text)
+        if r is nil:
+            raise TimeoutExpired(self.args, timeout)
+        self.wait()
+        return (r[0] if self.stdout is not nil else nil, r[1] if self.stderr is not nil else nil)
+
+    def terminate(self):
+        self._p.kill(false)
+
+    def kill(self):
+        self._p.kill(true)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if self.stdin is not nil:
+            self.stdin.close()
+        self.wait()
+        return false
+
+    def __repr__(self):
+        return "<Popen: returncode: " + str(self.returncode) + " args: " + repr(self.args) + ">"

@@ -1,0 +1,14 @@
+127.0.0.1 true true
+127.0.0.1 127.0.0.1 true
+['GET / HTTP/1.1', 'Host: x', ''] [98, 111, 100, 121]
+6 [45, 98, 121, 116, 101, 115] 0
+7 pong!!!
+0 1 0
+true [120]
+timeout: timed out (recv) true true
+[] []
+refused again
+hello udp 127.0.0.1 true
+nil
+<socket fd=-1 tcp closed> true 127.0.0.1 true
+gaierror true

@@ -1,7 +1,11 @@
 # http: a small HTTP client (requests style), using the curl program
 
+import base64 as _base64
 import json as _json
+import os as _os
 import subprocess as _sp
+import tempfile as _tempfile
+import time as _time
 
 class HTTPError(Exception):
     def __init__(self, message, response=nil):
@@ -119,24 +123,213 @@ def parse_qs(query):
         result.setdefault(unquote_plus(k), []).append(unquote_plus(v))
     return result
 
+class Timeout(ConnectionError):
+    """The request took longer than its timeout."""
+    pass
+
+
+class CaseInsensitiveDict:
+    """Headers: r.headers["Content-Type"] and r.headers["content-type"] are the same."""
+
+    def __init__(self, data=nil):
+        self._d = {}
+        if data:
+            for k in data:
+                self[k] = data[k]
+
+    def __setitem__(self, key, value):
+        self._d[str(key).lower()] = (key, value)
+
+    def __getitem__(self, key):
+        return self._d[str(key).lower()][1]
+
+    def __delitem__(self, key):
+        del self._d[str(key).lower()]
+
+    def __contains__(self, key):
+        return str(key).lower() in self._d
+
+    def __len__(self):
+        return len(self._d)
+
+    def __iter__(self):
+        return iter([v[0] for v in self._d.values()])
+
+    def get(self, key, default=nil):
+        v = self._d.get(str(key).lower())
+        return default if v is nil else v[1]
+
+    def keys(self):
+        return [v[0] for v in self._d.values()]
+
+    def values(self):
+        return [v[1] for v in self._d.values()]
+
+    def items(self):
+        return [(v[0], v[1]) for v in self._d.values()]
+
+    def setdefault(self, key, value):
+        if key not in self:
+            self[key] = value
+        return self[key]
+
+    def copy(self):
+        return CaseInsensitiveDict(dict(self.items()))
+
+    def __eq__(self, other):
+        return dict(self.items()) == (dict(other.items()) if isinstance(other, CaseInsensitiveDict) else other)
+
+    def __repr__(self):
+        return repr({k.lower(): v for k, v in self.items()})
+
+
 class Response:
     def __init__(self, status_code, reason, headers, text, url):
         self.status_code = status_code
         self.reason = reason
-        self.headers = headers
+        self.headers = headers if isinstance(headers, CaseInsensitiveDict) else CaseInsensitiveDict(headers)
         self.text = text
         self.content = text
         self.url = url
+        self.elapsed = 0.0
+
     @property
     def ok(self):
         return self.status_code < 400
+
     def json(self):
         return _json.loads(self.text)
+
     def raise_for_status(self):
         if self.status_code >= 400:
             raise HTTPError(str(self.status_code) + " " + self.reason + " for url: " + self.url, self)
+
+    def iter_lines(self):
+        return self.text.splitlines()
+
+    def iter_sse(self):
+        return _sse_events(self.iter_lines())
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        self.close()
+        return false
+
     def __repr__(self):
         return "<Response [" + str(self.status_code) + "]>"
+
+
+def _sse_events(lines):
+    """Server-sent events from text lines: dicts with event, data, id (data lines joined by \n)."""
+    event = {}
+    data = []
+    for line in lines:
+        if line == "":
+            if data or event:
+                event["data"] = "\n".join(data)
+                event.setdefault("event", "message")
+                yield event
+            event = {}
+            data = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, sep, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            data.append(value)
+        elif field in ("event", "id", "retry"):
+            event[field] = value
+    if data or event:
+        event["data"] = "\n".join(data)
+        event.setdefault("event", "message")
+        yield event
+
+
+class StreamResponse(Response):
+    """A response read while it arrives (stream=True): iter_lines(), iter_sse(), iter_content()."""
+
+    def __init__(self, proc, url, cleanup):
+        self._proc = proc
+        self._cleanup = cleanup
+        self._done = false
+        status, reason, headers = 0, "", CaseInsensitiveDict()
+        while true:
+            line = proc.stdout.readline()
+            if line == "":
+                break
+            line = line.rstrip("\r\n")
+            if line.startswith("HTTP/"):
+                first = line.split(" ", 2)
+                status = int(first[1]) if len(first) > 1 else 0
+                reason = first[2] if len(first) > 2 else ""
+                headers = CaseInsensitiveDict()
+                continue
+            if line == "":
+                if 100 <= status < 200 or (300 <= status < 400 and "location" in headers):
+                    continue   # an interim or redirect response: the real one follows
+                break
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip()] = v.strip()
+                if k.strip().lower() == "location":
+                    url = v.strip()
+        super().__init__(status, reason, headers, nil, url)
+        if status == 0:
+            err = proc.stderr.read().strip() if proc.stderr else ""
+            self.close()
+            raise ConnectionError(err or "the connection failed")
+
+    def iter_lines(self):
+        while true:
+            line = self._proc.stdout.readline()
+            if line == "":
+                self.close()
+                return
+            yield line.rstrip("\r\n")
+
+    def iter_content(self, chunk_size=1024):
+        while true:
+            chunk = self._proc.stdout.read(chunk_size)
+            if not chunk:
+                self.close()
+                return
+            yield chunk
+
+    def iter_sse(self):
+        return _sse_events(self.iter_lines())
+
+    @property
+    def text(self):
+        if self._text is nil:
+            self._text = self._proc.stdout.read()
+            self.close()
+        return self._text
+
+    def __setattr__(self, name, value):
+        if name in ("text", "content"):
+            object.__setattr__(self, "_text", value)
+        else:
+            object.__setattr__(self, name, value)
+
+    @property
+    def content(self):
+        return self.text
+
+    def close(self):
+        if not self._done:
+            self._done = true
+            if self._proc.poll() is nil:
+                self._proc.kill()
+            self._proc.wait()
+            self._cleanup()
+
 
 def _curl():
     exe = _sp.which("curl")
@@ -144,37 +337,158 @@ def _curl():
         raise ConnectionError("the http module needs the curl program (it comes with Windows 10+, macOS and most Linux systems)")
     return exe
 
-def request(method, url, params=nil, data=nil, json=nil, headers=nil, timeout=30, allow_redirects=true):
+
+_private = []
+
+
+def _private_dir():
+    # header files live here (not on curl's command line, where other users could read them)
+    if not _private or not _os.path.isdir(_private[0]):
+        _private.clear()
+        _private.append(_tempfile.mkdtemp(prefix="copper_http_"))
+    return _private[0]
+
+
+_counter = [0]
+
+
+def _private_file(text):
+    _counter[0] += 1
+    path = _os.path.join(_private_dir(), "h" + str(_os.getpid()) + "_" + str(_counter[0]))
+    write_file(path, text)
+    return path
+
+
+def _basic(user, password):
+    return "Basic " + _base64.b64encode(str(user) + ":" + str(password))
+
+
+def _prepare(method, url, params, data, json, headers, timeout, allow_redirects, auth, token, files, cookies,
+             verify, cookie_jar):
+    """The curl arguments, the stdin body and the temporary files of one request."""
+    method = method.upper()
     if params:
         url += ("&" if "?" in url else "?") + urlencode(params)
-    hdrs = dict(headers) if headers else {}
+    hdrs = CaseInsensitiveDict(headers) if headers else CaseInsensitiveDict()
+    if auth is not nil:
+        hdrs["Authorization"] = _basic(auth[0], auth[1]) if isinstance(auth, tuple) else str(auth)
+    if token is not nil:
+        hdrs["Authorization"] = "Bearer " + str(token)
+    if cookies:
+        hdrs["Cookie"] = "; ".join([str(k) + "=" + str(v) for k, v in cookies.items()])
     body = nil
-    if json != nil:
+    form = []
+    temps = []
+    if files:
+        for name, value in (data or {}).items() if isinstance(data, dict) else []:
+            form.extend(["--form-string", str(name) + "=" + str(value)])
+        for name, value in files.items():
+            if isinstance(value, tuple):
+                fname, content = value[0], value[1]
+                path = _private_file(content if isinstance(content, str) else str(content, "latin-1"))
+                temps.append(path)
+                form.extend(["-F", str(name) + "=@" + path + ";filename=" + str(fname)])
+            else:
+                form.extend(["-F", str(name) + "=@" + str(value)])
+    elif json is not nil:
         body = _json.dumps(json)
         hdrs.setdefault("Content-Type", "application/json")
-    elif data != nil:
+    elif data is not nil:
         if isinstance(data, dict):
             body = urlencode(data)
             hdrs.setdefault("Content-Type", "application/x-www-form-urlencoded")
         else:
-            body = str(data)
-    args = [_curl(), "-sS", "-i", "-X", method.upper(), "--max-time", str(timeout)]
+            body = data if isinstance(data, str) else str(data)
+    args = [_curl(), "-sS", "-i"]
+    if method == "HEAD":
+        args.append("-I")
+    else:
+        args.extend(["-X", method])
+    if isinstance(timeout, tuple):
+        args.extend(["--connect-timeout", str(timeout[0]), "--max-time", str(timeout[0] + timeout[1])])
+    elif timeout is not nil:
+        args.extend(["--max-time", str(timeout)])
     if allow_redirects:
         args.append("-L")
-    for k, v in hdrs.items():
-        args.extend(["-H", str(k) + ": " + str(v)])
-    if body != nil:
+    if not verify:
+        args.append("-k")
+    if cookie_jar:
+        args.extend(["-b", cookie_jar, "-c", cookie_jar])
+    if len(hdrs):
+        path = _private_file("".join([str(k) + ": " + str(v) + "\n" for k, v in hdrs.items()]))
+        temps.append(path)
+        args.extend(["-H", "@" + path])
+    args.extend(form)
+    if body is not nil:
         args.extend(["--data-binary", "@-"])
-    elif method.upper() == "HEAD":
-        args = [a for a in args if a != "-X" and a != "HEAD"] + ["-I"]
     args.append(url)
-    p = _sp.run(args, input=body, capture_output=true)
-    if p.returncode != 0:
-        raise ConnectionError(p.stderr.strip() or ("curl failed with exit status " + str(p.returncode)))
-    return _parse(p.stdout, url)
+    return args, body, temps, url
+
+
+def _remove(paths):
+    for p in paths:
+        try:
+            _os.remove(p)
+        except OSError:
+            pass
+
+
+def _curl_error(code, stderr):
+    msg = stderr.strip() or ("curl failed with exit status " + str(code))
+    return Timeout(msg) if code == 28 else ConnectionError(msg)
+
+
+def _retry_after(response, attempt, backoff):
+    if response is not nil:
+        value = response.headers.get("retry-after")
+        if value and value.isdigit():
+            return min(float(value), 60.0)
+    return backoff * (2 ** attempt)
+
+
+def request(method, url, params=nil, data=nil, json=nil, headers=nil, timeout=30, allow_redirects=true, auth=nil,
+            token=nil, files=nil, cookies=nil, verify=true, stream=false, retries=0, backoff=0.5, _cookie_jar=nil):
+    """One HTTP request. auth=(user, password) or token="..." (Bearer); files={"f": path or (name, data)};
+    retries repeat it after connection errors, 429 and 5xx; stream=true reads the body as it comes."""
+    attempt = 0
+    while true:
+        args, body, temps, final_url = _prepare(method, url, params, data, json, headers, timeout, allow_redirects,
+                                                auth, token, files, cookies, verify, _cookie_jar)
+        started = _time.monotonic()
+        if stream:
+            proc = _sp.Popen(args, stdin=_sp.PIPE if body is not nil else nil, stdout=_sp.PIPE, stderr=_sp.PIPE)
+            if body is not nil:
+                proc.stdin.write(body)
+                proc.stdin.close()
+            try:
+                r = StreamResponse(proc, final_url, lambda: _remove(temps))
+            except ConnectionError as e:
+                if attempt < retries:
+                    _time.sleep(_retry_after(nil, attempt, backoff))
+                    attempt += 1
+                    continue
+                raise e
+        else:
+            p = _sp.run(args, input=body, capture_output=true)
+            _remove(temps)
+            if p.returncode != 0:
+                if attempt < retries:
+                    _time.sleep(_retry_after(nil, attempt, backoff))
+                    attempt += 1
+                    continue
+                raise _curl_error(p.returncode, p.stderr)
+            r = _parse(p.stdout, final_url)
+        r.elapsed = _time.monotonic() - started
+        if attempt < retries and (r.status_code == 429 or r.status_code >= 500):
+            r.close()
+            _time.sleep(_retry_after(r, attempt, backoff))
+            attempt += 1
+            continue
+        return r
+
 
 def _parse(out, url):
-    status, reason, headers = 0, "", {}
+    status, reason, headers = 0, "", CaseInsensitiveDict()
     rest = out
     while rest.startswith("HTTP/"):
         sep = rest.find("\r\n\r\n")
@@ -191,38 +505,119 @@ def _parse(out, url):
         first = lines[0].split(" ", 2)
         status = int(first[1]) if len(first) > 1 else 0
         reason = first[2] if len(first) > 2 else ""
-        headers = {}
+        headers = CaseInsensitiveDict()
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+                headers[k.strip()] = v.strip()
                 if k.strip().lower() == "location":
                     url = v.strip()
         if not ((100 <= status < 200 or 300 <= status < 400) and rest.startswith("HTTP/")):
             break
     return Response(status, reason, headers, rest, url)
 
+
 def get(url, **kwargs):
     return request("GET", url, **kwargs)
+
 
 def post(url, **kwargs):
     return request("POST", url, **kwargs)
 
+
 def put(url, **kwargs):
     return request("PUT", url, **kwargs)
+
 
 def patch(url, **kwargs):
     return request("PATCH", url, **kwargs)
 
+
 def delete(url, **kwargs):
     return request("DELETE", url, **kwargs)
+
 
 def head(url, **kwargs):
     return request("HEAD", url, **kwargs)
 
-def download(url, path, timeout=300):
+
+def download(url, path, timeout=300, headers=nil, token=nil):
     """saves the body of url to path"""
-    p = _sp.run([_curl(), "-sS", "-L", "--fail", "--max-time", str(timeout), "-o", str(path), url], capture_output=true)
+    args = [_curl(), "-sS", "-L", "--fail", "--max-time", str(timeout), "-o", str(path)]
+    temps = []
+    hdrs = dict(headers) if headers else {}
+    if token is not nil:
+        hdrs["Authorization"] = "Bearer " + str(token)
+    if hdrs:
+        temps.append(_private_file("".join([str(k) + ": " + str(v) + "\n" for k, v in hdrs.items()])))
+        args.extend(["-H", "@" + temps[0]])
+    p = _sp.run(args + [url], capture_output=true)
+    _remove(temps)
     if p.returncode != 0:
-        raise ConnectionError(p.stderr.strip() or ("download failed: " + url))
+        raise _curl_error(p.returncode, p.stderr or ("download failed: " + url))
     return str(path)
+
+
+class Session:
+    """Settings shared by many requests: a base URL, headers, auth, cookies, timeout, retries.
+    api = http.Session("https://api.example.com/v1", token="..."); api.get("/users").json()"""
+
+    def __init__(self, base_url=nil, headers=nil, auth=nil, token=nil, timeout=30, retries=0, backoff=0.5, verify=true):
+        self.base_url = base_url
+        self.headers = CaseInsensitiveDict(headers) if headers else CaseInsensitiveDict()
+        self.auth = auth
+        self.token = token
+        self.timeout = timeout
+        self.retries = retries
+        self.backoff = backoff
+        self.verify = verify
+        self._jar = nil
+
+    def _url(self, url):
+        if self.base_url and not ("://" in url):
+            return self.base_url.rstrip("/") + "/" + url.lstrip("/")
+        return url
+
+    def request(self, method, url, **kwargs):
+        if self._jar is nil:
+            self._jar = _os.path.join(_private_dir(), "cookies" + str(id(self)))
+        hdrs = self.headers.copy()
+        for k, v in (kwargs.pop("headers", nil) or {}).items():
+            hdrs[k] = v
+        kwargs.setdefault("auth", self.auth)
+        kwargs.setdefault("token", self.token)
+        kwargs.setdefault("timeout", self.timeout)
+        kwargs.setdefault("retries", self.retries)
+        kwargs.setdefault("backoff", self.backoff)
+        kwargs.setdefault("verify", self.verify)
+        return request(method, self._url(url), headers=dict(hdrs.items()), _cookie_jar=self._jar, **kwargs)
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def put(self, url, **kwargs):
+        return self.request("PUT", url, **kwargs)
+
+    def patch(self, url, **kwargs):
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url, **kwargs):
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url, **kwargs):
+        return self.request("HEAD", url, **kwargs)
+
+    def close(self):
+        if self._jar is not nil:
+            _remove([self._jar])
+            self._jar = nil
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        self.close()
+        return false

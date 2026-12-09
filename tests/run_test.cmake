@@ -18,6 +18,8 @@ else()
   set(command ${COPPER} ${TEST})
 endif()
 
+# tests that start a second CopperLang process (a server) find copper here
+set(ENV{COPPER_EXE} ${COPPER})
 execute_process(COMMAND ${command}
                 WORKING_DIRECTORY ${dir}
                 OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE code)

@@ -287,6 +287,13 @@ NATIVE(f_next) {
 void initFileIO(void) {
     Table* b = &vm.builtins;
     defineValue(b, "OSError", OBJ_VAL(vm.ioError));
+    /* the OSError family the socket module raises, as in Python */
+    ObjClass* connectionError = defineNativeClass(b, "ConnectionError", vm.ioError);
+    defineNativeClass(b, "ConnectionRefusedError", connectionError);
+    defineNativeClass(b, "ConnectionResetError", connectionError);
+    defineNativeClass(b, "ConnectionAbortedError", connectionError);
+    defineNativeClass(b, "BrokenPipeError", connectionError);
+    defineNativeClass(b, "TimeoutError", vm.ioError);
     fileNotFoundError = defineNativeClass(b, "FileNotFoundError", vm.ioError);
     permissionError = defineNativeClass(b, "PermissionError", vm.ioError);
     fileExistsError = defineNativeClass(b, "FileExistsError", vm.ioError);

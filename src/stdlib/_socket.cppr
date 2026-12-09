@@ -1,0 +1,31 @@
+# the parts of socket written in CopperLang (run inside the socket module)
+import sys as _sys
+
+
+def create_connection(address, timeout=nil):
+    """A connected TCP socket: tries each address the host resolves to."""
+    host, port = address
+    last = nil
+    for family, type, proto, name, addr in getaddrinfo(host, port, AF_UNSPEC, SOCK_STREAM):
+        s = socket(family, SOCK_STREAM)
+        if timeout is not nil:
+            s.settimeout(timeout)
+        try:
+            s.connect((addr[0], port))
+            return s
+        except OSError as e:
+            last = e
+            s.close()
+    if last is not nil:
+        raise last
+    raise OSError("cannot resolve " + str(host))
+
+
+def create_server(address, family=AF_INET, backlog=128):
+    """A listening TCP socket bound to (host, port); port 0 picks a free one."""
+    s = socket(family, SOCK_STREAM)
+    if _sys.platform != "win32":
+        s.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)   # Windows' SO_REUSEADDR would let others steal the port
+    s.bind(address)
+    s.listen(backlog)
+    return s

@@ -464,11 +464,540 @@ NATIVE(sp_which) {
     RETURN(NIL_VAL);
 }
 
+/* ------------------------------------------------------------------ */
+/* _subprocess.spawn: a running child with pipes (Popen)                */
+/* ------------------------------------------------------------------ */
+
+enum { STREAM_INHERIT, STREAM_PIPE, STREAM_DEVNULL, STREAM_STDOUT };
+
+static ObjClass* processClass;
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE process;
+    HANDLE pipes[3];   /* parent ends: stdin (write), stdout, stderr (read); NULL when not piped */
+    DWORD pid;
+#else
+    pid_t pid;
+    int pipes[3];      /* -1 when not piped */
+#endif
+    bool exited;
+    int code;
+    StrBuf buf[3];     /* read ahead of readline, for stdout and stderr */
+    bool eof[3];
+} Proc;
+
+static void procClosePipe(Proc* p, int i) {
+#ifdef _WIN32
+    if (p->pipes[i]) { CloseHandle(p->pipes[i]); p->pipes[i] = NULL; }
+#else
+    if (p->pipes[i] >= 0) { close(p->pipes[i]); p->pipes[i] = -1; }
+#endif
+}
+
+static void procFree(void* ptr) {
+    Proc* p = (Proc*)ptr;
+    for (int i = 0; i < 3; i++) {
+        procClosePipe(p, i);
+        sb_free(&p->buf[i]);
+    }
+#ifdef _WIN32
+    if (p->process) CloseHandle(p->process);
+#else
+    if (!p->exited) waitpid(p->pid, NULL, WNOHANG);   /* reap if it is already done */
+#endif
+    free(p);
+}
+
+static Proc* getProc(Value v) {
+    if (!IS_INSTANCE(v) || AS_INSTANCE(v)->klass != processClass || !AS_INSTANCE(v)->foreign) {
+        vm_raise(vm.typeError, "expected a process");
+        return NULL;
+    }
+    return (Proc*)AS_INSTANCE(v)->foreign;
+}
+
+/* records the exit status if the child has ended (blocking: waits for it) */
+static void procReap(Proc* p, bool block) {
+    if (p->exited) return;
+#ifdef _WIN32
+    if (WaitForSingleObject(p->process, block ? INFINITE : 0) == WAIT_OBJECT_0) {
+        DWORD c = 0;
+        GetExitCodeProcess(p->process, &c);
+        p->code = (int)c;
+        p->exited = true;
+    }
+#else
+    int status;
+    pid_t r;
+    do {
+        r = waitpid(p->pid, &status, block ? 0 : WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == p->pid) {
+        p->code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? -WTERMSIG(status) : -1;
+        p->exited = true;
+    }
+#endif
+}
+
+/* reads one chunk from pipe i into its buffer; false at end of stream */
+static bool procFill(Proc* p, int i) {
+    if (p->eof[i]) return false;
+    char chunk[8192];
+#ifdef _WIN32
+    if (!p->pipes[i]) { p->eof[i] = true; return false; }
+    DWORD got = 0;
+    if (!ReadFile(p->pipes[i], chunk, sizeof chunk, &got, NULL) || got == 0) {
+        p->eof[i] = true;
+        return false;
+    }
+    sb_append(&p->buf[i], chunk, (int)got);
+#else
+    if (p->pipes[i] < 0) { p->eof[i] = true; return false; }
+    ssize_t got;
+    do {
+        got = read(p->pipes[i], chunk, sizeof chunk);
+    } while (got < 0 && errno == EINTR);
+    if (got <= 0) {
+        p->eof[i] = true;
+        return false;
+    }
+    sb_append(&p->buf[i], chunk, (int)got);
+#endif
+    return true;
+}
+
+/* n bytes of buffer i as a value: text (\r\n read as \n) or a list of byte ints */
+static Value procTake(Proc* p, int i, int n, bool text) {
+    StrBuf* b = &p->buf[i];
+    Value v;
+    if (text) {
+        StrBuf t;
+        sb_init(&t);
+        for (int k = 0; k < n; k++) {
+            if (b->data[k] == '\r' && k + 1 < n && b->data[k + 1] == '\n') continue;
+            sb_putc(&t, b->data[k]);
+        }
+        v = OBJ_VAL(copyString(t.data ? t.data : "", t.length));
+        sb_free(&t);
+    } else {
+        ObjList* l = newList();
+        vm_pushRoot(OBJ_VAL(l));
+        for (int k = 0; k < n; k++) listAppend(l, INT_VAL((unsigned char)b->data[k]));
+        vm_popRoot();
+        v = OBJ_VAL(l);
+    }
+    if (b->length > n) memmove(b->data, b->data + n, (size_t)(b->length - n));
+    b->length -= n;
+    return v;
+}
+
+static int streamArg(Value v) {
+    int i = IS_INT(v) ? (int)AS_INT(v) : 1;
+    return i == 2 ? 2 : 1;
+}
+
+/* spawn(args, shell, cwd, env, stdin, stdout, stderr) -> process (modes: 0 inherit, 1 pipe, 2 devnull, 3 stdout) */
+NATIVE(sp_spawn) {
+    UNUSED;
+    Value cmd = args[0];
+    bool shell = !isFalsey(args[1]);
+    const char* cwd = IS_STRING(args[2]) ? AS_CSTRING(args[2]) : NULL;
+    Value env = args[3];
+    int modes[3];
+    for (int i = 0; i < 3; i++) modes[i] = IS_INT(args[4 + i]) ? (int)AS_INT(args[4 + i]) : STREAM_INHERIT;
+    Argv a;
+    if (!buildArgv(cmd, shell && IS_STRING(cmd), &a)) return false;
+    Proc* p = (Proc*)calloc(1, sizeof(Proc));
+    for (int i = 0; i < 3; i++) sb_init(&p->buf[i]);
+#ifdef _WIN32
+    StrBuf cl;
+    sb_init(&cl);
+    for (int i = 0; i < a.argc; i++) {
+        if (i) sb_putc(&cl, ' ');
+        if (shell && IS_STRING(cmd) && i == a.argc - 1) sb_puts(&cl, a.argv[i]);
+        else quoteArg(&cl, a.argv[i]);
+    }
+    char* envBlock = NULL;
+    if (IS_DICT(env)) {
+        StrBuf eb;
+        sb_init(&eb);
+        Table* t = &AS_DICT(env)->table;
+        for (int i = 0; i < t->entryCount; i++) {
+            if (!t->entries[i].live) continue;
+            ObjString* k = vm_toString(t->entries[i].key);
+            ObjString* v = k ? vm_toString(t->entries[i].value) : NULL;
+            if (!v) { sb_free(&eb); sb_free(&cl); freeArgv(&a); free(p); return false; }
+            sb_append(&eb, k->chars, k->length);
+            sb_putc(&eb, '=');
+            sb_append(&eb, v->chars, v->length);
+            sb_putc(&eb, '\0');
+        }
+        sb_putc(&eb, '\0');
+        envBlock = eb.data;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE child[3] = {GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE)};
+    HANDLE toClose[3] = {NULL, NULL, NULL};
+    for (int i = 0; i < 3; i++) {
+        if (modes[i] == STREAM_PIPE) {
+            HANDLE r, w;
+            CreatePipe(&r, &w, &sa, 0);
+            HANDLE mine = i == 0 ? w : r, theirs = i == 0 ? r : w;
+            SetHandleInformation(mine, HANDLE_FLAG_INHERIT, 0);
+            p->pipes[i] = mine;
+            child[i] = toClose[i] = theirs;
+        } else if (modes[i] == STREAM_DEVNULL) {
+            child[i] = toClose[i] = CreateFileA("NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                &sa, OPEN_EXISTING, 0, NULL);
+        }
+    }
+    if (modes[2] == STREAM_STDOUT) child[2] = child[1];
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = child[0];
+    si.hStdOutput = child[1];
+    si.hStdError = child[2];
+    PROCESS_INFORMATION pi;
+    fflush(stdout);
+    BOOL ok = CreateProcessA(NULL, cl.data, NULL, NULL, TRUE, 0, envBlock, cwd, &si, &pi);
+    DWORD launchError = GetLastError();
+    for (int i = 0; i < 3; i++) if (toClose[i]) CloseHandle(toClose[i]);
+    sb_free(&cl);
+    free(envBlock);
+    if (!ok) {
+        char name[512];
+        snprintf(name, sizeof name, "%s", a.argv[shell && IS_STRING(cmd) ? a.argc - 1 : 0]);
+        freeArgv(&a);
+        for (int i = 0; i < 3; i++) procClosePipe(p, i);
+        free(p);
+        return vm_raise(vm.ioError, "[WinError %lu] cannot start '%s'", (unsigned long)launchError, name);
+    }
+    CloseHandle(pi.hThread);
+    p->process = pi.hProcess;
+    p->pid = pi.dwProcessId;
+#else
+    char** envp = NULL;
+    int nenv = 0;
+    if (IS_DICT(env)) {
+        Table* t = &AS_DICT(env)->table;
+        envp = (char**)malloc(sizeof(char*) * (size_t)(t->count + 1));
+        for (int i = 0; i < t->entryCount; i++) {
+            if (!t->entries[i].live) continue;
+            ObjString* k = vm_toString(t->entries[i].key);
+            ObjString* v = k ? vm_toString(t->entries[i].value) : NULL;
+            if (!v) {
+                for (int j = 0; j < nenv; j++) free(envp[j]);
+                free(envp);
+                freeArgv(&a);
+                free(p);
+                return false;
+            }
+            char* e = (char*)malloc((size_t)(k->length + v->length + 2));
+            memcpy(e, k->chars, (size_t)k->length);
+            e[k->length] = '=';
+            memcpy(e + k->length + 1, v->chars, (size_t)v->length + 1);
+            envp[nenv++] = e;
+        }
+        envp[nenv] = NULL;
+    }
+    if (shell && !IS_STRING(cmd)) {
+        char** nv = (char**)malloc(sizeof(char*) * (size_t)(a.argc + 3));
+        nv[0] = dupStr("/bin/sh", 7);
+        nv[1] = dupStr("-c", 2);
+        for (int i = 0; i <= a.argc; i++) nv[i + 2] = a.argv[i];
+        free(a.argv);
+        a.argv = nv;
+        a.argc += 2;
+    }
+    int fds[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}}, execPipe[2];
+    for (int i = 0; i < 3; i++)
+        if (modes[i] == STREAM_PIPE && pipe(fds[i]) != 0) return raiseOs("pipe", NULL);
+    if (pipe(execPipe) != 0) return raiseOs("pipe", NULL);
+    fcntl(execPipe[1], F_SETFD, FD_CLOEXEC);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return raiseOs("fork", NULL);
+    if (pid == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (modes[i] == STREAM_PIPE) dup2(i == 0 ? fds[i][0] : fds[i][1], i);
+            else if (modes[i] == STREAM_DEVNULL) {
+                int nul = open("/dev/null", i == 0 ? O_RDONLY : O_WRONLY);
+                if (nul >= 0) { dup2(nul, i); close(nul); }
+            }
+        }
+        if (modes[2] == STREAM_STDOUT) dup2(1, 2);
+        for (int i = 0; i < 3; i++) { if (fds[i][0] > 2) close(fds[i][0]); if (fds[i][1] > 2) close(fds[i][1]); }
+        close(execPipe[0]);
+        signal(SIGPIPE, SIG_DFL);
+        if (cwd && chdir(cwd) != 0) {
+            int e = errno;
+            if (write(execPipe[1], &e, sizeof e) < 0) {}
+            _exit(127);
+        }
+        if (envp) environ = envp;
+        execvp(a.argv[0], a.argv);
+        int e = errno;
+        if (write(execPipe[1], &e, sizeof e) < 0) {}
+        _exit(127);
+    }
+    close(execPipe[1]);
+    int childErr = 0;
+    ssize_t got = read(execPipe[0], &childErr, sizeof childErr);
+    close(execPipe[0]);
+    for (int i = 0; i < 3; i++) {
+        p->pipes[i] = -1;
+        if (modes[i] != STREAM_PIPE) continue;
+        close(i == 0 ? fds[i][0] : fds[i][1]);
+        p->pipes[i] = i == 0 ? fds[i][1] : fds[i][0];
+        fcntl(p->pipes[i], F_SETFD, FD_CLOEXEC);   /* later children must not hold it open */
+    }
+    if (envp) {
+        for (int j = 0; j < nenv; j++) free(envp[j]);
+        free(envp);
+    }
+    p->pid = pid;
+    if (got == (ssize_t)sizeof childErr) {
+        char name[512];
+        snprintf(name, sizeof name, "%s", a.argv[shell ? a.argc - 1 : 0]);
+        freeArgv(&a);
+        waitpid(pid, NULL, 0);
+        for (int i = 0; i < 3; i++) procClosePipe(p, i);
+        free(p);
+        return vm_raise(vm.ioError, "[Errno %d] %s: '%s'", childErr, strerror(childErr), name);
+    }
+#endif
+    freeArgv(&a);
+    ObjInstance* in = newInstance(processClass);
+    in->foreign = p;
+    in->foreignFree = procFree;
+    RETURN(OBJ_VAL(in));
+}
+
+/* read(stream, n=-1, text=true): n bytes (all, until the stream ends, when n < 0) */
+NATIVE(pr_read) {
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    int i = streamArg(args[1]);
+    int64_t n = argc > 2 && IS_INT(args[2]) ? AS_INT(args[2]) : -1;
+    bool text = argc <= 3 || !isFalsey(args[3]);
+    while ((n < 0 || p->buf[i].length < n) && procFill(p, i)) {}
+    int take = n < 0 || p->buf[i].length < n ? p->buf[i].length : (int)n;
+    RETURN(procTake(p, i, take, text));
+}
+
+/* readline(stream, text=true): up to and including the next newline; "" at the end */
+NATIVE(pr_readline) {
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    int i = streamArg(args[1]);
+    bool text = argc <= 2 || !isFalsey(args[2]);
+    int scanned = 0;
+    for (;;) {
+        StrBuf* b = &p->buf[i];
+        for (int k = scanned; k < b->length; k++)
+            if (b->data[k] == '\n') RETURN(procTake(p, i, k + 1, text));
+        scanned = b->length;
+        if (!procFill(p, i)) RETURN(procTake(p, i, p->buf[i].length, text));
+    }
+}
+
+/* write(data) -> bytes written to the child's stdin */
+NATIVE(pr_write) {
+    UNUSED;
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    unsigned char* data;
+    int len;
+    if (!toByteBuffer(args[1], "write()", &data, &len)) return false;
+    int done = 0;
+#ifdef _WIN32
+    if (!p->pipes[0]) { free(data); return vm_raise(vm.ioError, "stdin is not a pipe"); }
+    while (done < len) {
+        DWORD w = 0;
+        if (!WriteFile(p->pipes[0], data + done, (DWORD)(len - done), &w, NULL)) break;
+        done += (int)w;
+    }
+#else
+    if (p->pipes[0] < 0) { free(data); return vm_raise(vm.ioError, "stdin is not a pipe"); }
+    signal(SIGPIPE, SIG_IGN);
+    while (done < len) {
+        ssize_t w = write(p->pipes[0], data + done, (size_t)(len - done));
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        done += (int)w;
+    }
+#endif
+    free(data);
+    if (done < len) return vm_raise(vm.ioError, "[Errno 32] Broken pipe (the process stopped reading)");
+    RETURN(INT_VAL(done));
+}
+
+NATIVE(pr_close_stdin) {
+    UNUSED;
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    procClosePipe(p, 0);
+    RETURN(NIL_VAL);
+}
+
+NATIVE(pr_poll) {
+    UNUSED;
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    procReap(p, false);
+    RETURN(p->exited ? INT_VAL(p->code) : NIL_VAL);
+}
+
+/* wait(timeout=nil) -> exit code, or nil when the timeout ran out */
+NATIVE(pr_wait) {
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    double timeout = argc > 1 && IS_NUMBER(args[1]) ? AS_NUMBER(args[1]) : -1;
+    if (timeout < 0) {
+        procReap(p, true);
+        RETURN(INT_VAL(p->code));
+    }
+    double deadline = platform_clock() + timeout;
+    for (;;) {
+        procReap(p, false);
+        if (p->exited) RETURN(INT_VAL(p->code));
+        if (platform_clock() >= deadline) RETURN(NIL_VAL);
+        platform_sleep(0.005);
+    }
+}
+
+/* communicate(input, timeout, text) -> (stdout, stderr), or nil after the timeout: feeds
+   stdin and drains both pipes together, so a chatty child cannot block on a full pipe */
+NATIVE(pr_communicate) {
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    unsigned char* input = NULL;
+    int inputLen = 0;
+    if (argc > 1 && !IS_NIL(args[1]) && !toByteBuffer(args[1], "communicate()", &input, &inputLen)) return false;
+    double timeout = argc > 2 && IS_NUMBER(args[2]) ? AS_NUMBER(args[2]) : -1;
+    bool text = argc <= 3 || !isFalsey(args[3]);
+    double deadline = timeout >= 0 ? platform_clock() + timeout : 0;
+    int written = 0;
+#ifdef _WIN32
+    if (p->pipes[0]) {
+        while (written < inputLen) {
+            DWORD w = 0;
+            if (!WriteFile(p->pipes[0], input + written, (DWORD)(inputLen - written), &w, NULL)) break;
+            written += (int)w;
+        }
+        procClosePipe(p, 0);
+    }
+    for (;;) {
+        bool any = false, open = false;
+        for (int i = 1; i <= 2; i++) {
+            if (!p->pipes[i] || p->eof[i]) continue;
+            open = true;
+            DWORD avail = 0;
+            if (!PeekNamedPipe(p->pipes[i], NULL, 0, NULL, &avail, NULL)) {
+                p->eof[i] = true;
+                continue;
+            }
+            if (avail > 0) {
+                procFill(p, i);
+                any = true;
+            }
+        }
+        if (!open) break;
+        if (timeout >= 0 && platform_clock() > deadline) { free(input); RETURN(NIL_VAL); }
+        if (!any) Sleep(1);
+    }
+#else
+    if (p->pipes[0] >= 0 && inputLen == 0) procClosePipe(p, 0);
+    if (p->pipes[0] >= 0) {
+        signal(SIGPIPE, SIG_IGN);
+        fcntl(p->pipes[0], F_SETFL, O_NONBLOCK);
+    }
+    for (;;) {
+        struct pollfd fds[3];
+        int idx[3], nf = 0;
+        if (p->pipes[0] >= 0) { fds[nf].fd = p->pipes[0]; fds[nf].events = POLLOUT; idx[nf++] = 0; }
+        for (int i = 1; i <= 2; i++)
+            if (p->pipes[i] >= 0 && !p->eof[i]) { fds[nf].fd = p->pipes[i]; fds[nf].events = POLLIN; idx[nf++] = i; }
+        if (nf == 0) break;
+        int wait = -1;
+        if (timeout >= 0) {
+            double left = deadline - platform_clock();
+            if (left <= 0) { free(input); RETURN(NIL_VAL); }
+            wait = (int)(left * 1000) + 1;
+        }
+        int r = poll(fds, (nfds_t)nf, wait);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) continue;
+        for (int k = 0; k < nf; k++) {
+            if (!fds[k].revents) continue;
+            int i = idx[k];
+            if (i == 0) {
+                ssize_t w = write(p->pipes[0], input + written, (size_t)(inputLen - written));
+                if (w > 0) written += (int)w;
+                if (w < 0 && errno != EAGAIN) written = inputLen;
+                if (written >= inputLen) procClosePipe(p, 0);
+            } else {
+                procFill(p, i);
+            }
+        }
+    }
+#endif
+    free(input);
+    Value items[2];
+    items[0] = procTake(p, 1, p->buf[1].length, text);
+    vm_pushRoot(items[0]);
+    items[1] = procTake(p, 2, p->buf[2].length, text);
+    vm_pushRoot(items[1]);
+    ObjTuple* t = newTuple(2, items);
+    vm_popRoot();
+    vm_popRoot();
+    RETURN(OBJ_VAL(t));
+}
+
+/* kill(force=false): SIGTERM (SIGKILL when forced); TerminateProcess on Windows */
+NATIVE(pr_kill) {
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    procReap(p, false);
+    if (p->exited) RETURN(NIL_VAL);
+#ifdef _WIN32
+    (void)argc;
+    TerminateProcess(p->process, 1);
+#else
+    kill(p->pid, argc > 1 && !isFalsey(args[1]) ? SIGKILL : SIGTERM);
+#endif
+    RETURN(NIL_VAL);
+}
+
+NATIVE(pr_pid) {
+    UNUSED;
+    Proc* p = getProc(args[0]);
+    if (!p) return false;
+    RETURN(INT_VAL((int64_t)p->pid));
+}
+
 static ObjModule* initSubprocessCore(void) {
     ObjModule* m = makeModule("_subprocess");
     vm_push(OBJ_VAL(m));
     defineNative(&m->globals, "run", sp_run, 1, 7);
     defineNative(&m->globals, "which", sp_which, 1, 1);
+    defineNative(&m->globals, "spawn", sp_spawn, 7, 7);
+    processClass = defineNativeClass(&m->globals, "Process", NULL);
+    vm_addObjRoot((Obj**)&processClass);
+    Table* pm = &processClass->methods;
+    defineNative(pm, "read", pr_read, 2, 4);
+    defineNative(pm, "readline", pr_readline, 2, 3);
+    defineNative(pm, "write", pr_write, 2, 2);
+    defineNative(pm, "close_stdin", pr_close_stdin, 1, 1);
+    defineNative(pm, "poll", pr_poll, 1, 1);
+    defineNative(pm, "wait", pr_wait, 1, 2);
+    defineNative(pm, "communicate", pr_communicate, 1, 4);
+    defineNative(pm, "kill", pr_kill, 1, 2);
+    defineNative(pm, "pid", pr_pid, 1, 1);
     vm_pop();
     return m;
 }

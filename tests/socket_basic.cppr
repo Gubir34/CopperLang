@@ -1,0 +1,44 @@
+import socket, select, struct
+srv = socket.create_server(("127.0.0.1", 0))
+host, port = srv.getsockname()
+print(host, port > 0, repr(srv).startswith("<socket fd="))
+cli = socket.create_connection(("127.0.0.1", port), timeout=2)
+conn, addr = srv.accept()
+print(addr[0], conn.getpeername()[0], cli.getpeername() == (host, port))
+cli.sendall("GET / HTTP/1.1\r\nHost: x\r\n\r\nbody-bytes")
+print(str(conn.recv_until("\r\n\r\n"), "latin-1").splitlines(), conn.recv_exact(4))
+print(conn.buffered(), conn.recv(100), conn.buffered())
+conn.sendall(struct.pack(">I", 7) + "pong!!!".encode())
+n = struct.unpack(">I", cli.recv_exact(4))[0]
+print(n, str(cli.recv_exact(n), "utf-8"))
+r, w, x = select.select([conn, cli], [cli], [], 0.1)
+print(len(r), len(w), len(x))
+cli.sendall("x")
+r, w, x = select.select([conn], [], [], 1)
+print(r == [conn], conn.recv(10))
+conn.settimeout(0.2)
+try:
+    conn.recv(10)
+except socket.timeout as e:
+    print("timeout:", e, isinstance(e, TimeoutError), isinstance(e, OSError))
+cli.close()
+print(conn.recv(10), conn.recv_until("\n"))
+conn.close()
+srv.close()
+try:
+    socket.create_connection(("127.0.0.1", port), timeout=2)
+except ConnectionRefusedError:
+    print("refused again")
+u1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u1.bind(("127.0.0.1", 0))
+u2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u2.sendto("hello udp", u1.getsockname())
+data, frm = u1.recvfrom(100)
+print(str(data, "utf-8"), frm[0], u1.fileno() > 0)
+with socket.socket() as s3:
+    print(s3.gettimeout())
+print(repr(s3), socket.gethostname() != "", socket.gethostbyname("localhost"), len(socket.getaddrinfo("localhost", 80)) > 0)
+try:
+    socket.getaddrinfo("no-such-host.invalid", 80)
+except socket.gaierror as e:
+    print("gaierror", isinstance(e, OSError))

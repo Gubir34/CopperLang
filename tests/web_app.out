@@ -1,0 +1,15 @@
+200 text/html; charset=utf-8 <h1>hello</h1>
+200 {'id': 7, 'name': 'user7', 'q': 'x y'} application/json
+404 {'oops': 'no such user'} {'oops': 'not found'}
+201 {'name': 'pen', 'price': 2} 1
+{'error': 'Bad Request', 'status': 400, 'message': 'name is required'} {'error': 'Bad Request', 'status': 400, 'message': 'malformed JSON body'}
+{'name': 'pen', 'price': 2} 204 404
+405 GET, HEAD {'error': 'Method Not Allowed', 'status': 405}
+{'rest': 'a/b/c.txt'} [1, 2, 3] application/json
+500 {'error': 'Internal Server Error', 'status': 500}
+{'form': {'a': '1', 'b': 'x y'}, 'cookies': {'t': '9'}}
+401 {'items': 0}
+200 [137, 80] [1, 2]
+204 *
+error in GET /boom: ZeroDivisionError: division by zero
+error in GET /boom: ZeroDivisionError: division by zero

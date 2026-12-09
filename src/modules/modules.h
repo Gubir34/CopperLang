@@ -16,6 +16,7 @@ void registerFfi(void);      /* ffi */
 void registerPython(void);   /* python */
 void registerBinary(void);   /* struct, binascii, crc */
 void registerSerial(void);   /* serial */
+void registerNet(void);      /* socket, select */
 #include "../object.h"
 void systemExtendOs(ObjModule* os);   /* os.path, getcwd, environ ... (system.c) */
 void registerTui(void);      /* tui */

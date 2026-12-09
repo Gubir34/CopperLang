@@ -1,0 +1,104 @@
+import os, sys, subprocess, tempfile, http, json, time, socket, shutil
+
+SERVER = """
+import web, socket, time, sys
+app = web.App("test")
+hits = [0]
+
+@app.get("/hello")
+def hello(req):
+    return {"hello": req.args.get("name", "world")}
+
+@app.post("/echo")
+def echo(req):
+    return {"body": req.body, "json": req.json, "type": req.content_type, "auth": req.headers.get("authorization")}
+
+@app.get("/flaky")
+def flaky(req):
+    hits[0] += 1
+    if hits[0] <= 2:
+        return {"try": hits[0]}, 503
+    return {"try": hits[0]}
+
+@app.get("/setcookie")
+def setcookie(req):
+    r = web.Response("set")
+    r.set_cookie("session", "abc123")
+    return r
+
+@app.get("/getcookie")
+def getcookie(req):
+    return req.cookies
+
+@app.post("/upload")
+def upload(req):
+    return {"multipart": req.content_type.startswith("multipart/form-data"), "has_file": "hello file" in req.body,
+            "has_field": "field-value" in req.body}
+
+@app.get("/events")
+def events(req):
+    return web.Response("data: one\\n\\nevent: done\\ndata: two\\ndata: lines\\n\\n", content_type="text/event-stream")
+
+@app.get("/slow")
+def slow(req):
+    time.sleep(1.5)
+    return "late"
+
+sock = socket.create_server(("127.0.0.1", 0))
+print(sock.getsockname()[1], flush=true)
+app.quiet = true
+app.serve(sock)
+"""
+
+exe = os.environ.get("COPPER_EXE") or sys.executable
+work = tempfile.mkdtemp(prefix="copper_web_")
+script = os.path.join(work, "server.cppr")
+write_file(script, SERVER)
+server = subprocess.Popen([exe, script], stdout=subprocess.PIPE)
+try:
+    port = int(server.stdout.readline())
+    base = "http://127.0.0.1:" + str(port)
+    r = http.get(base + "/hello", params={"name": "ali"})
+    print(r.status_code, r.ok, r.json(), r.headers["Content-Type"], r.headers["content-length"])
+    r = http.post(base + "/echo", json={"a": [1, 2]}, token="T0K3N")
+    print(r.json())
+    print(http.post(base + "/echo", data={"k": "v w"}, auth=("user", "pass")).json())
+    print(http.get(base + "/nope").status_code, http.get(base + "/nope").json())
+    r = http.get(base + "/flaky", retries=3, backoff=0.01)
+    print(r.status_code, r.json())
+    with http.Session(base, headers={"X-App": "copper"}) as s:
+        print(s.get("/setcookie").text, s.get("/getcookie").json(), s.post("/echo", json=1).json()["json"])
+    r = http.post(base + "/upload", files={"doc": ("a.txt", "hello file")}, data={"field": "field-value"})
+    print(r.json())
+    with http.get(base + "/events", stream=true) as ev:
+        print(ev.status_code, [(e["event"], e["data"]) for e in ev.iter_sse()])
+    with http.get(base + "/hello", stream=true) as st:
+        print(list(st.iter_lines()))
+
+    # raw sockets: keep-alive, chunked bodies, bad requests
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall("GET /hello?name=a HTTP/1.1\r\nHost: x\r\n\r\n")
+    head = str(c.recv_until("\r\n\r\n"), "latin-1")
+    n = int(head.split("Content-Length: ")[1].split("\r\n")[0])
+    print(head.split("\r\n")[0], "keep-alive" in head, str(c.recv_exact(n), "utf-8"))
+    c.sendall("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    reply = str(c.recv_until("\r\n\r\n") + c.recv(4096), "utf-8")
+    print(reply.split("\r\n")[0], json.loads(reply.split("\r\n\r\n", 1)[1])["body"], c.recv(10))
+    c.close()
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall("garbage\r\n\r\n")
+    print(str(c.recv_until("\r\n"), "latin-1").strip())
+    c.close()
+    try:
+        http.get(base + "/slow", timeout=0.4)
+    except http.Timeout as e:
+        print("Timeout:", isinstance(e, http.ConnectionError))
+    try:
+        http.get("http://127.0.0.1:1/", timeout=5)
+    except http.ConnectionError as e:
+        print("ConnectionError")
+finally:
+    server.kill()
+    server.wait()
+    shutil.rmtree(work, ignore_errors=true)
+print("done")
