@@ -6,6 +6,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      android_only:
+        description: Build and test only the Android binaries
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,6 +18,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.target }}
+    if: ${{ !inputs.android_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,12 +34,6 @@ jobs:
           - target: windows-x64
             os: windows-latest
             cmake_args: -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded   # no Visual C++ runtime to install
-          - target: android-arm64
-            os: ubuntu-latest
-            android_abi: arm64-v8a
-          - target: android-x86_64
-            os: ubuntu-latest
-            android_abi: x86_64
 
     steps:
       - uses: actions/checkout@v4
@@ -46,20 +46,12 @@ jobs:
 
       - name: Configure
         shell: bash
-        run: |
-          args=(-DCMAKE_BUILD_TYPE=Release -DCOPPER_NATIVE_TESTS=OFF -DCOPPER_LLVM_TESTS=OFF)
-          if [ -n "${{ matrix.android_abi }}" ]; then
-            # Android 7 (API 24) and later, which is also what Termux needs
-            args+=(-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake"
-                   -DANDROID_ABI=${{ matrix.android_abi }} -DANDROID_PLATFORM=android-24 -DCOPPER_GUI=OFF)
-          fi
-          cmake -S . -B build "${args[@]}" ${{ matrix.cmake_args }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOPPER_NATIVE_TESTS=OFF -DCOPPER_LLVM_TESTS=OFF ${{ matrix.cmake_args }}
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       - name: Check
-        if: matrix.android_abi == ''
         shell: bash
         run: |
           exe=build/copper
@@ -80,10 +72,7 @@ jobs:
             cp build/copper dist/copper/
           fi
           if [ -f build/libcopper_gui.so ]; then cp build/libcopper_gui.so dist/copper/; fi
-          case $t in
-            linux-*) strip dist/copper/copper ;;
-            android-*) "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip dist/copper/copper ;;
-          esac
+          if [[ $t == linux-* ]]; then strip dist/copper/copper; fi
           cd dist
           if [[ $t == windows-* ]]; then
             7z a -tzip "copper-$t.zip" copper > /dev/null
@@ -94,7 +83,6 @@ jobs:
 
       # install.sh / install.ps1 against this archive, served as a release would be
       - name: Test the install script
-        if: matrix.android_abi == ''
         shell: bash
         run: |
           py=python3
@@ -120,10 +108,47 @@ jobs:
           name: copper-${{ matrix.target }}
           path: dist/copper-${{ matrix.target }}.*
 
+  # Android 7 (API 24) and later, which is also what Termux needs; with the runner's NDK
+  android:
+    name: android-${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            abi: arm64-v8a
+          - arch: x86_64
+            abi: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOPPER_NATIVE_TESTS=OFF -DCOPPER_LLVM_TESTS=OFF \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-24 -DCOPPER_GUI=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Package
+        run: |
+          mkdir -p dist/copper
+          cp README.md LICENSE build/copper dist/copper/
+          "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip dist/copper/copper
+          cd dist
+          tar czf copper-android-${{ matrix.arch }}.tar.gz copper
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: copper-android-${{ matrix.arch }}
+          path: dist/copper-android-${{ matrix.arch }}.tar.gz
+
   # the whole test suite with the Android build, on an Android 11 emulator
   android-test:
-    needs: build
-    if: always()          # a failed desktop build should not hide the Android results
+    needs: android
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -151,7 +176,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, android-test]
+    needs: [build, android, android-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

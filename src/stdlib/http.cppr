@@ -334,7 +334,8 @@ class StreamResponse(Response):
 def _curl():
     exe = _sp.which("curl")
     if exe == nil:
-        raise ConnectionError("the http module needs the curl program (it comes with Windows 10+, macOS and most Linux systems)")
+        raise ConnectionError("the http module needs the curl program (it comes with Windows 10+, macOS and most Linux " +
+                              "systems; in Termux: pkg install curl)")
     return exe
 
 

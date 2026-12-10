@@ -1,6 +1,10 @@
 # llm against a local stand-in for the Claude API and an OpenAI-compatible server (llm_mock/server.cppr)
 import os, sys, subprocess, llm
 
+if subprocess.which("curl") is nil:
+    print("SKIPPED: llm talks through the http module, which needs the curl program")
+    sys.exit(0)
+
 for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL",
              "OLLAMA_HOST", "OLLAMA_API_KEY"]:
     if name in os.environ:

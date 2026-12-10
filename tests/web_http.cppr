@@ -1,5 +1,9 @@
 import os, sys, subprocess, tempfile, http, json, time, socket, shutil
 
+if subprocess.which("curl") is nil:
+    print("SKIPPED: the http module needs the curl program")
+    sys.exit(0)
+
 SERVER = """
 import web, socket, time, sys
 app = web.App("test")

@@ -12,6 +12,7 @@ for t in *.cppr; do
     n=${t%.cppr}
     case $n in gui_*) skip=$((skip + 1)); echo "skip $n: no gui module on Android"; continue ;; esac
     "$COPPER_EXE" "$t" > "$d/stdout.txt" 2> "$d/stderr.txt"     # stdout, then stderr
+    status=$?
     cat "$d/stdout.txt" "$d/stderr.txt" | sed -e "s|$d/tests/||g" > "$d/actual.txt"
     if grep -q "SKIPPED: " "$d/actual.txt"; then
         skip=$((skip + 1))
@@ -20,8 +21,10 @@ for t in *.cppr; do
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
-        echo "=== FAIL $n"
-        diff "$n.out" "$d/actual.txt" | head -40
+        echo "=== FAIL $n (exit status $status)"
+        diff "$n.out" "$d/actual.txt" | head -60
+        echo "--- the end of its stderr:"
+        tail -12 "$d/stderr.txt"
     fi
 done
 echo "android: $pass passed, $fail failed, $skip skipped"

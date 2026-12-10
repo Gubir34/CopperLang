@@ -27,7 +27,7 @@ env["COPPER_FOO"] = "bar"
 print(subprocess.run("echo %COPPER_FOO%" if win else "echo $COPPER_FOO", shell=True, env=env, capture_output=True).stdout.strip())
 print(subprocess.which("findstr" if win else "grep") != nil, subprocess.which("nope-xyz"))
 
-print(sys.platform in ["linux", "darwin", "win32"], sys.version.startswith("CopperLang"), type(sys.argv), sys.maxsize)
+print(sys.platform in ["linux", "darwin", "win32", "android"], sys.version.startswith("CopperLang"), type(sys.argv), sys.maxsize)
 print(os.getcwd() != "", os.path.basename("/a/b/c.txt"), os.path.dirname("/a/b/c.txt"), os.path.splitext("x/y.tar.gz"), os.path.splitext(".bashrc"))
 print(os.path.join("a", "b") in ["a/b", "a\\b"], os.path.isabs("rel/x"), os.path.abspath("x") == os.path.join(os.getcwd(), "x"), os.path.split("/a/b"), os.path.expanduser("~") != "~")
 os.environ["COPPER_T"] = "1"
