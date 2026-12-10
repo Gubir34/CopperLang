@@ -418,6 +418,21 @@ copper build --target avr light.cppr --flash --port /dev/ttyUSB0   # 1.6 KB of f
 copper build --target esp32 light.cppr                             # an ESP-IDF project
 ```
 
+A sketch that ends with `if __name__ == "__main__": run(setup, loop)` can also be imported by a
+test bench, which sets the inputs and calls `loop()` itself; on the board the block always runs.
+
+```python
+import board
+import light
+
+board.realtime(false)        # delay() moves the simulated clock without waiting
+light.setup()
+for level in [100, 700, 300]:
+    board.set_analog(board.A0, level)
+    light.loop()
+    assert board.pin(board.LED_BUILTIN) == (1 if level > light.THRESHOLD else 0)
+```
+
 * The subset: `int` and `float` (32-bit), `bool`, string literals, lists of numbers with a
   fixed size (`[0] * 8`, `[1.5, 2.5]`), functions whose types come from annotations, default
   values, assignments and calls, `if`/`elif`/`else`, `while`, `for` over `range()` or a list,
@@ -428,8 +443,9 @@ copper build --target esp32 light.cppr                             # an ESP-IDF 
 * `board`: `pin_mode`, `digital_write`, `digital_read`, `analog_read`, `analog_write` (PWM),
   `delay`, `delay_us`, `millis`, `micros`, `serial_begin`, `serial_available`, `serial_read`,
   `tone`, `random_int`, `map_range`, `clamp`, `stop`, and `HIGH`, `LOW`, `INPUT`, `OUTPUT`,
-  `INPUT_PULLUP`, `LED_BUILTIN`, `A0` to `A5`. In the simulation, `set_input`, `set_analog`,
-  `feed_serial`, `pin` and `trace` drive the inputs and show the outputs.
+  `INPUT_PULLUP`, `LED_BUILTIN`, `A0` to `A5`. In the simulation, `set_input` (a pressed button
+  wins over `INPUT_PULLUP`), `set_analog`, `feed_serial`, `pin`, `trace`, `realtime` and `reset`
+  drive the inputs and show the outputs.
 * AVR builds need avr-gcc and avr-libc (`apt install gcc-avr avr-libc`, `brew install avr-gcc`,
   or the copy in the Arduino IDE) and avrdude for `--flash`; `print` sends through an
   interrupt-driven buffer, so it does not stall the sketch. ESP32 builds need ESP-IDF 5.

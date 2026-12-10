@@ -1,0 +1,86 @@
+# the board simulation on a PC: inputs from outside, pull-ups, outputs, the clock and run()
+import board
+from board import *
+
+BUTTON = 2
+LED = 9
+
+# a button pulls the pin low: it wins over INPUT_PULLUP, whether it was set before or after
+board.set_input(BUTTON, LOW)
+pin_mode(BUTTON, INPUT_PULLUP)
+print("held before pin_mode:", digital_read(BUTTON))
+board.set_input(BUTTON, HIGH)
+print("released:", digital_read(BUTTON))
+board.set_input(BUTTON, nil)
+print("let go, the pull-up:", digital_read(BUTTON), board.pin(BUTTON))
+board.set_input(BUTTON, 0)
+print("pressed again:", digital_read(BUTTON), board.pin(BUTTON))
+
+# an output reads back what the sketch wrote, whatever drives it from outside
+pin_mode(LED, OUTPUT)
+board.set_input(LED, 0)
+digital_write(LED, HIGH)
+print("output:", digital_read(LED))
+analog_write(LED, 77)
+print("pwm:", board.pin(LED))
+
+# a plain INPUT reads LOW until something drives it
+pin_mode(4, INPUT)
+print("floating input:", digital_read(4))
+board.set_input(4, 1)
+print("driven input:", digital_read(4))
+
+board.set_analog(A0, 512)
+print("analog:", analog_read(A0), analog_read(A1), map_range(512, 0, 1023, 255, 0), clamp(300, 0, 255))
+
+board.feed_serial("hi")
+print("serial:", serial_available(), serial_read(), serial_read(), serial_read())
+
+for bad in [lambda: board.set_input("2", 1), lambda: board.set_analog(1.5, 3), lambda: pin_mode(2, 7)]:
+    try:
+        bad()
+    except (TypeError, ValueError) as e:
+        print(e.__class__.__name__ + ":", e)
+
+# a sketch that counts presses on the edge, run round by round with the inputs changing
+board.reset()
+presses = 0
+was_down = false
+
+def setup():
+    pin_mode(BUTTON, INPUT_PULLUP)
+
+def loop():
+    global presses, was_down
+    down = digital_read(BUTTON) == LOW
+    if down and not was_down:
+        presses += 1
+    was_down = down
+    delay(50)
+
+script = [1, 0, 0, 1, 0, 1, 1, 0]
+setup()
+for level in script:
+    board.set_input(BUTTON, level)
+    loop()
+print("presses:", presses, "clock:", millis(), "ms")
+
+board.reset()
+print("after reset:", digital_read(BUTTON), analog_read(A0), serial_available(), millis())
+
+rounds = []
+def count():
+    rounds.append(len(rounds))
+    if len(rounds) == 3:
+        stop()
+run(lambda: nil, count, realtime=false)
+print("stopped after", rounds)
+run(lambda: nil, lambda: rounds.append("x"), loops=2, realtime=false)
+print("loops:", rounds)
+
+# realtime(false) holds for a test bench, and run() without realtime= leaves it alone
+import time
+board.realtime(false)
+t0 = time.time()
+run(lambda: nil, lambda: delay(60000), loops=5)
+print("five simulated minutes:", millis() // 60000, "in under a second:", time.time() - t0 < 1)

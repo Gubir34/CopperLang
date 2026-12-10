@@ -815,7 +815,22 @@ class _Compiler:
 
     # ------------------------------------------------ collecting
 
+    def unguard(self, body):
+        """On a board the sketch is always the main program: the block under
+        `if __name__ == "__main__":` runs and its else block goes (the other way round for !=)."""
+        out = []
+        for st in body:
+            t = st.test if st.kind == "if" else nil
+            if (t is not nil and t.kind == "compare" and len(t.ops) == 1 and t.ops[0] in ("==", "!=") and
+                    len([o for o in t.operands if o.kind == "name" and o.id == "__name__"]) == 1 and
+                    len([o for o in t.operands if o.kind == "str" and o.value == "__main__"]) == 1):
+                out.extend(self.unguard(st.body if t.ops[0] == "==" else st.orelse))
+            else:
+                out.append(st)
+        return out
+
     def collect(self):
+        self.body = self.unguard(self.body)
         for st in self.body:
             k = st.kind
             if k == "def":
@@ -973,6 +988,8 @@ class _Compiler:
             return "float"
         if name in self.funcs:
             self.err("a function (" + name + ") is not a value here", node)
+        if name == "__name__":
+            self.err("on a microcontroller __name__ only works as if __name__ == \"__main__\":", node)
         self.err("unknown name " + repr(name), node)
 
     def const_int(self, e):

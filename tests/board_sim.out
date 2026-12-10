@@ -1,0 +1,18 @@
+held before pin_mode: 0
+released: 1
+let go, the pull-up: 1 1
+pressed again: 0 0
+output: 1
+pwm: 77
+floating input: 0
+driven input: 1
+analog: 512 0 128 255
+serial: 2 104 105 -1
+TypeError: a pin number is an int
+TypeError: a pin number is an int
+ValueError: pin_mode takes INPUT, OUTPUT or INPUT_PULLUP
+presses: 3 clock: 400 ms
+after reset: 0 0 0 0
+stopped after [0, 1, 2]
+loops: [0, 1, 2, 'x', 'x']
+five simulated minutes: 5 in under a second: true

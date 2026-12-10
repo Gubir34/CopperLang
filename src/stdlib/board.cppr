@@ -15,8 +15,8 @@
 #     run(setup, loop)            # on a PC: setup() once, then loop() until stopped
 #
 # The simulated clock moves with delay() (and by 10 microseconds per millis()/micros() call);
-# with realtime=true (the default) delay() also waits. Desktop-only helpers: set_input,
-# set_analog, feed_serial, pin, trace.
+# by default delay() also waits, and realtime(false) or run(..., realtime=false) turns that off.
+# Desktop-only helpers: set_input, set_analog, feed_serial, pin, trace, realtime, reset.
 
 import time as _time
 
@@ -34,8 +34,9 @@ A4 = 18
 A5 = 19
 
 _state = {"clock": 0, "realtime": true, "rng": 2463534242, "trace": false}
-_pins = {}
+_pins = {}          # what the sketch drives: levels, PWM values, the pull-ups
 _modes = {}
+_driven = {}        # what the outside world drives (set_input): it wins over a pull-up
 _analog = {}
 _serial = []
 
@@ -55,7 +56,13 @@ def pin_mode(pin, mode):
         raise ValueError("pin_mode takes INPUT, OUTPUT or INPUT_PULLUP")
     _modes[pin] = mode
     if mode == INPUT_PULLUP:
-        _pins[pin] = 1
+        _pins[pin] = 1      # HIGH until something outside pulls the pin low
+
+
+def _level(pin):
+    if _modes.get(pin) != OUTPUT and pin in _driven:
+        return _driven[pin]
+    return _pins.get(pin, 0)
 
 
 def digital_write(pin, value):
@@ -67,7 +74,7 @@ def digital_write(pin, value):
 
 def digital_read(pin):
     _check(pin)
-    return 1 if _pins.get(pin, 0) else 0
+    return 1 if _level(pin) else 0
 
 
 def analog_read(pin):
@@ -173,9 +180,11 @@ def stop():
     raise _Stop()
 
 
-def run(setup, loop, loops=nil, realtime=true):
-    """setup() once, then loop() forever (or loops times), until stop() or Ctrl+C."""
-    _state["realtime"] = realtime
+def run(setup, loop, loops=nil, realtime=nil):
+    """setup() once, then loop() forever (or loops times), until stop() or Ctrl+C. With
+    realtime=false delay() moves the simulated clock without waiting."""
+    if realtime is not nil:
+        _state["realtime"] = realtime
     try:
         setup()
         n = 0
@@ -191,12 +200,18 @@ def run(setup, loop, loops=nil, realtime=true):
 # ------------------------------------------------ simulation helpers (PC only)
 
 def set_input(pin, value):
-    """What digital_read(pin) returns from now on."""
-    _pins[pin] = 1 if value else 0
+    """Drives an input pin from outside, as a button or a sensor would: digital_read(pin)
+    returns value from now on, even with INPUT_PULLUP. set_input(pin, nil) lets go of it."""
+    _check(pin)
+    if value is nil:
+        _driven.pop(pin, nil)
+    else:
+        _driven[pin] = 1 if value else 0
 
 
 def set_analog(pin, value):
     """What analog_read(pin) returns from now on (0-1023 on an Uno)."""
+    _check(pin)
     _analog[pin] = int(value)
 
 
@@ -208,7 +223,7 @@ def feed_serial(data):
 
 def pin(p):
     """The simulated level (or PWM value) of a pin."""
-    return _pins.get(p, 0)
+    return _level(p)
 
 
 def trace(on=true):
@@ -216,10 +231,17 @@ def trace(on=true):
     _state["trace"] = on
 
 
+def realtime(on=true):
+    """realtime(false): delay() only moves the simulated clock, so a test bench that calls
+    loop() itself runs at full speed."""
+    _state["realtime"] = on
+
+
 def reset():
     """Forget pins, input, the clock and the random state."""
     _pins.clear()
     _modes.clear()
+    _driven.clear()
     _analog.clear()
     _serial.clear()
     _state["clock"] = 0

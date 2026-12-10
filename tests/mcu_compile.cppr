@@ -69,3 +69,27 @@ try:
     mcu.compile("x = 1\n", "z80")
 except mcu.CompileError as e:
     print("CompileError:", e)
+
+# on a board the sketch is always the main program: if __name__ == "__main__": runs
+guarded = """
+from board import *
+count = 0
+
+def setup():
+    pass
+
+def loop():
+    global count
+    count += 1
+    print("round", count)
+
+if __name__ == "__main__":
+    run(setup, loop, loops=2)
+else:
+    print("imported")
+if "__main__" != __name__:
+    print("never on a board")
+"""
+g = mcu.compile(guarded, "host", "guarded.cppr")
+print("guard:", "for (int32_t n = 0; n < 2; n++) {" in g, "imported" in g, "never on a board" in g)
+print(mcu.check("print(__name__)\n", "host", "bad.cppr"))
