@@ -369,8 +369,12 @@ static bool callNative(ObjNative* native, Value* calleeSlot, Value* args, int ar
     }
     ObjDict* savedKw = vm.kwargs;
     vm.kwargs = kw;
+    /* vm.kwargs only marks the innermost call's dict: one that calls back into code that calls
+       another native (print(x, end=...) calling x.__str__) would lose its dict to a collection */
+    if (kw) vm_pushRoot(OBJ_VAL(kw));
     Value result = NIL_VAL;
     bool ok = native->function(argc, args, &result);
+    if (kw) vm_popRoot();
     vm.kwargs = savedKw;
     if (vm.hookError) {
         vm.hookError = false;
@@ -476,6 +480,59 @@ bool vm_call(Value callee, int argc, Value* args, Value* result) {
     vm.stackTop = savedTop;
     vm.kwargs = savedKw;
     return true;
+}
+
+/* m as a dict: m itself when it is one, else a new dict of what m.keys() gives, each key looked up
+   with m[key] (Counter, defaultdict and other mappings), as Python's dict(m) does. On success the
+   dict is pushed as a temporary root: vm_popRoot() when done with it. NULL when m has no keys()
+   (*notMapping, nothing raised) or when keys() or [] raised. */
+ObjDict* vm_mappingAsDict(Value m, bool* notMapping) {
+    *notMapping = false;
+    if (IS_DICT(m)) {
+        vm_pushRoot(m);
+        return AS_DICT(m);
+    }
+    if (!IS_INSTANCE(m)) {
+        *notMapping = true;
+        return NULL;
+    }
+    ObjString* keysName = copyString("keys", 4);
+    vm_pushRoot(OBJ_VAL(keysName));
+    bool found;
+    classFindMethod(AS_INSTANCE(m)->klass, keysName, &found);
+    if (!found) {
+        vm_popRoot();
+        *notMapping = true;
+        return NULL;
+    }
+    Value keys;
+    if (!vm_callMethod(m, keysName, 0, NULL, &keys)) {
+        vm_popRoot();
+        return NULL;
+    }
+    vm_pushRoot(keys);
+    ObjList* list;
+    if (!vm_iterToList(keys, &list)) {
+        vm_popRoot();
+        vm_popRoot();
+        return NULL;
+    }
+    vm_pushRoot(OBJ_VAL(list));
+    ObjString* getitem = copyString("__getitem__", 11);
+    vm_pushRoot(OBJ_VAL(getitem));
+    ObjDict* d = newDict();
+    vm_pushRoot(OBJ_VAL(d));
+    for (int i = 0; i < list->items.count; i++) {
+        Value k = list->items.values[i], v;
+        if (!vm_callMethod(m, getitem, 1, &k, &v)) {
+            for (int j = 0; j < 5; j++) vm_popRoot();
+            return NULL;
+        }
+        tableSet(&d->table, k, v);
+    }
+    for (int j = 0; j < 5; j++) vm_popRoot();   /* d, getitem, list, keys, keysName */
+    vm_pushRoot(OBJ_VAL(d));
+    return d;
 }
 
 bool vm_callMethod(Value receiver, ObjString* name, int argc, Value* args, Value* result) {
@@ -3003,9 +3060,17 @@ static bool run(int baseFrame, bool step) {
                 int mode = READ_BYTE();
                 Value m = peek(0);
                 if (!IS_DICT(m)) {
-                    if (mode == 1) vm_raise(vm.typeError, "argument after ** must be a dict, not %s", valueTypeName(m));
-                    else vm_raise(vm.typeError, "'%s' object is not a mapping", valueTypeName(m));
-                    THROW();
+                    bool notMapping;
+                    ObjDict* conv = vm_mappingAsDict(m, &notMapping);
+                    if (conv == NULL) {
+                        if (!notMapping) THROW();
+                        if (mode == 1) vm_raise(vm.typeError, "argument after ** must be a mapping, not %s", valueTypeName(m));
+                        else vm_raise(vm.typeError, "'%s' object is not a mapping", valueTypeName(m));
+                        THROW();
+                    }
+                    vm.stackTop[-1] = OBJ_VAL(conv);   /* the stack keeps it from here */
+                    vm_popRoot();
+                    m = OBJ_VAL(conv);
                 }
                 Table* dst = &AS_DICT(peek(1))->table;
                 Table* src = &AS_DICT(m)->table;

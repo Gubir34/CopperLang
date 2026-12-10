@@ -1,0 +1,46 @@
+# dict(), update() and ** take any mapping (keys() and []), as in Python, and pairs
+from collections import Counter, defaultdict, ChainMap
+
+class Settings:
+    """a mapping of its own: keys() and __getitem__ are enough"""
+    def __init__(self):
+        self._data = {"debug": true, "level": 3}
+    def keys(self):
+        return list(self._data.keys())
+    def __getitem__(self, key):
+        return self._data[key]
+
+c = Counter("hello")
+print(dict(c), dict(defaultdict(int, {"q": 1})), dict(Settings(), extra=1))
+d = {"z": 0}
+d.update(Settings())
+d.update([("a", 1), ("b", 2)], c=3)
+print(d)
+print({**c, **Settings(), "end": nil})
+
+def show(**kw):
+    return sorted(kw.items())
+print(show(**Settings()), show(**{"x": 1}))
+print(dict(ChainMap({"a": 1}, {"b": 2})) == {"a": 1, "b": 2})
+
+class Broken:
+    def keys(self):
+        return ["missing"]
+    def __getitem__(self, key):
+        raise KeyError(key)
+for make in [lambda: dict(5), lambda: dict([1, 2]), lambda: {**5}, lambda: show(**[1]), lambda: dict(Broken()),
+             lambda: d.update(7)]:
+    try:
+        make()
+    except (TypeError, KeyError) as e:
+        print(e.__class__.__name__ + ":", e)
+
+# a native called with keywords that calls back into code which calls other natives keeps its
+# keywords alive (print(x, end=...) runs x.__str__, which makes new strings)
+class Loud:
+    def __init__(self, word):
+        self.word = word
+    def __str__(self):
+        return self.word.upper() + "!" * 3
+print(Loud("a"), Loud("b"), Loud("c"), sep=" | ", end=" <end>\n")
+print(sorted(["b", "A", "c"], key=lambda s: s.lower() + "", reverse=true))

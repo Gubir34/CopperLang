@@ -403,30 +403,43 @@ NATIVE(n_list) {
     RETURN(OBJ_VAL(src));
 }
 
+/* what dict(x) and d.update(x) add from x: a dict, a mapping (keys() and []) or (key, value) pairs;
+   d must be reachable */
+static bool addToDict(ObjDict* d, Value x, const char* fname) {
+    bool notMapping;
+    ObjDict* src = vm_mappingAsDict(x, &notMapping);
+    if (src != NULL) {
+        tableAddAll(&src->table, &d->table);
+        vm_popRoot();
+        return true;
+    }
+    if (!notMapping) return false;
+    ObjList* l;
+    if (!vm_iterToList(x, &l)) return false;
+    vm_pushRoot(OBJ_VAL(l));
+    for (int i = 0; i < l->items.count; i++) {
+        Value pair = l->items.values[i];
+        if (!IS_SEQ(pair) || AS_LIST(pair)->items.count != 2) {
+            vm_popRoot();
+            return vm_raise(vm.typeError, "%s() needs a mapping or a sequence of (key, value) pairs", fname);
+        }
+        Value k = AS_LIST(pair)->items.values[0];
+        if (!isHashable(k)) {
+            vm_popRoot();
+            return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(k));
+        }
+        tableSet(&d->table, k, AS_LIST(pair)->items.values[1]);
+    }
+    vm_popRoot();
+    return true;
+}
+
 NATIVE(n_dict) {
     ObjDict* d = newDict();
     vm_pushRoot(OBJ_VAL(d));
-    if (argc > 0) {
-        if (IS_DICT(args[0])) {
-            tableAddAll(&AS_DICT(args[0])->table, &d->table);
-        } else {
-            ObjList* l;
-            if (!vm_iterToList(args[0], &l)) { vm_popRoot(); return false; }
-            vm.tempRoots[vm.tempRootCount - 1] = OBJ_VAL(l);  /* d stays reachable via result below */
-            vm_pushRoot(OBJ_VAL(d));
-            for (int i = 0; i < l->items.count; i++) {
-                Value pair = l->items.values[i];
-                if (!IS_SEQ(pair) || AS_LIST(pair)->items.count != 2) {
-                    vm_popRoot();
-                    return vm_raise(vm.typeError, "dict() needs a sequence of (key, value) pairs");
-                }
-                Value k = AS_LIST(pair)->items.values[0];
-                if (!isHashable(k)) { vm_popRoot(); return vm_raise(vm.typeError, "unhashable type: '%s'", valueTypeName(k)); }
-                tableSet(&d->table, k, AS_LIST(pair)->items.values[1]);
-            }
-            vm_popRoot();
-            vm.tempRoots[vm.tempRootCount - 1] = OBJ_VAL(d);
-        }
+    if (argc > 0 && !addToDict(d, args[0], "dict")) {
+        vm_popRoot();
+        return false;
     }
     if (vm.kwargs) tableAddAll(&vm.kwargs->table, &d->table);
     vm_popRoot();
@@ -1774,10 +1787,7 @@ NATIVE(d_setdefault) {
 }
 
 NATIVE(d_update) {
-    if (argc > 1) {
-        if (!IS_DICT(args[1])) return vm_raise(vm.typeError, "update() argument must be a dict");
-        tableAddAll(&AS_DICT(args[1])->table, &SELF_DICT->table);
-    }
+    if (argc > 1 && !addToDict(SELF_DICT, args[1], "update")) return false;
     if (vm.kwargs) tableAddAll(&vm.kwargs->table, &SELF_DICT->table);
     RETURN(NIL_VAL);
 }

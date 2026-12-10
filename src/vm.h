@@ -201,6 +201,8 @@ void vm_tableChangedError(void);
 /* Call any callable from native code. Returns false if an exception escaped. */
 bool vm_call(Value callee, int argc, Value* args, Value* result);
 bool vm_callMethod(Value receiver, ObjString* name, int argc, Value* args, Value* result);
+/* a dict, or a mapping (keys() and []) copied into a new one; pushed as a temporary root */
+ObjDict* vm_mappingAsDict(Value m, bool* notMapping);
 
 /* Raise an exception of class cls. Always returns false for convenient `return vm_raise(...)`. */
 bool vm_raise(ObjClass* cls, const char* fmt, ...);

@@ -1,0 +1,13 @@
+{'h': 1, 'e': 1, 'l': 2, 'o': 1} {'q': 1} {'debug': true, 'level': 3, 'extra': 1}
+{'z': 0, 'debug': true, 'level': 3, 'a': 1, 'b': 2, 'c': 3}
+{'h': 1, 'e': 1, 'l': 2, 'o': 1, 'debug': true, 'level': 3, 'end': nil}
+[('debug', true), ('level', 3)] [('x', 1)]
+true
+TypeError: 'int' object is not iterable
+TypeError: dict() needs a mapping or a sequence of (key, value) pairs
+TypeError: 'int' object is not a mapping
+TypeError: argument after ** must be a mapping, not list
+KeyError: missing
+TypeError: 'int' object is not iterable
+A!!! | B!!! | C!!! <end>
+['c', 'b', 'A']
