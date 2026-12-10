@@ -15,6 +15,36 @@ win.child = gui.VBox(label, gui.Button("Click", on_click=clicked))
 gui.run()
 ```
 
+## Install
+
+Ready-made `copper` binaries for Linux (x86_64, arm64), macOS (Apple silicon and Intel),
+Windows (x64) and Android (arm64, x86_64) are on the
+[releases page](https://github.com/Gubir34/CopperLang/releases).
+
+Linux, macOS and Android (in Termux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Gubir34/CopperLang/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Gubir34/CopperLang/main/install.ps1 | iex
+```
+
+* The scripts check the download against the release's `SHA256SUMS`, then put `copper` in
+  `~/.copper/bin` (in Termux `$PREFIX/bin`; on Windows `%LOCALAPPDATA%\Programs\copper`,
+  which they add to your PATH). `COPPER_VERSION=v0.1.0` installs a given release and
+  `COPPER_INSTALL=dir` another folder.
+* Android: install Termux (from F-Droid or its GitHub releases), run `pkg install curl`, then
+  the line above. `copper build --native` there also needs `pkg install clang`; without a C
+  compiler, `copper build` makes bytecode programs.
+* By hand: unpack the archive for your system and put `copper` on your PATH (on Linux with
+  `libcopper_gui.so` next to it). macOS quarantines a binary downloaded with a browser:
+  `xattr -d com.apple.quarantine copper` lets it run.
+* The gui module needs GTK3 on Linux (every desktop has it) and is not in the Android build.
+
 ## Building
 
 Requirements: a C11 compiler, CMake 3.13+ and (for the `gui` module on Linux) the GTK3
@@ -32,6 +62,9 @@ cd build && ctest                 # run the test suite
   `--native` and, when clang is installed, `--llvm`. `-DCOPPER_NATIVE_TESTS=OFF` and
   `-DCOPPER_LLVM_TESTS=OFF` skip those runs (on Windows they are off by default outside a
   Visual Studio developer prompt).
+* Android: in Termux, `pkg install clang cmake ninja git` and build as above; or cross-compile
+  with the NDK: `-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCOPPER_GUI=OFF`.
 * `-DCOPPER_GUI=OFF` builds without the gui module. If GTK3 is missing on Linux the
   module is skipped automatically, and `import gui` raises an `ImportError` explaining why.
 * On Linux the gui module is a plugin (`libcopper_gui.so`, next to `copper` or in

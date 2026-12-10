@@ -23,7 +23,7 @@ jobs:
           - target: linux-arm64
             os: ubuntu-22.04-arm
           - target: macos-universal
-            os: macos-14
+            os: macos-latest          # Apple silicon; the build also targets Intel
             cmake_args: '"-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0'
           - target: windows-x64
             os: windows-latest
@@ -92,6 +92,29 @@ jobs:
           fi
           ls -l
 
+      # install.sh / install.ps1 against this archive, served as a release would be
+      - name: Test the install script
+        if: matrix.android_abi == ''
+        shell: bash
+        run: |
+          py=python3
+          command -v python3 > /dev/null || py=python
+          site=$PWD/site/releases/latest/download
+          mkdir -p "$site"
+          cp dist/copper-${{ matrix.target }}.* "$site/"
+          (cd "$site" && $py -c "import glob, hashlib; [print(hashlib.sha256(open(f, 'rb').read()).hexdigest() + '  ' + f) for f in glob.glob('copper-*')]" > SHA256SUMS)
+          cat "$site/SHA256SUMS"
+          $py -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
+          sleep 3
+          export COPPER_BASE_URL=http://127.0.0.1:8765/releases COPPER_INSTALL="$PWD/installed"
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
+            ./installed/copper.exe tests/basics.cppr > /dev/null
+          else
+            sh install.sh
+            ./installed/copper tests/basics.cppr > /dev/null
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: copper-${{ matrix.target }}
@@ -100,6 +123,7 @@ jobs:
   # the whole test suite with the Android build, on an Android 11 emulator
   android-test:
     needs: build
+    if: always()          # a failed desktop build should not hide the Android results
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
