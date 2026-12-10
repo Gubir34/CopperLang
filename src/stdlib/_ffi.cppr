@@ -54,8 +54,8 @@ def _candidates(name):
         return ["lib" + name + ".dylib", "/usr/lib/lib" + name + ".dylib", "/usr/local/lib/lib" + name + ".dylib",
                 "/opt/homebrew/lib/lib" + name + ".dylib",
                 "/System/Library/Frameworks/" + name + ".framework/" + name]
-    known = {"c": ["libc.so.6", "libc.so"], "m": ["libm.so.6", "libm.so"], "dl": ["libdl.so.2", "libc.so.6"],
-             "pthread": ["libpthread.so.0", "libc.so.6"]}
+    known = {"c": ["libc.so.6", "libc.so"], "m": ["libm.so.6", "libm.so"],      # (the .so names: Android)
+             "dl": ["libdl.so.2", "libc.so.6", "libdl.so"], "pthread": ["libpthread.so.0", "libc.so.6", "libc.so"]}
     if name in known:
         return known[name]
     return ["lib" + name + ".so"] + ["lib" + name + ".so." + str(i) for i in range(12)]
