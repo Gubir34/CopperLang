@@ -246,6 +246,34 @@ class N:
         return "N(" + self.kind + ")"
 
 
+def _walk(node, fn):
+    """fn(n) for node and every node under it"""
+    fn(node)
+    for value in vars(node).values():
+        _walk_value(value, fn)
+
+
+def _walk_value(v, fn):
+    if isinstance(v, N):
+        _walk(v, fn)
+    elif isinstance(v, list) or isinstance(v, tuple):
+        for x in v:
+            _walk_value(x, fn)
+
+
+def _rewrite_value(v, fn):
+    """v with fn(n) in place of every node n in it, from the leaves up"""
+    if isinstance(v, N):
+        for key, value in list(vars(v).items()):
+            setattr(v, key, _rewrite_value(value, fn))
+        return fn(v)
+    if isinstance(v, list):
+        return [_rewrite_value(x, fn) for x in v]
+    if isinstance(v, tuple):
+        return tuple([_rewrite_value(x, fn) for x in v])
+    return v
+
+
 _COMPARE = ["<", ">", "==", "!=", "<=", ">="]
 _AUG = ["+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="]
 
@@ -812,28 +840,143 @@ class _Compiler:
         self.toplevel = []
         self.changed = false
         self.temp = 0
+        self.flash = set()         # global lists that are only read: in flash on AVR
+        self.local_modules = {}    # the .cppr modules next to the sketch that it imports: name -> path
+        self.local_alias = {}      # import net as n: n -> net
+        self.wanted = []           # from net import a: (module, [names], statement)
+        self.body = self.merge_modules(self.unguard(self.body, true), self.path)
+        self.link_modules()
 
     def err(self, msg, node):
-        raise CompileError(msg, node.line if node is not nil else 0, self.path)
+        path = getattr(node, "path", nil) if node is not nil else nil
+        raise CompileError(msg, node.line if node is not nil else 0, path or self.path)
+
+    # ------------------------------------------------ modules next to the sketch
+
+    def module_file(self, mod, near):
+        """the .cppr file of an imported module next to near, or nil (board, math and others)"""
+        if mod in ("board", "math", "time", "machine") or "." in mod:
+            return nil
+        path = _os.path.join(_os.path.dirname(near), mod + ".cppr")
+        return path if _os.path.exists(path) else nil
+
+    def merge_modules(self, body, near):
+        """import net / from net import f: the statements of a net.cppr next to the sketch take the
+        place of the import. Sketch and modules share one namespace on the board."""
+        out = []
+        for st in body:
+            if st.kind == "import":
+                keep = []
+                for mod, alias in st.names:
+                    path = self.module_file(mod, near)
+                    if path is nil:
+                        keep.append((mod, alias))
+                    else:
+                        self.local_alias[alias] = mod
+                        out.extend(self.load_module(mod, path, st))
+                if keep:
+                    st.names = keep
+                    out.append(st)
+            elif st.kind == "from" and self.module_file(st.module, near) is not nil:
+                if st.names != ["*"]:
+                    for nm, alias in st.names:
+                        if alias != nm:
+                            self.err("renaming what you import from " + st.module + ".cppr is not supported", st)
+                    self.wanted.append((st.module, [nm for nm, alias in st.names], st))
+                out.extend(self.load_module(st.module, self.module_file(st.module, near), st))
+            else:
+                out.append(st)
+        return out
+
+    def load_module(self, mod, path, st):
+        if mod in self.local_modules:
+            return []
+        self.local_modules[mod] = path
+        try:
+            source = read_file(path)
+        except OSError as e:
+            self.err("cannot read " + path + ": " + str(e), st)
+        body = _Parser(_tokenize(source, path), path).module()
+
+        def tag(n):
+            n.path = path
+        for mst in body:
+            _walk(mst, tag)
+            mst.from_module = mod
+        return self.merge_modules(self.unguard(body, false), path)
+
+    def link_modules(self):
+        """net.f becomes f; a name two of the files define, or one that a module lacks, is an error"""
+        if not self.local_modules:
+            return
+        owner = {}
+        for st in self.body:
+            origin = getattr(st, "from_module", nil)
+            names = [st.name] if st.kind == "def" else self.assigned_in([st])     # not a function's locals
+            for nm in names:
+                if nm in owner and owner[nm] != origin:
+                    where = [(o + ".cppr") if o is not nil else "the sketch" for o in (owner[nm], origin)]
+                    self.err(nm + " is defined in " + where[0] + " and in " + where[1] +
+                             " (on a board they share one namespace)", st)
+                owner[nm] = origin
+        for mod, names, st in self.wanted:
+            for nm in names:
+                if owner.get(nm, "") != mod:
+                    self.err(mod + ".cppr has no " + nm, st)
+        aliases = self.local_alias
+
+        def unqualify(n):
+            if n.kind == "attribute" and n.value.kind == "name" and n.value.id in aliases:
+                return N("name", n.line, id=n.attr)
+            return n
+        self.body = _rewrite_value(self.body, unqualify)
+
+    def prune(self):
+        """Functions of imported modules that nothing calls are left out: a module brings more than a
+        sketch uses, and the list parameters of an uncalled function would have no type."""
+        reached = set()
+        todo = []
+
+        def reach(name):
+            if name in self.funcs and name not in reached:
+                reached.add(name)
+                todo.append(name)
+
+        def visit(n):
+            if n.kind == "call" and n.func.kind == "name":
+                reach(n.func.id)
+        for st in self.toplevel:
+            _walk(st, visit)
+        if self.run_call is not nil:
+            for a in self.run_call.args:
+                if a.kind == "name":
+                    reach(a.id)
+        for name, f in self.funcs.items():
+            if getattr(f.node, "from_module", nil) is nil:
+                reach(name)
+        while todo:
+            _walk(self.funcs[todo.pop()].node, visit)
+        for name in list(self.funcs.keys()):
+            if name not in reached:
+                self.funcs.pop(name)
 
     # ------------------------------------------------ collecting
 
-    def unguard(self, body):
-        """On a board the sketch is always the main program: the block under
-        `if __name__ == "__main__":` runs and its else block goes (the other way round for !=)."""
+    def unguard(self, body, main):
+        """On a board the sketch is always the main program and a module it imports never is: the
+        block under `if __name__ == "__main__":` runs in the sketch only (else blocks the other way)."""
         out = []
         for st in body:
             t = st.test if st.kind == "if" else nil
             if (t is not nil and t.kind == "compare" and len(t.ops) == 1 and t.ops[0] in ("==", "!=") and
                     len([o for o in t.operands if o.kind == "name" and o.id == "__name__"]) == 1 and
                     len([o for o in t.operands if o.kind == "str" and o.value == "__main__"]) == 1):
-                out.extend(self.unguard(st.body if t.ops[0] == "==" else st.orelse))
+                out.extend(self.unguard(st.body if (t.ops[0] == "==") == main else st.orelse, main))
             else:
                 out.append(st)
         return out
 
     def collect(self):
-        self.body = self.unguard(self.body)
         for st in self.body:
             k = st.kind
             if k == "def":
@@ -872,6 +1015,8 @@ class _Compiler:
                 else:
                     self.err("module " + st.module + " is not available on a microcontroller", st)
             elif k == "expr" and st.value.kind == "call" and self.is_run(st.value.func):
+                if getattr(st, "from_module", nil) is not nil:
+                    self.err("run() belongs in the sketch, not in " + st.from_module + ".cppr", st)
                 self.run_call = st.value
             elif k == "expr" and st.value.kind == "str":
                 pass   # a docstring
@@ -993,6 +1138,9 @@ class _Compiler:
             self.err("a function (" + name + ") is not a value here", node)
         if name == "__name__":
             self.err("on a microcontroller __name__ only works as if __name__ == \"__main__\":", node)
+        if name in ("A1", "A2") and self.target == "esp32":
+            self.err(name + " (GPIO " + str(36 + int(name[1])) + ") is not on most ESP32 boards: use A0 or A3 to A7 " +
+                     "(GPIO 36, 39 and 32 to 35)", node)
         self.err("unknown name " + repr(name), node)
 
     def const_int(self, e):
@@ -1079,6 +1227,9 @@ class _Compiler:
         if k == "str":
             return "str"
         if k == "fstr":
+            for seg in e.segments:
+                if seg[0] != "text":
+                    self.type_of(seg[1], fn)     # a call in it gives its function's parameters their types
             return "fstr"
         if k == "none":
             self.err("None has no place in the microcontroller subset", e)
@@ -1701,7 +1852,7 @@ class _Compiler:
                     " : " + self.conv(self.expr(e.orelse, fn), self.type_of(e.orelse, fn), t) + ")")
         if k == "subscript":
             at = self.type_of(e.value, fn)
-            return self.expr(e.value, fn) + "[" + self.index(e.index, at, fn) + "]"
+            return self.flash_read(e.value, self.expr(e.value, fn) + "[" + self.index(e.index, at, fn) + "]", at, fn)
         if k == "call":
             return self.call(e, fn)
         if k == "list":
@@ -2021,7 +2172,7 @@ class _Compiler:
         self.emit("for (int " + i + " = 0; " + i + " < " + str(at[2]) + "; " + i + "++) {")
         self.depth += 1
         tt = self.lookup(st.target, fn, st)
-        self.emit(var + " = " + self.conv(src + "[" + i + "]", at[1], tt) + ";")
+        self.emit(var + " = " + self.conv(self.flash_read(it, src + "[" + i + "]", at, fn), at[1], tt) + ";")
         self.depth -= 1
         self.block(st.body, fn)
         self.emit("}")
@@ -2070,7 +2221,7 @@ class _Compiler:
             self.emit("for (int " + i + " = 0; " + i + " < " + str(t[2]) + "; " + i + "++) {")
             self.depth += 1
             self.emit("if (" + i + ") cp_print_lit(CP_LIT(\", \"));")
-            elem = code + "[" + i + "]"
+            elem = self.flash_read(a, code + "[" + i + "]", t, fn)
             self.emit({"int": "cp_print_int(", "float": "cp_print_float(", "bool": "cp_print_bool("}[t[1]] + elem + ");")
             self.depth -= 1
             self.emit("}")
@@ -2150,9 +2301,70 @@ class _Compiler:
 
     # ------------------------------------------------ the program
 
+    def find_flash(self):
+        """Global lists that are only read (xs[i], for x in xs, len(xs), print(xs)) go in flash on
+        AVR, so that model weights and tables take no RAM; elsewhere they are const."""
+        cands = set()
+        for name, st in self.global_nodes.items():
+            t = self.globals.get(name)
+            if (_is_arr(t) and name not in self.mutable and st.kind == "assign" and len(st.targets) == 1 and
+                    st.targets[0].kind == "name" and self.is_const(st.value)):
+                cands.add(name)
+        if not cands:
+            return
+        bad = set()
+
+        def is_global(name, fn):
+            return name in cands and not self.is_local(name, fn)
+
+        def uses(n, fn, allowed):
+            k = n.kind
+            if k == "name":
+                if not allowed and is_global(n.id, fn):
+                    bad.add(n.id)
+                return
+            if k in ("assign", "augassign", "annassign"):
+                for t in (n.targets if k == "assign" else [n.target]):
+                    for item in (t.items if t.kind == "tuple" else [t]):
+                        if item.kind == "subscript":
+                            if item.value.kind == "name" and is_global(item.value.id, fn):
+                                bad.add(item.value.id)      # written
+                            uses_value(item.index, fn, false)
+                if n.value is not nil:
+                    uses_value(n.value, fn, false)
+                return
+            for key, value in vars(n).items():
+                ok = ((k == "subscript" and key == "value") or (k == "for" and key == "iter") or
+                      (k == "call" and key == "args" and n.func.kind == "name" and n.func.id in ("len", "print")))
+                uses_value(value, fn, ok)
+
+        def uses_value(v, fn, allowed):
+            if isinstance(v, N):
+                uses(v, fn, allowed)
+            elif isinstance(v, list) or isinstance(v, tuple):
+                for x in v:
+                    uses_value(x, fn, allowed)
+        for st in self.toplevel:
+            uses(st, nil, false)
+        for f in self.funcs.values():
+            uses(f.node, f, false)
+        self.flash = set([nm for nm in cands if nm not in bad])
+
+    def is_local(self, name, fn):
+        """a parameter or a local variable of fn (not a global)"""
+        return fn is not nil and name not in fn.declared_globals and (name in fn.params or name in fn.assigned)
+
+    def flash_read(self, arr, code, at, fn):
+        """code reads an element of the list arr: through the flash on AVR when arr lives there"""
+        if arr.kind == "name" and arr.id in self.flash and not self.is_local(arr.id, fn):
+            return {"float": "CP_RD_F", "int": "CP_RD_I", "bool": "CP_RD_B"}[at[1]] + "(" + code + ")"
+        return code
+
     def generate(self):
         self.collect()
+        self.prune()
         self.infer()
+        self.find_flash()
         self.helpers = {}
         self.line_directives = false
         self.out = []
@@ -2167,14 +2379,17 @@ class _Compiler:
                     st.targets[0].kind == "name" and self.is_const(st.value)):
                 if _is_arr(t):
                     vals = self.array_init(st.value, t, nil)
-                    globals_out.append("static " + self.decl(t, cname) + " = {" + vals + "};")
-                else:
-                    qualified = "static const char* const " + cname if t == "str" else "static const " + self.decl(t, cname)
+                    if name in self.flash:
+                        globals_out.append("CP_VAR const " + self.decl(t, cname) + " CP_FLASH = {" + vals + "};")
+                    else:
+                        globals_out.append("CP_VAR " + self.decl(t, cname) + " = {" + vals + "};")
+                else:      # (CP_VAR: a module's constants may go unused)
+                    qualified = "CP_VAR const char* const " + cname if t == "str" else "CP_VAR const " + self.decl(t, cname)
                     globals_out.append(qualified + " = " +
                                        self.conv(self.expr(st.value, nil), self.type_of(st.value, nil), t) + ";")
                 st.static_done = true
             else:
-                globals_out.append("static " + self.decl(t, cname) + ";")
+                globals_out.append("CP_VAR " + self.decl(t, cname) + ";")
         # functions
         protos = []
         bodies = []

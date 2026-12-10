@@ -1,0 +1,20 @@
+# a model written by nn.to_sketch (tinynet.cppr next to it), used from a sketch
+from board import *
+import tinynet
+from tinynet import tinynet_predict
+
+point = [0.0, 0.0]
+probs = [0.0] * tinynet.TINYNET_OUTPUTS
+
+def setup():
+    for x in [-1.0, -0.5, 0.0, 0.5, 1.0]:
+        for y in [-1.0, 0.0, 1.0]:
+            point[0] = x
+            point[1] = y
+            tinynet.tinynet_forward(point, probs)
+            print(f"({x:+.1f}, {y:+.1f}) -> class {tinynet_predict(point)}: {probs[0]:.3f} {probs[1]:.3f} {probs[2]:.3f}")
+
+def loop():
+    stop()
+
+run(setup, loop)

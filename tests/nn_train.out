@@ -26,3 +26,7 @@ ValueError: 0.weight has shape (2, 8), the model wants (3, 8)
 ['#define XOR_INPUTS 2', '#define XOR_OUTPUTS 1', 'void xor_forward(const float* input, float* output) {']
 true 4 true
 ValueError: to_c cannot translate Conv2d layers
+to_sketch xor: (2, 1, true, 0)
+to_sketch mixed: (3, 3, true, 0)
+['MIXED_INPUTS = 3', 'def mixed_forward(x, y):', 'def mixed_predict(x) -> int:']
+ValueError: to_sketch cannot translate Conv2d layers

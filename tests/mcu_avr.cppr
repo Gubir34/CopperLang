@@ -36,3 +36,5 @@ print("== calc")
 print(simulate("calc"))
 print("== pins")
 print(re.sub(r"\d+ ms", "N ms", simulate("pins")))   # printing takes real time on the board
+print("== model (nn.to_sketch weights in flash)")
+print(simulate("model"))

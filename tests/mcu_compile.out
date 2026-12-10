@@ -1,8 +1,8 @@
 true static float f_mean(float* v_values)
 true static float f_bump(float v_x, int32_t v_by)
-true static const int32_t g_LIMIT = INT32_C(10);
-true static float g_temps[3] = {20.5f, 21.0f, 19.5f};
-true static const char* const g_name = "copper";
+true CP_VAR const int32_t g_LIMIT = INT32_C(10);
+true CP_VAR float g_temps[3] = {20.5f, 21.0f, 19.5f};
+true CP_VAR const char* const g_name = "copper";
 true cp_pin_mode(INT32_C(13), INT32_C(1));
 true for (int32_t n = 0; n < 3; n++) {
 true int main(void)
@@ -40,3 +40,12 @@ esp32 39 -> pins.cppr:4: error: GPIO 39 has no pull-up on an ESP32: add a resist
 esp32 40 -> pins.cppr:4: error: the ESP32 has no GPIO 40
 esp32 0 -> ok
 host 99 -> ok
+import net: true true false false true
+from net import: true
+import net as n: true
+error: sketch.cppr:3: error: table is defined in net.cppr and in the sketch (on a board they share one namespace)
+error: sketch.cppr:2: error: net.cppr has no missing
+error: sketch.cppr:2: error: renaming what you import from net.cppr is not supported
+error: bad.cppr:2: error: run() belongs in the sketch, not in bad.cppr
+error: broken.cppr:2: error: unexpected 'newline'
+flash: true true true true

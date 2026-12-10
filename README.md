@@ -356,9 +356,11 @@ model.save("quadrants.bin")                         # model.load(...) reads it b
   `forward`. Losses: `mse_loss`, `l1_loss`, `cross_entropy`, `binary_cross_entropy`,
   `bce_with_logits`. Optimizers: `SGD` (momentum, weight decay), `Adam`, `AdamW`, and
   `clip_grad_norm`. `with nn.no_grad():` skips the bookkeeping for inference.
-* `nn.to_c(model, "net")` turns a trained `Sequential` of `Linear` layers and activations into
-  plain C, with the weights in flash on AVR: `net_forward(const float* in, float* out)` then
-  runs the model on an Arduino or an ESP32 (see Microcontrollers).
+* `nn.to_sketch(model, "net")` writes a trained `Sequential` of `Linear` layers and activations
+  as CopperLang for a microcontroller sketch: save it as `net.cppr` next to the sketch, which
+  then does `import net` and calls `net.net_forward(inputs, outputs)` or `net.net_predict(inputs)`
+  (see Microcontrollers). `nn.to_c(model, "net")` writes it as plain C for a C program instead:
+  `net_forward(const float* in, float* out)`, with the weights in flash on AVR.
 
 ## Talking to boards: serial ports and binary data
 
@@ -457,8 +459,32 @@ for level in [100, 700, 300]:
 * AVR builds need avr-gcc and avr-libc (`apt install gcc-avr avr-libc`, `brew install avr-gcc`,
   or the copy in the Arduino IDE) and avrdude for `--flash`; `print` sends through an
   interrupt-driven buffer, so it does not stall the sketch. ESP32 builds need ESP-IDF 5.
-* A neural network trained with `nn` runs on the board through `nn.to_c(model)` (see tensor
-  and nn).
+* A sketch can import the `.cppr` modules next to it (`import net`, `from net import f`): they
+  are compiled with it into one namespace, so a name that two of them define is an error, and
+  the module functions it never calls are left out. Global lists that are only read (indexed,
+  looped over, printed) stay in flash on AVR boards.
+* A model trained with `nn` runs in a sketch through `nn.to_sketch`: the same file runs in the
+  simulation and on the board, where it gives the PC's answers. With the quadrant model from
+  tensor and nn, this sketch takes 2.4 KB of flash and 285 bytes of RAM on an Uno, where an
+  inference takes 1.2 ms:
+
+```python
+from board import *
+import net                                   # net.cppr, written by nn.to_sketch(model, "net")
+
+inputs = [0.0, 0.0]
+
+def setup():
+    pin_mode(LED_BUILTIN, OUTPUT)
+
+def loop():
+    inputs[0] = (analog_read(A0) - 512) / 512    # a joystick, from -1 to 1
+    inputs[1] = (analog_read(A1) - 512) / 512
+    digital_write(LED_BUILTIN, net.net_predict(inputs))
+    delay(50)
+
+run(setup, loop)
+```
 
 ### The full CopperLang on an ESP32
 

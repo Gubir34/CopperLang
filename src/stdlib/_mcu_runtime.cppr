@@ -7,13 +7,21 @@ PRELUDE = r"""
 #include <math.h>
 #if defined(__GNUC__)
 #define CP_FN static __attribute__((unused))
+#define CP_VAR static __attribute__((unused))
 #else
 #define CP_FN static
+#define CP_VAR static
 #endif
 """
 # The host target simulates a board (virtual time, pins in memory) like the board module.
 
 COMMON = r"""
+#ifndef CP_FLASH        /* lists that are only read: in flash where that takes a special read (AVR) */
+#define CP_FLASH
+#define CP_RD_F(x) (x)
+#define CP_RD_I(x) (x)
+#define CP_RD_B(x) (x)
+#endif
 CP_FN void cp_putc(char c);
 
 CP_FN void cp_print_str(const char* s) { while (*s) cp_putc(*s++); }
@@ -237,6 +245,10 @@ AVR = r"""
 #include <avr/pgmspace.h>
 #include <avr/sleep.h>
 #include <util/delay.h>
+#define CP_FLASH PROGMEM
+#define CP_RD_F(x) pgm_read_float(&(x))
+#define CP_RD_I(x) ((int32_t)pgm_read_dword(&(x)))
+#define CP_RD_B(x) ((bool)pgm_read_byte(&(x)))
 
 #define CP_CYCLES_PER_US (F_CPU / 1000000L)
 #define CP_US_PER_OVF (64L * 256L / CP_CYCLES_PER_US)

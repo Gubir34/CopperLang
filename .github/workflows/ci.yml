@@ -98,6 +98,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOPPER_GUI=OFF
           cmake --build build --parallel
           ./build/copper build --target esp32 tests/mcu/calc.cppr -o esp32_sketch
+          ./build/copper build --target esp32 tests/mcu/model.cppr -o esp32_model
 
       - name: Build the sketch firmware
         uses: espressif/esp-idf-ci-action@v1
@@ -105,6 +106,14 @@ jobs:
           esp_idf_version: v5.3.2
           target: esp32
           path: esp32_sketch
+
+      # a sketch that imports a model written by nn.to_sketch (ESP-IDF builds with -Werror)
+      - name: Build the model sketch firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.3.2
+          target: esp32
+          path: esp32_model
 
       # the full virtual machine with its REPL (ports/esp32)
       - name: Build the CopperLang firmware

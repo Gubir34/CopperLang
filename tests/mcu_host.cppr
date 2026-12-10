@@ -7,7 +7,7 @@ if mcu.find_cc() is nil:
     sys.exit(0)
 exe = os.environ.get("COPPER_EXE") or sys.executable
 work = tempfile.mkdtemp(prefix="copper_mcu_host_")
-for name in ["calc", "pins"]:
+for name in ["calc", "pins", "model"]:
     sketch = os.path.join("mcu", name + ".cppr")
     desktop = subprocess.run([exe, sketch], capture_output=true, text=true)
     program = os.path.join(work, name + (".exe" if os.name == "windows" else ""))

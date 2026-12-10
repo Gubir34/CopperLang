@@ -1,0 +1,68 @@
+# tinynet: a model trained with CopperLang nn, written by nn.to_sketch. In a sketch next to it:
+#     import tinynet
+#     tinynet.tinynet_forward(inputs, outputs)   # lists of 2 and 3 floats
+#     k = tinynet.tinynet_predict(inputs)          # the index of the largest output
+# It runs in the board simulation as it is; compiled, its weights stay in flash on AVR.
+import math
+
+TINYNET_INPUTS = 2
+TINYNET_OUTPUTS = 3
+
+tinynet_w0 = [
+    1.5, -0.75, 0.5, 2.0, -1.25, 1.0,
+    1.75, -0.5,
+]   # 2 x 4
+tinynet_b0 = [
+    0.25, -0.5, 0.0, 0.125,
+]
+tinynet_w1 = [
+    2.0, -1.0, 0.5, -1.5, 2.5, 0.25,
+    0.75, 0.5, -2.0, 1.0, -0.25, 1.5,
+]   # 4 x 3
+tinynet_b1 = [
+    0.0, 0.5, -0.25,
+]
+_tinynet_a = [0.0] * 4
+_tinynet_b = [0.0] * 4
+_tinynet_out = [0.0] * 3
+
+
+def tinynet_forward(x, y):
+    """x: 2 inputs; y gets the 3 outputs"""
+    for i in range(2):
+        _tinynet_a[i] = x[i]
+    # linear 2 -> 4
+    for j in range(4):
+        s = tinynet_b0[j]
+        for i in range(2):
+            s += _tinynet_a[i] * tinynet_w0[i * 4 + j]
+        _tinynet_b[j] = s
+    for j in range(4):
+        _tinynet_b[j] = math.tanh(_tinynet_b[j])
+    # linear 4 -> 3
+    for j in range(3):
+        s = tinynet_b1[j]
+        for i in range(4):
+            s += _tinynet_b[i] * tinynet_w1[i * 3 + j]
+        _tinynet_a[j] = s
+    top = _tinynet_a[0]
+    for j in range(3):
+        top = max(top, _tinynet_a[j])
+    total = 0.0
+    for j in range(3):
+        _tinynet_a[j] = math.exp(_tinynet_a[j] - top)
+        total += _tinynet_a[j]
+    for j in range(3):
+        _tinynet_a[j] = _tinynet_a[j] / total
+    for j in range(3):
+        y[j] = _tinynet_a[j]
+
+
+def tinynet_predict(x) -> int:
+    """the index of the largest output for the inputs x"""
+    tinynet_forward(x, _tinynet_out)
+    best = 0
+    for j in range(3):
+        if _tinynet_out[j] > _tinynet_out[best]:
+            best = j
+    return best

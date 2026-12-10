@@ -1038,6 +1038,109 @@ def _c_floats(t):
     return ", ".join([_c_float(v) for v in t.flatten().tolist()])
 
 
+def _sketch_floats(t, per_line=6):
+    values = [_c_float(v)[:-1] for v in t.flatten().tolist()]
+    rows = [", ".join(values[i:i + per_line]) for i in range(0, len(values), per_line)]
+    return "[\n    " + ",\n    ".join(rows) + ",\n]"
+
+
+def to_sketch(model, name="model"):
+    """CopperLang source that runs a trained model in a microcontroller sketch (see mcu). Save it
+    next to the sketch as <name>.cppr; the sketch does `import <name>` and calls
+    <name>.<name>_forward(inputs, outputs) with lists of floats, or <name>.<name>_predict(inputs)
+    for the index of the largest output. It runs in the board simulation as it is, and when the
+    sketch is compiled the weights stay in flash on AVR. The layers are those of to_c."""
+    layers = model.layers if isinstance(model, Sequential) else [model]
+    linears = [layer for layer in layers if isinstance(layer, Linear)]
+    if not linears:
+        raise ValueError("to_sketch needs at least one Linear layer")
+    inputs = linears[0].in_features
+    width = inputs
+    for layer in linears:             # (max is the tensor reduction in this module)
+        width = width if width > layer.in_features else layer.in_features
+        width = width if width > layer.out_features else layer.out_features
+    up = name.upper()
+    head = []
+    body = ["    for i in range(" + str(inputs) + "):", "        _" + name + "_a[i] = x[i]"]
+    cur, other = "_" + name + "_a", "_" + name + "_b"
+    size = inputs
+    k = 0
+    uses_math = false
+    for layer in layers:
+        if isinstance(layer, Linear):
+            if layer.in_features != size:
+                raise ValueError("layer sizes do not line up: " + str(size) + " then " + str(layer.in_features))
+            n_in, n_out = layer.in_features, layer.out_features
+            w = name + "_w" + str(k)
+            head.append(w + " = " + _sketch_floats(layer.weight.data) + "   # " + str(n_in) + " x " + str(n_out))
+            start = "0.0"
+            if layer.bias is not nil:
+                head.append(name + "_b" + str(k) + " = " + _sketch_floats(layer.bias.data))
+                start = name + "_b" + str(k) + "[j]"
+            body.extend(["    # linear " + str(n_in) + " -> " + str(n_out),
+                         "    for j in range(" + str(n_out) + "):",
+                         "        s = " + start,
+                         "        for i in range(" + str(n_in) + "):",
+                         "            s += " + cur + "[i] * " + w + "[i * " + str(n_out) + " + j]",
+                         "        " + other + "[j] = s"])
+            cur, other = other, cur
+            size = n_out
+            k += 1
+        elif isinstance(layer, ReLU) or isinstance(layer, LeakyReLU):
+            low = "0.0" if isinstance(layer, ReLU) else cur + "[j] * " + _c_float(layer.slope)[:-1]
+            body.extend(["    for j in range(" + str(size) + "):",
+                         "        if " + cur + "[j] < 0.0:",
+                         "            " + cur + "[j] = " + low])
+        elif isinstance(layer, Sigmoid):
+            uses_math = true
+            body.extend(["    for j in range(" + str(size) + "):",
+                         "        " + cur + "[j] = 1.0 / (1.0 + math.exp(-" + cur + "[j]))"])
+        elif isinstance(layer, Tanh):
+            uses_math = true
+            body.extend(["    for j in range(" + str(size) + "):",
+                         "        " + cur + "[j] = math.tanh(" + cur + "[j])"])
+        elif isinstance(layer, Softmax):
+            uses_math = true
+            body.extend(["    top = " + cur + "[0]",
+                         "    for j in range(" + str(size) + "):",
+                         "        top = max(top, " + cur + "[j])",
+                         "    total = 0.0",
+                         "    for j in range(" + str(size) + "):",
+                         "        " + cur + "[j] = math.exp(" + cur + "[j] - top)",
+                         "        total += " + cur + "[j]",
+                         "    for j in range(" + str(size) + "):",
+                         "        " + cur + "[j] = " + cur + "[j] / total"])
+        elif isinstance(layer, Flatten) or isinstance(layer, Dropout) or isinstance(layer, Identity):
+            pass
+        else:
+            raise ValueError("to_sketch cannot translate " + type(layer) + " layers")
+    body.extend(["    for j in range(" + str(size) + "):", "        y[j] = " + cur + "[j]"])
+    out = ["# " + name + ": a model trained with CopperLang nn, written by nn.to_sketch. In a sketch next to it:",
+           "#     import " + name,
+           "#     " + name + "." + name + "_forward(inputs, outputs)   # lists of " + str(inputs) + " and " +
+           str(size) + " floats",
+           "#     k = " + name + "." + name + "_predict(inputs)          # the index of the largest output",
+           "# It runs in the board simulation as it is; compiled, its weights stay in flash on AVR."]
+    if uses_math:
+        out.append("import math")
+    out.extend(["", up + "_INPUTS = " + str(inputs), up + "_OUTPUTS = " + str(size), ""])
+    out.extend(head)
+    out.extend(["_" + name + "_a = [0.0] * " + str(width), "_" + name + "_b = [0.0] * " + str(width),
+                "_" + name + "_out = [0.0] * " + str(size), "", "",
+                "def " + name + "_forward(x, y):",
+                "    \"\"\"x: " + str(inputs) + " inputs; y gets the " + str(size) + " outputs\"\"\""])
+    out.extend(body)
+    out.extend(["", "", "def " + name + "_predict(x) -> int:",
+                "    \"\"\"the index of the largest output for the inputs x\"\"\"",
+                "    " + name + "_forward(x, _" + name + "_out)",
+                "    best = 0",
+                "    for j in range(" + str(size) + "):",
+                "        if _" + name + "_out[j] > _" + name + "_out[best]:",
+                "            best = j",
+                "    return best", ""])
+    return "\n".join(out)
+
+
 def to_c(model, name="model"):
     """C source that runs a trained model without CopperLang: weights as const arrays (in flash
     on AVR) and void <name>_forward(const float* input, float* output). The model is a

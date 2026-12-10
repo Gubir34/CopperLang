@@ -125,3 +125,30 @@ try:
     nn.to_c(cnn)
 except ValueError as e:
     print("ValueError:", e)
+
+# to_sketch: the model as CopperLang for a microcontroller sketch; run here, it agrees with it
+def sketch_agrees(net, inputs, name):
+    ns = {}
+    exec(nn.to_sketch(net, name), ns)
+    forward = ns[name + "_forward"]
+    out = [0.0] * ns[name.upper() + "_OUTPUTS"]
+    worst = 0.0
+    with nn.no_grad():
+        expected = net(T.tensor(inputs)).data.tolist()
+    for row, want in zip(inputs, expected):
+        forward(row, out)
+        for a, b in zip(out, want):
+            worst = abs(a - b) if abs(a - b) > worst else worst
+    return ns[name.upper() + "_INPUTS"], len(out), worst < 1e-5, ns[name + "_predict"](inputs[0])
+
+print("to_sketch xor:", sketch_agrees(model, X.tolist(), "xor"))
+T.seed(3)
+mixed = nn.Sequential(nn.Linear(3, 5), nn.LeakyReLU(0.1), nn.Dropout(0.5), nn.Linear(5, 4, bias=false), nn.ReLU(),
+                      nn.Linear(4, 3), nn.Softmax())
+mixed.eval()
+print("to_sketch mixed:", sketch_agrees(mixed, (T.rand(6, 3) * 4 - 2).tolist(), "mixed"))
+print([line for line in nn.to_sketch(mixed, "mixed").split("\n") if line.startswith("def ") or "_INPUTS =" in line])
+try:
+    nn.to_sketch(cnn)
+except ValueError as e:
+    print("ValueError:", e)
