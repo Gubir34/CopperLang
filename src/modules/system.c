@@ -28,6 +28,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+#ifdef __ANDROID__
+#define SHELL_PATH "/system/bin/sh"      /* Android has no /bin/sh */
+#else
+#define SHELL_PATH "/bin/sh"
+#endif
 #endif
 
 #include "../builtins.h"
@@ -83,7 +88,7 @@ static bool buildArgv(Value cmd, bool shell, Argv* out) {
             out->argv[out->argc++] = dupStr("cmd.exe", 7);
             out->argv[out->argc++] = dupStr("/c", 2);
 #else
-            out->argv[out->argc++] = dupStr("/bin/sh", 7);
+            out->argv[out->argc++] = dupStr(SHELL_PATH, strlen(SHELL_PATH));
             out->argv[out->argc++] = dupStr("-c", 2);
 #endif
         }
@@ -333,7 +338,7 @@ NATIVE(sp_run) {
         /* shell=true with a list: the shell runs the first item with the rest as its arguments */
 #ifndef _WIN32
         char** nv = (char**)malloc(sizeof(char*) * (size_t)(a.argc + 3));
-        nv[0] = dupStr("/bin/sh", 7);
+        nv[0] = dupStr(SHELL_PATH, strlen(SHELL_PATH));
         nv[1] = dupStr("-c", 2);
         for (int i = 0; i <= a.argc; i++) nv[i + 2] = a.argv[i];
         free(a.argv);
@@ -705,7 +710,7 @@ NATIVE(sp_spawn) {
     }
     if (shell && !IS_STRING(cmd)) {
         char** nv = (char**)malloc(sizeof(char*) * (size_t)(a.argc + 3));
-        nv[0] = dupStr("/bin/sh", 7);
+        nv[0] = dupStr(SHELL_PATH, strlen(SHELL_PATH));
         nv[1] = dupStr("-c", 2);
         for (int i = 0; i <= a.argc; i++) nv[i + 2] = a.argv[i];
         free(a.argv);
@@ -1030,6 +1035,8 @@ static ObjModule* initSys(void) {
     const char* platform = "esp32";
 #elif defined(__APPLE__)
     const char* platform = "darwin";
+#elif defined(__ANDROID__)
+    const char* platform = "android";
 #else
     const char* platform = "linux";
 #endif

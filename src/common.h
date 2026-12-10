@@ -30,6 +30,8 @@
   #define COPPER_OS "windows"
 #elif defined(__APPLE__)
   #define COPPER_OS "macos"
+#elif defined(__ANDROID__)
+  #define COPPER_OS "android"
 #elif defined(__linux__)
   #define COPPER_OS "linux"
 #else

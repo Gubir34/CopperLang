@@ -138,7 +138,11 @@ void dynlib_close(void* lib) {
 
 char* dynlib_tempDir(void) {
     const char* t = getenv("TMPDIR");
+#ifdef __ANDROID__
+    if (!t || !*t) t = "/data/local/tmp";   /* Android has no /tmp; Termux sets TMPDIR */
+#else
     if (!t || !*t) t = "/tmp";
+#endif
     char* r = (char*)malloc(strlen(t) + 1);
     strcpy(r, t);
     size_t n = strlen(r);
@@ -170,7 +174,7 @@ static void* openFd(int fd, const char* path, const char* data, size_t length, c
 void* dynlib_openBytes(const char* data, size_t length, const char* tag, char* err, size_t errSize) {
     char path[4096];
     int fd;
-#if defined(__linux__) && defined(MFD_CLOEXEC)
+#if defined(__linux__) && defined(MFD_CLOEXEC) && (!defined(__ANDROID__) || __ANDROID_API__ >= 30)
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
 #endif

@@ -36,7 +36,7 @@ def gettempdir():
         if sys.platform == "win32":
             candidates.extend([os.path.expanduser("~\\AppData\\Local\\Temp"), "C:\\TEMP", "C:\\TMP"])
         else:
-            candidates.extend(["/tmp", "/var/tmp", "/usr/tmp"])
+            candidates.extend(["/tmp", "/var/tmp", "/usr/tmp", "/data/local/tmp"])   # the last: Android
         candidates.append(os.getcwd())
         for d in candidates:
             if os.path.isdir(d):
