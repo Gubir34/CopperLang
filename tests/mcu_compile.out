@@ -29,3 +29,14 @@ bad.cppr:4: error: unexpected indentation
 CompileError: error: unknown target 'z80' (one of host, avr, esp32)
 guard: true false false
 bad.cppr:1: error: on a microcontroller __name__ only works as if __name__ == "__main__":
+avr 9 -> ok
+avr 20 -> pins.cppr:4: error: an Uno or a Nano has pins 0 to 19 (A0 to A5 are 14 to 19), not 20
+avr 14 -> ok
+esp32 9 -> pins.cppr:4: error: GPIO 9 is wired to the flash chip on ESP32 modules: pick another pin
+esp32 25 -> ok
+esp32 2 -> pins.cppr:4: error: analog_read() on an ESP32 takes an ADC1 pin, 32 to 39 (A0 is 36), not 2
+esp32 35 -> pins.cppr:4: error: GPIO 35 is input only on an ESP32
+esp32 39 -> pins.cppr:4: error: GPIO 39 has no pull-up on an ESP32: add a resistor and use INPUT
+esp32 40 -> pins.cppr:4: error: the ESP32 has no GPIO 40
+esp32 0 -> ok
+host 99 -> ok

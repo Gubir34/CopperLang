@@ -739,6 +739,9 @@ _BOARD = {
     "stop": ("cp_stop", [], "void"),
 }
 _BOARD_DEFAULTS = {"tone": [nil, nil, 0]}
+# what a board function does with its pin, for the checks of constant pin numbers
+_PIN_USE = {"pin_mode": "mode", "digital_write": "out", "digital_read": "in", "analog_read": "adc",
+            "analog_write": "out", "tone": "out", "no_tone": "out"}
 _BOARD_CONSTS = {"HIGH": 1, "LOW": 0, "INPUT": 0, "OUTPUT": 1, "INPUT_PULLUP": 2}
 
 _MATH1 = {"sqrt": "sqrtf", "sin": "sinf", "cos": "cosf", "tan": "tanf", "asin": "asinf", "acos": "acosf",
@@ -1202,6 +1205,34 @@ class _Compiler:
                 self.err("use print() and serial_read() for the serial port", func)
         self.err("only functions can be called here (no methods in the microcontroller subset)", func)
 
+    def check_pin(self, what, call):
+        """A constant pin number that the target board does not have, or cannot use this way."""
+        p = self.const_int(call.args[0]) if call.args else nil
+        if p is nil or self.target == "host":
+            return
+        use = _PIN_USE[what]
+        if use == "mode":
+            mode = self.const_int(call.args[1]) if len(call.args) > 1 else nil
+            use = "out" if mode == 1 else "pullup" if mode == 2 else "in"
+        at = call.args[0]
+        if self.target == "avr":
+            if use == "adc":
+                if not (0 <= p <= 7 or 14 <= p <= 21):
+                    self.err("analog_read() takes A0 to A5 (A6 and A7 on a Nano), not pin " + str(p), at)
+            elif not (0 <= p <= 19):
+                self.err("an Uno or a Nano has pins 0 to 19 (A0 to A5 are 14 to 19), not " + str(p), at)
+        elif self.target == "esp32":
+            if p < 0 or p > 39 or p in (20, 24, 28, 29, 30, 31):
+                self.err("the ESP32 has no GPIO " + str(p), at)
+            if 6 <= p <= 11:
+                self.err("GPIO " + str(p) + " is wired to the flash chip on ESP32 modules: pick another pin", at)
+            if use == "adc" and not (32 <= p <= 39):
+                self.err("analog_read() on an ESP32 takes an ADC1 pin, 32 to 39 (A0 is 36), not " + str(p), at)
+            if use == "out" and p >= 34:
+                self.err("GPIO " + str(p) + " is input only on an ESP32", at)
+            if use == "pullup" and p >= 34:
+                self.err("GPIO " + str(p) + " has no pull-up on an ESP32: add a resistor and use INPUT", at)
+
     def bind_args(self, f, call):
         """the argument nodes of a call to a user function, in parameter order (defaults filled in)"""
         args = list(call.args)
@@ -1270,6 +1301,8 @@ class _Compiler:
                     if t == "float":
                         self.err(what + "() takes ints: convert with int()", a)
                     self.err(what + "() takes ints, not a " + _tname(t), a)
+            if what in _PIN_USE:
+                self.check_pin(what, e)
             return ret
         if kind == "math":
             name = what
@@ -1975,16 +2008,25 @@ class _Compiler:
             self.emit("} }")
             return
         at = self.type_of(it, fn)
-        if it.kind != "name":
-            self.err("loop over a list variable", it)
+        literal = it.kind == "list" or (it.kind == "binop" and it.op == "*" and it.left.kind == "list")
+        if it.kind == "name":
+            src = self.expr(it, fn)
+        elif literal:                     # for x in [1, 5, 15]: the items go in a temporary array first
+            src = self.new_temp()
+            self.emit("{ " + self.ctype(at[1]) + " " + src + "[" + str(at[2]) + "];")
+            self.array_assign(src, at, it, fn)
+        else:
+            self.err("for loops go over range(), a list or a list variable", it)
         i = self.new_temp()
         self.emit("for (int " + i + " = 0; " + i + " < " + str(at[2]) + "; " + i + "++) {")
         self.depth += 1
         tt = self.lookup(st.target, fn, st)
-        self.emit(var + " = " + self.conv(self.expr(it, fn) + "[" + i + "]", at[1], tt) + ";")
+        self.emit(var + " = " + self.conv(src + "[" + i + "]", at[1], tt) + ";")
         self.depth -= 1
         self.block(st.body, fn)
         self.emit("}")
+        if literal:
+            self.emit("}")
 
     def print_call(self, e, fn):
         sep = " "
@@ -2338,7 +2380,7 @@ def build(path, target="host", out=nil, emit_c=nil, mcu="atmega328p", f_cpu=1600
         write_file(_os.path.join(main_dir, "CMakeLists.txt"),
                    "idf_component_register(SRCS \"main.c\" INCLUDE_DIRS \".\" PRIV_REQUIRES driver esp_adc esp_timer)\n")
         write_file(_os.path.join(main_dir, "main.c"), code)
-        write_file(_os.path.join(folder, "sdkconfig.defaults"), "CONFIG_ESP_TASK_WDT_PANIC=n\n")
+        write_file(_os.path.join(folder, "sdkconfig.defaults"), "CONFIG_ESP_TASK_WDT_PANIC=n\nCONFIG_FREERTOS_HZ=1000\n")
         return folder
     raise CompileError("unknown target " + repr(target))
 

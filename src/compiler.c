@@ -146,21 +146,29 @@ static Token* tok(int i) {
 #define CUR (tok(P.pos))
 #define PREV (tok(P.pos - 1))
 
+static char lastError[512];
+static bool quietErrors;
+
+void compilerSetQuiet(bool quiet) { quietErrors = quiet; }
+const char* compilerLastError(void) { return lastError; }
+
 static void errorAt(Token* t, const char* msg) {
-    fprintf(stderr, "%s:%d: SyntaxError: ", P.path ? P.path : "<input>", t->line);
+    char detail[400];
     if (t->type == T_ERROR) {
-        fprintf(stderr, "%.*s\n", t->length, t->start);
+        snprintf(detail, sizeof detail, "%.*s", t->length, t->start);
     } else if (t->type == T_EOF) {
-        fprintf(stderr, "%s (at end of file)\n", msg);
+        snprintf(detail, sizeof detail, "%s (at end of file)", msg);
     } else if (t->type == T_NEWLINE) {
-        fprintf(stderr, "%s (at end of line)\n", msg);
+        snprintf(detail, sizeof detail, "%s (at end of line)", msg);
     } else if (t->type == T_INDENT) {
-        fprintf(stderr, "%s (unexpected indent)\n", msg);
+        snprintf(detail, sizeof detail, "%s (unexpected indent)", msg);
     } else if (t->type == T_DEDENT) {
-        fprintf(stderr, "%s (unexpected dedent)\n", msg);
+        snprintf(detail, sizeof detail, "%s (unexpected dedent)", msg);
     } else {
-        fprintf(stderr, "%s (near '%.*s')\n", msg, t->length, t->start);
+        snprintf(detail, sizeof detail, "%s (near '%.*s')", msg, t->length, t->start);
     }
+    snprintf(lastError, sizeof lastError, "%s (%s, line %d)", detail, P.path ? P.path : "<input>", t->line);
+    if (!quietErrors) fprintf(stderr, "%s:%d: SyntaxError: %s\n", P.path ? P.path : "<input>", t->line, detail);
     longjmp(P.onError, 1);
 }
 

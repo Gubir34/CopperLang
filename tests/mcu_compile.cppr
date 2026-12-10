@@ -93,3 +93,14 @@ if "__main__" != __name__:
 g = mcu.compile(guarded, "host", "guarded.cppr")
 print("guard:", "for (int32_t n = 0; n < 2; n++) {" in g, "imported" in g, "never on a board" in g)
 print(mcu.check("print(__name__)\n", "host", "bad.cppr"))
+
+# pin numbers the board does not have, or cannot use that way (constants only)
+sketch = "from board import *\nLED = {}\ndef setup():\n    {}\ndef loop():\n    stop()\nrun(setup, loop)\n"
+for target, led, line in [("avr", 9, "pin_mode(LED, OUTPUT)"), ("avr", 20, "pin_mode(LED, OUTPUT)"),
+                          ("avr", 14, "x = analog_read(LED + 7)"), ("esp32", 9, "pin_mode(LED, OUTPUT)"),
+                          ("esp32", 25, "analog_write(LED, 128)"), ("esp32", 2, "x = analog_read(LED)"),
+                          ("esp32", 35, "digital_write(LED, HIGH)"), ("esp32", 39, "pin_mode(LED, INPUT_PULLUP)"),
+                          ("esp32", 40, "x = digital_read(LED)"), ("esp32", 0, "p = LED\n    p += 9\n    pin_mode(p, OUTPUT)"),
+                          ("host", 99, "pin_mode(LED, OUTPUT)")]:
+    err = mcu.check(sketch.format(led, line), target, "pins.cppr")
+    print(target, led, "->", err if err is not nil else "ok")

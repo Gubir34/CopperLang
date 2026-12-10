@@ -2278,6 +2278,8 @@ void registerNativeModule(const char* name, NativeModuleInit init) {
     }
 }
 
+static bool runModuleFunction(ObjFunction* fn, ObjModule* module);
+
 static void bindModule(ObjFunction* fn, ObjModule* module) {
     fn->module = module;
     for (int i = 0; i < fn->chunk.constants.count; i++) {
@@ -2285,6 +2287,8 @@ static void bindModule(ObjFunction* fn, ObjModule* module) {
         if (IS_FUNCTION(v)) bindModule(AS_FUNCTION(v), module);
     }
 }
+
+bool vm_runModuleFunction(ObjFunction* fn, ObjModule* module) { return runModuleFunction(fn, module); }
 
 static bool runModuleFunction(ObjFunction* fn, ObjModule* module) {
     bindModule(fn, module);

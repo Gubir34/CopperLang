@@ -26,15 +26,15 @@ class BoardError(Exception):
 class Board:
     """A connection to the REPL of a board running CopperLang."""
 
-    def __init__(self, port=nil, baudrate=115200, timeout=10):
+    def __init__(self, port=nil, baudrate=115200, timeout=10, flash_timeout=60):
         if port is nil:
             port = _serial.find()
             if port is nil:
                 raise BoardError("no serial port found: give the port (--port)")
         self.port = port
         self.timeout = timeout
+        self.flash_timeout = flash_timeout     # writing to flash can take seconds (erasing sectors)
         self.serial = _serial.Serial(port, baudrate, timeout=0.05)
-        self._counter = 0
         self.last_prompt = PROMPT
         self.interrupt()
 
@@ -108,35 +108,43 @@ class Board:
     def ls(self, folder="/fs"):
         return sorted(self.eval("__import__('os').listdir(" + _json.dumps(folder) + ")"))
 
+    def _pieces(self, text, size=300):
+        """text cut into pieces that stay under size characters once written as JSON strings"""
+        out = []
+        piece = []
+        n = 0
+        for ch in text:
+            encoded = len(_json.dumps(ch)) - 2
+            if n + encoded > size and piece:
+                out.append("".join(piece))
+                piece = []
+                n = 0
+            piece.append(ch)
+            n += encoded
+        if piece:
+            out.append("".join(piece))
+        return out
+
+    def _send_checked(self, line, timeout=nil):
+        out = self.send_line(line, timeout)
+        if "Traceback" in out or "Error" in out:
+            raise BoardError(out.strip())
+        return out
+
     def put(self, path, name=nil):
         """Copies a file to the board's /fs (under name, else its own name); returns the board path."""
         content = read_file(path)
         target = name if name is not nil else _os.path.basename(path)
         if not target.startswith("/"):
             target = "/fs/" + target
-        self.send_line("_f = open(" + _json.dumps(target) + ", 'w')")
-        piece = []
-        size = 0
-        for ch in content:
-            encoded = len(_json.dumps(ch)) - 2
-            if size + encoded > 300:
-                self._write_piece("".join(piece))
-                piece = []
-                size = 0
-            piece.append(ch)
-            size += encoded
-        if piece:
-            self._write_piece("".join(piece))
-        self.send_line("_f.close()")
+        self._send_checked("_f = open(" + _json.dumps(target) + ", 'w')", self.flash_timeout)
+        for piece in self._pieces(content):
+            self._send_checked("_f.write(" + _json.dumps(piece) + ")", self.flash_timeout)
+        self._send_checked("_f.close()", self.flash_timeout)
         written = self.eval("len(read_file(" + _json.dumps(target) + "))")
         if written != len(content):
             raise BoardError("copying " + path + " failed (" + str(written) + " of " + str(len(content)) + " characters)")
         return target
-
-    def _write_piece(self, text):
-        out = self.send_line("_f.write(" + _json.dumps(text) + ")")
-        if "Error" in out:
-            raise BoardError(out.strip())
 
     def get(self, name):
         if not name.startswith("/"):
@@ -146,16 +154,14 @@ class Board:
     def rm(self, name):
         if not name.startswith("/"):
             name = "/fs/" + name
-        self.eval("__import__('os').remove(" + _json.dumps(name) + ") or 0")
+        self._send_checked("__import__('os').remove(" + _json.dumps(name) + ")", self.flash_timeout)
 
     def run(self, path, echo=nil, timeout=3600):
-        """Runs a program on the board (copied to /fs first), showing its output as it comes."""
-        self._counter += 1
-        # the copies of runs that were cut short
-        self.send_line("for _n in __import__('os').listdir('/fs'):\r    if _n.startswith('_run_'):\r" +
-                       "        __import__('os').remove('/fs/' + _n)\r")
-        module = "_run_" + str(int(_time.time() * 1000) % 1000000) + "_" + str(self._counter)
-        target = self.put(path, module + ".cppr")
+        """Runs a program on the board as its main program (__name__ is "__main__"), from memory:
+        nothing is written to the flash. Its output is shown as it comes."""
+        self._send_checked("_src = []")
+        for piece in self._pieces(read_file(path)):
+            self._send_checked("_src.append(" + _json.dumps(piece) + ")")
         state = {"started": false, "held": ""}
 
         def show(piece):
@@ -172,14 +178,39 @@ class Board:
             if len(text) > keep and echo is not nil:
                 echo(text[:-keep])
 
-        out = self.send_line("_ = __import__(" + _json.dumps(module) + ")", timeout, show)
-        self.send_line("__import__('os').remove(" + _json.dumps(target) + ")")
+        out = self.send_line("_s = ''.join(_src); _src = nil; exec(_s, {'__name__': '__main__', '__file__': " +
+                             _json.dumps(_os.path.basename(path)) + "})", timeout, show)
+        self.send_line("_s = nil")
         return out
 
-    def reboot(self):
-        """A soft reboot (as Ctrl-D at the prompt)."""
+    def reboot(self, echo=nil, timeout=15):
+        """Restarts the board (as Ctrl-D at the prompt). echo gets what it prints from the CopperLang
+        banner on, the output of /fs/main.cppr among it. Returns true once the prompt is back, false
+        while main.cppr still runs when timeout runs out."""
         self.serial.write([4])
-        self._read_until([PROMPT], timeout=30)
+        state = {"seen": false, "held": ""}
+
+        def show(piece):
+            text = state["held"] + piece
+            if not state["seen"]:
+                at = text.find("CopperLang ")
+                if at < 0:
+                    state["held"] = text[-16:]      # the banner may come in two pieces
+                    return
+                text = text[at:]
+                state["seen"] = true
+            keep = len(PROMPT)
+            state["held"] = text[-keep:] if len(text) > keep else text
+            if len(text) > keep and echo is not nil:
+                echo(text[:-keep])
+
+        try:
+            self._read_until([PROMPT], timeout, show)
+            return true
+        except BoardError:
+            if state["seen"] and echo is not nil:
+                echo(state["held"])
+            return false
 
 
 def _print_piece(text):
@@ -246,7 +277,9 @@ def main(argv=nil):
                     b.interrupt()
                     print()
             elif command == "reboot":
-                b.reboot()
+                if not b.reboot(echo=_print_piece):
+                    print("\n(main.cppr is still running; any copper board command stops it with Ctrl-C)",
+                          file=_sys.stderr)
             elif command == "repl":
                 print("connected to " + b.port + " (Ctrl-D quits)")
                 while true:

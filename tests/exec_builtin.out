@@ -1,0 +1,13 @@
+in this module: 42
+in a dict: 15 true true false 11
+imports work: {"a": [1, 2]}
+a global of this module
+SyntaxError: expected an expression (at end of line) (<string>, line 1)
+SyntaxError: expected parameter name (near ':') (<string>, line 1)
+SyntaxError: expected an indented block (near 'print') (<string>, line 2)
+NameError: name 'undefined_name' is not defined - a was still set: 1
+ZeroDivisionError: division by zero
+TypeError: exec() argument 1 must be str, not int
+TypeError: exec() takes a dict for globals, not list
+a __file__ names the source: expected an expression (at end of line) (named.cppr, line 2)
+true

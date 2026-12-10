@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "builtins.h"
+#include "compiler.h"
 #include "memory.h"
 #include "object.h"
 #include "platform.h"
@@ -138,6 +139,7 @@ NATIVE(n_len) {
  * CopperLang has no separate bytes type: byte data is a list (or tuple) of ints 0..255.
  * str.encode() produces one, str(data, encoding) decodes one. */
 static ObjClass* unicodeEncodeError;
+static ObjClass* syntaxError;
 static ObjClass* unicodeDecodeError;
 
 typedef enum { ENC_UTF8, ENC_ASCII, ENC_LATIN1 } TextEncoding;
@@ -1068,6 +1070,53 @@ NATIVE(n_globals) {
     tableAddAll(&m->globals, &d->table);
     vm_popRoot();
     RETURN(OBJ_VAL(d));
+}
+
+/* exec(source, globals=nil): runs CopperLang source. Without globals it runs in the caller's
+   module; with a dict it runs in a namespace made from that dict, and the names it defines go
+   back into the dict (exec(code, {"__name__": "__main__"}) runs a program as the main one). */
+NATIVE(n_exec) {
+    UNUSED;
+    ObjString* src;
+    if (!argString(args[0], "exec", 1, &src)) return false;
+    ObjDict* d = NULL;
+    if (argc > 1 && !IS_NIL(args[1])) {
+        if (!IS_DICT(args[1])) return vm_raise(vm.typeError, "exec() takes a dict for globals, not %s", valueTypeName(args[1]));
+        d = AS_DICT(args[1]);
+    }
+    ObjModule* m;
+    if (d == NULL) {
+        m = vm.frames[vm.frameCount - 1].closure->function->module;
+    } else {
+        /* a "__file__" in the dict names the source in tracebacks and syntax errors */
+        ObjString* path = copyString("__file__", 8);
+        vm_pushRoot(OBJ_VAL(path));     /* the next allocation can collect */
+        Value file;
+        bool named = tableGetStr(&d->table, path, &file) && IS_STRING(file);
+        vm_popRoot();
+        path = named ? AS_STRING(file) : copyString("<string>", 8);
+        vm_pushRoot(OBJ_VAL(path));
+        ObjString* name = copyString("<exec>", 6);
+        vm_pushRoot(OBJ_VAL(name));
+        m = newModule(name, path);
+        vm_popRoot();
+        vm_popRoot();
+    }
+    vm_pushRoot(OBJ_VAL(m));
+    if (d != NULL) tableAddAll(&d->table, &m->globals);
+    compilerSetQuiet(true);
+    ObjFunction* fn = compile(src->chars, d != NULL ? m->path->chars : "<string>", m, false);
+    compilerSetQuiet(false);
+    bool ok;
+    if (fn == NULL) {
+        ok = vm_raise(syntaxError, "%s", compilerLastError());
+    } else {
+        ok = vm_runModuleFunction(fn, m);
+    }
+    if (d != NULL) tableAddAll(&m->globals, &d->table);   /* what it defined, even when it failed */
+    vm_popRoot();
+    if (!ok) return false;
+    RETURN(NIL_VAL);
 }
 
 /* ---------------- Error class ---------------- */
@@ -2217,6 +2266,7 @@ void initBuiltins(void) {
     defineNative(b, "exit", n_exit, 0, 1);
     defineNative(b, "iter", n_iter, 1, 1);
     defineNative(b, "globals", n_globals, 0, 0);
+    defineNative(b, "exec", n_exec, 1, 2);
     defineNative(b, "read_file", n_read_file, 1, 1);
     defineNative(b, "write_file", n_write_file, 2, 2);
     defineNative(b, "append_file", n_append_file, 2, 2);
@@ -2243,6 +2293,8 @@ void initBuiltins(void) {
     /* not an Exception: `except Exception` lets Ctrl-C through, as in Python */
     vm.keyboardInterrupt = errorSub("KeyboardInterrupt", baseException);
     defineValue(b, "RuntimeError", OBJ_VAL(errorSub("RuntimeError", vm.errorClass)));
+    syntaxError = errorSub("SyntaxError", vm.errorClass);
+    vm_addObjRoot((Obj**)&syntaxError);
     ObjClass* unicodeError = errorSub("UnicodeError", vm.valueError);
     unicodeEncodeError = errorSub("UnicodeEncodeError", unicodeError);
     unicodeDecodeError = errorSub("UnicodeDecodeError", unicodeError);

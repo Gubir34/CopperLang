@@ -243,6 +243,8 @@ ObjModule* vm_importFrom(ObjString* name, const char* fromDir);
 bool vm_isNativeModule(const char* name);   /* built in: native or embedded standard library */
 /* Compile and run CopperLang source inside an existing module (used by native modules' preludes). */
 bool vm_runSourceInModule(const char* source, const char* path, ObjModule* module);
+/* runs a compiled top-level function in module (its functions are bound to it first) */
+bool vm_runModuleFunction(ObjFunction* fn, ObjModule* module);
 
 void initBuiltins(void);
 

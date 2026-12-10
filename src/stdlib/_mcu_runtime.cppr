@@ -487,7 +487,10 @@ CP_FN void cp_putc(char c) { putchar(c); }
 CP_FN void cp_flush(void) { fflush(stdout); }
 CP_FN void cp_init(void) {}
 
+/* GPIO 6-11 run the flash chip on ESP32 modules: touching them stops the program */
+CP_FN bool cp_pin_ok(int32_t p) { return p >= 0 && p < GPIO_NUM_MAX && !(p >= 6 && p <= 11) && GPIO_IS_VALID_GPIO(p); }
 CP_FN void cp_pin_mode(int32_t p, int32_t m) {
+    if (!cp_pin_ok(p)) return;
     gpio_reset_pin((gpio_num_t)p);
     gpio_set_direction((gpio_num_t)p, m == 1 ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT);
     gpio_set_pull_mode((gpio_num_t)p, m == 2 ? GPIO_PULLUP_ONLY : GPIO_FLOATING);
@@ -506,11 +509,12 @@ CP_FN void cp_pwm_off(int32_t p) {
 }
 
 CP_FN void cp_digital_write(int32_t p, int32_t v) {
+    if (!cp_pin_ok(p)) return;
     cp_pwm_off(p);
     gpio_set_level((gpio_num_t)p, v ? 1 : 0);
 }
 
-CP_FN int32_t cp_digital_read(int32_t p) { return gpio_get_level((gpio_num_t)p); }
+CP_FN int32_t cp_digital_read(int32_t p) { return cp_pin_ok(p) ? gpio_get_level((gpio_num_t)p) : 0; }
 
 static adc_oneshot_unit_handle_t cp_adc1;
 
@@ -534,6 +538,7 @@ CP_FN int32_t cp_analog_read(int32_t p) {
 }
 
 CP_FN void cp_analog_write(int32_t p, int32_t v) {
+    if (!cp_pin_ok(p) || !GPIO_IS_VALID_OUTPUT_GPIO(p)) return;
     if (!cp_ledc_ready) {
         for (int i = 0; i < LEDC_CHANNEL_MAX; i++) cp_ledc_pins[i] = -1;
         ledc_timer_config_t t = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_8_BIT,
@@ -562,10 +567,15 @@ CP_FN void cp_yield(void) {   /* let the idle task run now and then (the task wa
     if (now - cp_last_yield > 100000) { vTaskDelay(1); cp_last_yield = esp_timer_get_time(); }
 }
 
-CP_FN void cp_delay(int32_t ms) {
+CP_FN void cp_delay(int32_t ms) {   /* at least ms, like Arduino: sleep whole ticks, then wait out the rest */
     if (ms <= 0) return;
-    if (ms >= (int32_t)portTICK_PERIOD_MS) vTaskDelay((TickType_t)(ms / portTICK_PERIOD_MS));
-    esp_rom_delay_us((uint32_t)(ms % portTICK_PERIOD_MS) * 1000u);
+    int64_t end = esp_timer_get_time() + (int64_t)ms * 1000;
+    const int64_t tick = (int64_t)portTICK_PERIOD_MS * 1000;
+    int64_t left;
+    while ((left = end - esp_timer_get_time()) > 0) {
+        if (left > 2 * tick) vTaskDelay((TickType_t)(left / tick - 1));
+        else esp_rom_delay_us((uint32_t)left);
+    }
     cp_last_yield = esp_timer_get_time();
 }
 CP_FN void cp_delay_us(int32_t us) {
@@ -593,7 +603,7 @@ CP_FN int32_t cp_serial_read(void) {
 }
 
 CP_FN void cp_tone(int32_t pin, int32_t freq, int32_t ms) {
-    if (freq <= 0) return;
+    if (freq <= 0 || !cp_pin_ok(pin) || !GPIO_IS_VALID_OUTPUT_GPIO(pin)) return;
     ledc_timer_config_t t = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
                              .timer_num = LEDC_TIMER_1, .freq_hz = (uint32_t)freq, .clk_cfg = LEDC_AUTO_CLK};
     ledc_timer_config(&t);

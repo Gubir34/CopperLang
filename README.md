@@ -184,7 +184,9 @@ Things that differ from Python on purpose:
 Built-in functions include `print`, `input`, `open`, `len`, `range`, `enumerate`, `zip`,
 `map`, `filter`, `sorted`, `reversed`, `min`/`max`, `sum`, `any`/`all`, `next`, `iter`,
 `tuple`, `set`, `divmod`, `pow`, `format`, `hash`, `isinstance`/`issubclass`,
-`getattr`/`setattr`, `dir`, `vars`, `read_file`, `write_file` and more.
+`getattr`/`setattr`, `dir`, `vars`, `globals`, `exec`, `read_file`, `write_file` and more.
+`exec(source)` runs code in the calling module; `exec(source, {"__name__": "__main__"})` runs
+it in a namespace made from the dict, and a syntax error in it raises `SyntaxError`.
 
 Your own modules are plain `.cppr` files: `import helpers` loads `helpers.cppr` and
 `import pkg.mod` loads `pkg/mod.cppr` (or `pkg/mod/__init__.cppr`). They are looked up in
@@ -438,14 +440,20 @@ for level in [100, 700, 300]:
   values, assignments and calls, `if`/`elif`/`else`, `while`, `for` over `range()` or a list,
   `global`, `print` with f-strings and format specs, `math`, and `min`, `max`, `sum`, `abs`,
   `round`, `len`, `int`, `float`. `//`, `%` and `round` follow Python's rules, and the compiled
-  program prints what the simulation prints. Classes, dicts, building strings and exceptions
-  are outside the subset; the compiler says so, with the line.
+  program prints what the simulation prints, with one difference: a variable or a list that
+  holds both ints and floats is a float on the board, so its ints print as `3.0`. Classes,
+  dicts, building strings and exceptions are outside the subset; the compiler says so, with
+  the line.
 * `board`: `pin_mode`, `digital_write`, `digital_read`, `analog_read`, `analog_write` (PWM),
   `delay`, `delay_us`, `millis`, `micros`, `serial_begin`, `serial_available`, `serial_read`,
   `tone`, `random_int`, `map_range`, `clamp`, `stop`, and `HIGH`, `LOW`, `INPUT`, `OUTPUT`,
   `INPUT_PULLUP`, `LED_BUILTIN`, `A0` to `A5`. In the simulation, `set_input` (a pressed button
   wins over `INPUT_PULLUP`), `set_analog`, `feed_serial`, `pin`, `trace`, `realtime` and `reset`
   drive the inputs and show the outputs.
+* Pin numbers are the board's own, and the compiler checks the constant ones: an Uno or a Nano
+  has pins 0 to 19; on an ESP32, pins 6 to 11 belong to the flash chip, 34 to 39 are inputs
+  without pull-ups, and `analog_read` takes 32 to 39 (`A0` is 36, `LED_BUILTIN` is 2). A sketch
+  for an Uno usually needs other pin numbers on an ESP32.
 * AVR builds need avr-gcc and avr-libc (`apt install gcc-avr avr-libc`, `brew install avr-gcc`,
   or the copy in the Arduino IDE) and avrdude for `--flash`; `print` sends through an
   interrupt-driven buffer, so it does not stall the sketch. ESP32 builds need ESP-IDF 5.
@@ -486,6 +494,11 @@ copper board put main.cppr --port /dev/ttyUSB0     # copy to /fs (main.cppr runs
 copper board run blink.cppr --port /dev/ttyUSB0    # run now, with the output here
 copper board ls --port /dev/ttyUSB0                # also: get, rm, repl, reboot
 ```
+
+  `run` sends the program to the board's memory and runs it there as the main program
+  (`__name__ == "__main__"`), so nothing is written to the flash; Ctrl-C stops it. `reboot`
+  shows what the board prints as it starts, the output of `main.cppr` among it. Pins 6 to 11
+  (the flash chip) raise `ValueError`, as do output uses of the input-only pins 34 to 39.
 
 ## ffi: C libraries
 

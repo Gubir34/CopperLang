@@ -30,7 +30,20 @@ static bool pinArg(Value v, const char* fname, int* out) {
     if (!argInt(v, fname, 1, &p)) return false;
     if (p < 0 || p >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO((gpio_num_t)p))
         return vm_raise(vm.valueError, "%s(): GPIO %lld does not exist on this chip", fname, (long long)p);
+#if CONFIG_IDF_TARGET_ESP32
+    if (p >= 6 && p <= 11)   /* touching them stops the flash, and the program with it */
+        return vm_raise(vm.valueError, "%s(): GPIO %lld is wired to the flash chip on ESP32 modules: pick another pin",
+                        fname, (long long)p);
+#endif
     *out = (int)p;
+    return true;
+}
+
+/* a pin that drives something: not one of the input-only pins (34-39 on an ESP32) */
+static bool outPinArg(Value v, const char* fname, int* out) {
+    if (!pinArg(v, fname, out)) return false;
+    if (!GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)*out))
+        return vm_raise(vm.valueError, "%s(): GPIO %d is input only", fname, *out);
     return true;
 }
 
@@ -82,6 +95,10 @@ NATIVE(b_pin_mode) {
     int64_t mode;
     if (!pinArg(args[0], "pin_mode", &pin) || !argInt(args[1], "pin_mode", 2, &mode)) return false;
     if (mode < 0 || mode > 3) return vm_raise(vm.valueError, "pin_mode takes INPUT, OUTPUT, INPUT_PULLUP or INPUT_PULLDOWN");
+    if (mode == 1 && !GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)pin))
+        return vm_raise(vm.valueError, "pin_mode(): GPIO %d is input only", pin);
+    if (mode > 1 && !GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)pin))
+        return vm_raise(vm.valueError, "pin_mode(): GPIO %d has no pull resistors: add one and use INPUT", pin);
     pwmOff(pin);
     gpio_reset_pin((gpio_num_t)pin);
     gpio_set_direction((gpio_num_t)pin, mode == 1 ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT);
@@ -92,7 +109,7 @@ NATIVE(b_pin_mode) {
 NATIVE(b_digital_write) {
     UNUSED;
     int pin;
-    if (!pinArg(args[0], "digital_write", &pin)) return false;
+    if (!outPinArg(args[0], "digital_write", &pin)) return false;
     pwmOff(pin);
     bool on = IS_BOOL(args[1]) ? AS_BOOL(args[1]) : !(IS_INT(args[1]) && AS_INT(args[1]) == 0);
     gpio_set_level((gpio_num_t)pin, on ? 1 : 0);
@@ -137,7 +154,7 @@ NATIVE(b_analog_write) {
     UNUSED;
     int pin;
     int64_t v;
-    if (!pinArg(args[0], "analog_write", &pin) || !argInt(args[1], "analog_write", 2, &v)) return false;
+    if (!outPinArg(args[0], "analog_write", &pin) || !argInt(args[1], "analog_write", 2, &v)) return false;
     int ch = pwmChannel(pin, 5000, LEDC_TIMER_8_BIT, LEDC_TIMER_0);
     if (ch < 0) return vm_raise(vm.valueError, "analog_write(): no PWM channel left");
     uint32_t d = v < 0 ? 0 : v > 255 ? 255 : (uint32_t)v;
@@ -146,22 +163,30 @@ NATIVE(b_analog_write) {
     RETURN(NIL_VAL);
 }
 
-static void delayMs(int64_t ms) {
-    if (ms <= 0) return;
-    if (ms >= portTICK_PERIOD_MS) vTaskDelay((TickType_t)(ms / portTICK_PERIOD_MS));
-    esp_rom_delay_us((uint32_t)(ms % portTICK_PERIOD_MS) * 1000u);
-}
-
-/* waits in steps, so that Ctrl-C can stop a long delay */
-static bool sleepMs(int64_t ms) {
-    while (ms > 0) {
-        int64_t step = ms > 20 ? 20 : ms;
-        delayMs(step);
-        ms -= step;
-        if (console_poll_interrupt()) return vm_raise(vm.keyboardInterrupt, "");
+/* Waits at least ms milliseconds, like Arduino's delay(): whole ticks while more than two are
+ * left (vTaskDelay(n) can return up to a tick early), then the rest exactly. With interruptible,
+ * it sleeps at most 20 ms at a time so that Ctrl-C can stop a long delay. */
+static bool waitMs(int64_t ms, bool interruptible) {
+    if (ms <= 0) return true;
+    int64_t end = esp_timer_get_time() + ms * 1000;
+    const int64_t tick = (int64_t)portTICK_PERIOD_MS * 1000;
+    int64_t left;
+    while ((left = end - esp_timer_get_time()) > 0) {
+        if (left > 2 * tick) {
+            int64_t step = left - tick;
+            if (interruptible && step > 20000) step = 20000;
+            vTaskDelay((TickType_t)(step / tick));
+        } else {
+            esp_rom_delay_us((uint32_t)left);
+        }
+        if (interruptible && console_poll_interrupt()) return vm_raise(vm.keyboardInterrupt, "");
     }
     return true;
 }
+
+static void delayMs(int64_t ms) { waitMs(ms, false); }
+
+static bool sleepMs(int64_t ms) { return waitMs(ms, true); }
 
 NATIVE(b_delay) {
     UNUSED;
@@ -211,7 +236,7 @@ NATIVE(b_serial_read) {
 NATIVE(b_tone) {
     int pin;
     int64_t freq, ms = 0;
-    if (!pinArg(args[0], "tone", &pin) || !argInt(args[1], "tone", 2, &freq)) return false;
+    if (!outPinArg(args[0], "tone", &pin) || !argInt(args[1], "tone", 2, &freq)) return false;
     if (argc > 2 && !argInt(args[2], "tone", 3, &ms)) return false;
     if (freq <= 0) RETURN(NIL_VAL);
     pwmOff(pin);
@@ -295,7 +320,7 @@ NATIVE(m_pwm) {
     UNUSED;
     int pin;
     int64_t freq, duty;
-    if (!pinArg(args[0], "PWM", &pin) || !argInt(args[1], "PWM", 2, &freq) || !argInt(args[2], "PWM", 3, &duty))
+    if (!outPinArg(args[0], "PWM", &pin) || !argInt(args[1], "PWM", 2, &freq) || !argInt(args[2], "PWM", 3, &duty))
         return false;
     if (freq <= 0 || freq > 40000000) return vm_raise(vm.valueError, "PWM frequency out of range");
     int ch = pwmChannel(pin, (uint32_t)freq, LEDC_TIMER_10_BIT, LEDC_TIMER_2);

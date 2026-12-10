@@ -1,0 +1,41 @@
+# exec(): source run at run time, in this module or in a namespace made from a dict
+exec("x = 6 * 7")
+print("in this module:", x)
+
+g = {"__name__": "__main__", "base": 10}
+exec("def f(n):\n    return base + n\nresult = f(5)\nif __name__ == '__main__':\n    ran = true", g)
+print("in a dict:", g["result"], g["ran"], "f" in g, "x" in g, g["f"](1))
+
+exec("import json\nencoded = json.dumps({'a': [1, 2]})", g)
+print("imports work:", g["encoded"])
+
+def inner():
+    exec("made_inside = 'a global of this module'")
+inner()
+print(made_inside)
+
+for bad in ["y = (1 +", "def f(:\n    pass", "if true:\nprint(1)"]:
+    try:
+        exec(bad)
+    except SyntaxError as e:
+        print("SyntaxError:", e)
+
+partial = {}
+try:
+    exec("a = 1\nb = undefined_name", partial)
+except NameError as e:
+    print("NameError:", e, "- a was still set:", partial["a"])
+try:
+    exec("1 / 0", {})
+except ZeroDivisionError as e:
+    print("ZeroDivisionError:", e)
+for args in [[5], ["x = 1", [1]]]:
+    try:
+        exec(*args)
+    except TypeError as e:
+        print("TypeError:", e)
+try:
+    exec("ok = 1\nx = (", {"__file__": "named.cppr"})
+except SyntaxError as e:
+    print("a __file__ names the source:", e)
+print(issubclass(SyntaxError, Exception))
