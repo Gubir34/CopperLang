@@ -559,6 +559,7 @@ NATIVE(n_where) {
     int nd1, nd;
     int64_t s1[TMAXDIM], shape[TMAXDIM];
     Tensor tmp;
+    memset(&tmp, 0, sizeof tmp);
     bool ok = broadcastShape(c, a, &nd1, s1);
     if (ok) {
         tmp.ndim = nd1;
@@ -1306,6 +1307,7 @@ NATIVE(t_broadcast_to) {
     int64_t shape[TMAXDIM];
     if (!parseShape(argc, args, 1, &nd, shape)) return false;
     Tensor target;
+    memset(&target, 0, sizeof target);
     target.ndim = nd;
     memcpy(target.shape, shape, sizeof shape);
     int bnd;
@@ -1569,9 +1571,14 @@ NATIVE(t_setitem) {
     Tensor* s = v;
     if (v->size != 1) {
         /* broadcast the value to the selection's shape */
-        Tensor target;
+        Tensor target;                 /* every field set: the size below is read */
+        memset(&target, 0, sizeof target);
         target.ndim = nd;
-        memcpy(target.shape, shape, sizeof shape);
+        target.size = 1;
+        for (int d = 0; d < nd; d++) {
+            target.shape[d] = shape[d];
+            target.size *= shape[d];
+        }
         int bnd;
         int64_t bshape[TMAXDIM];
         ok = broadcastShape(v, &target, &bnd, bshape);

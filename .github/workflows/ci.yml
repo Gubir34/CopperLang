@@ -23,6 +23,11 @@ jobs:
           - name: Linux (no GUI)
             os: ubuntu-latest
             cmake_args: -DCOPPER_GUI=OFF
+          # the Android NDK and Apple's tools compile with clang, which uses undefined behaviour
+          # differently from GCC
+          - name: Linux (Clang)
+            os: ubuntu-latest
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           - name: macOS (Clang)
             os: macos-latest
             gui_smoke: "1"
