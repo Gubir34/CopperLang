@@ -1,7 +1,8 @@
 name: Release
 
-# Builds copper for every platform. A v* tag (matching COPPER_VERSION in src/common.h)
-# publishes the archives as a GitHub release; a manual run only builds and tests them.
+# Builds copper for every platform. A v* tag (matching COPPER_VERSION in src/common.h), pushed
+# or made with a release on github.com, publishes the archives in that release; a manual run
+# only builds and tests them.
 on:
   push:
     tags: ["v*"]
@@ -200,9 +201,14 @@ jobs:
           sha256sum copper-* > SHA256SUMS
           cat SHA256SUMS
 
+      # a release made on github.com (which also makes the tag) gets the archives added to it
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --title "CopperLang ${GITHUB_REF_NAME#v}" --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "CopperLang ${GITHUB_REF_NAME#v}" --generate-notes
+          fi
